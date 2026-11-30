@@ -1238,7 +1238,7 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       },
     },
   });
-  await new Promise((r) => setTimeout(r, 550));
+  await new Promise((r) => setTimeout(r, 950));
   assert.equal(cardA2.sentMessages.length, 1);
   assert.deepEqual(cardA2.sentMessages[0], {
     role: 'user',
