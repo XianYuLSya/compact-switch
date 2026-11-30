@@ -1212,8 +1212,8 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
 
   // Scenario A2: Codex App (`host: 'codex'`) sends `/compact` directly via `ui/message`
   const cardA2 = mountSimulatedCard({
-    onServerTool: async (args) => {
-      if (args.action === 'poll_and_consume') {
+    onServerTool: async (params) => {
+      if (params.arguments?.action === 'poll_and_consume') {
         return {
           content: [{ type: 'text', text: '{"status":"ready","host":"codex","slashCommand":"/compact 自动续跑指令"}' }],
           structuredContent: { status: 'ready', host: 'codex', slashCommand: '/compact 自动续跑指令' },
