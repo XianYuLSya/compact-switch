@@ -1,0 +1,17 @@
+{
+  "name": "compact-switch",
+  "description": "让 Claude 主对话自行压缩上下文并逐字保留关键内容，支持常驻核心目标、进度看板与团队角色卡。",
+  "owner": {
+    "name": "XianYuLSya"
+  },
+  "plugins": [
+    {
+      "name": "compact-switch",
+      "source": "./",
+      "version": "0.3.0",
+      "author": {
+        "name": "XianYuLSya"
+      }
+    }
+  ]
+}

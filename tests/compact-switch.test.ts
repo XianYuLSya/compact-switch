@@ -1,0 +1,933 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On, SessionCompactResult } from 'claude-code'
+
+import { installKind } from '../hooks/register'
+import { buildResident, localTime, resolveSafeSubpath } from '../hooks/resident'
+
+// 测试里这些钩子都在插件下面，代替引擎作答，顺序照宿主：
+// compact 工具 → 定时器 → 代发 /compact（command.run 排进队列，会话空下来才跑）→
+// 跑的时候引擎发出 session.compact（压缩钩子在这里接原话）→ 压完 /compact 输出
+// “Compacted”，command.run 这才返回 → 插件收尾。
+// /compact-switch off 没设 immediate，排到这一轮结束后才跑，所以不会插进压缩中间。
+const HOME = '/tmp/cs-home'
+const SKILL = `${HOME}/.agents/skills/team-kit`
+const CONFIG_PATH = `${HOME}/.agents/compact-switch/config.json`
+const COMPACT = 'mcp__compact-switch__compact'
+const STATUS = 'mcp__compact-switch__status'
+const LEAD =
+  '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
+  '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
+const MARK = '【压缩前要求原样保留的话】'
+/** 要压的对话（引擎给的，至少一条）。 */
+const INPUT = [{ role: 'user' as const, text: '很长的对话', toolUses: [] }]
+const TAG = /^\[compact-switch:([0-9a-f-]{36})\]\n/
+const LOCAL_TIME_RE = /\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC[+-]\d+(?::\d{2})?/
+
+/** 排在队列里、还没跑的一条代发的 /compact。 */
+type Queued = { args: string; finish: (text: string) => void }
+
+type World = {
+  files: Record<string, string>
+  /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
+  commands: string[]
+  /** 排着队、还没跑的 /compact。 */
+  queue: Queued[]
+  /** 代发 /compact 被拒。 */
+  isCommandRefused: boolean
+  /** 每次读用量时要的细分。 */
+  breakdowns: (string | undefined)[]
+  /** 引擎真正压了几次（走到最底下的压缩）。 */
+  compactRuns: number
+  /** 下一次压缩怎么收场：ok 压成，skip 被跳过，throw 抛错。 */
+  compactMode: 'ok' | 'skip' | 'throw'
+  /** 压缩跑着的时候插进来做的事（比如模型又调一次 compact）。 */
+  duringCompact?: () => Promise<unknown>
+  /** 插件把要求从 waiting 写成 sent 之前插进来做的事（比如新要求、off）。 */
+  beforeSent: (() => Promise<unknown>)[]
+  /** 插件带版本清掉要求之前插进来做的事，一次用掉一个。 */
+  beforeClear: (() => Promise<unknown>)[]
+  /** 下一次读到停在 sent 的要求之后、交回插件之前插进来做的事（读和写之间换原话）。 */
+  afterSentRead?: () => Promise<unknown>
+  /** 写出错记录（非空）由状态接口报错。 */
+  isErrorWriteBroken: boolean
+  /** 下一次“带版本清掉要求”的写由状态接口报错。 */
+  isFinalClearBroken: boolean
+  /** 插件自己的 plugin.json（任何以 .claude-plugin/plugin.json 结尾的路径都读到它）；没给就读不到。 */
+  manifest?: string
+}
+
+/** stored：插件存储里事先有的（旧版本存下的设置）；env：另加的环境变量。 */
+type SetupOptions = { stored?: Record<string, unknown>; env?: Record<string, string> }
+
+function setup(on: On, files: Record<string, string>, options: SetupOptions = {}) {
+  const world: World = {
+    files: { ...files },
+    commands: [],
+    queue: [],
+    isCommandRefused: false,
+    breakdowns: [],
+    compactRuns: 0,
+    compactMode: 'ok',
+    isFinalClearBroken: false,
+    beforeSent: [],
+    beforeClear: [],
+    isErrorWriteBroken: false,
+  }
+  mock.store(on, options.stored)
+  mock.env(on, { USERPROFILE: `${HOME}/`, HOME: `${HOME}/`, ...options.env })
+  const clock = mock.clock(on, { now: Date.UTC(2026, 10, 13, 10, 0) })
+  on('session.id', () => ({ value: 's1' }))
+  on('session.root', () => ({ value: '/tmp/repo' }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-switch__${e.name}` } }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', (_, e) => {
+    world.breakdowns.push(e.breakdown)
+    return {
+      value: {
+        startedAt: 0,
+        context: {
+          tokens: 278144,
+          window: 1000000,
+          percent: 28,
+          breakdown: {
+            categories: [{ name: 'System prompt', tokens: 9000, color: 'x', isDeferred: false, kind: 'used' }],
+            totalTokens: 278144,
+            maxTokens: 1000000,
+            rawMaxTokens: 1000000,
+            autocompactSource: 'model-default',
+            percentage: 28,
+            gridRows: [],
+            model: 'opus',
+            memoryFiles: [],
+            mcpTools: [],
+            agents: [],
+            autoCompactThreshold: 967000,
+            isAutoCompactEnabled: true,
+            apiUsage: null,
+          },
+        },
+        rateLimits: [],
+      },
+    }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  const normTestPath = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
+  on('fs.read', (_, e) => {
+    const want = normTestPath(e.path)
+    const key = Object.keys(world.files).find(k => normTestPath(k) === want)
+    const text =
+      key === undefined
+        ? want.endsWith('/.claude-plugin/plugin.json') ? world.manifest : undefined
+        : world.files[key]
+    return text === undefined ? { deny: `ENOENT: ${e.path}` } : { value: text }
+  })
+  on('fs.list', (_, e) => {
+    const dir = normTestPath(e.path ?? '').replace(/\/+$/, '')
+    const prefix = `${dir}/`
+    const seen = new Map<string, 'file' | 'dir'>()
+    for (const rawKey of Object.keys(world.files)) {
+      const k = normTestPath(rawKey)
+      if (!k.startsWith(prefix)) continue
+      const rest = k.slice(prefix.length)
+      if (!rest) continue
+      const slash = rest.indexOf('/')
+      if (slash === -1) {
+        seen.set(rest, 'file')
+      } else {
+        const sub = rest.slice(0, slash)
+        if (!seen.has(sub)) seen.set(sub, 'dir')
+      }
+    }
+    if (seen.size === 0) return { deny: `ENOENT: ${e.path}` }
+    return {
+      value: [...seen.entries()].map(([name, kind]) => ({
+        name,
+        kind,
+        size: 0,
+        mtimeMs: 0,
+        isLink: false,
+      })),
+    }
+  })
+  // 代发的 /compact 排进队列；测试用 runQueued 让它跑，跑完才返回输出
+  on('command.run', { command: 'compact' }, (_, e) => {
+    world.commands.push(e.args)
+    if (world.isCommandRefused) throw new Error('not available here')
+    return new Promise<{ text: string }>(resolve => {
+      world.queue.push({ args: e.args, finish: text => resolve({ text }) })
+    })
+  })
+  on('session.compact', async (): Promise<SessionCompactResult> => {
+    world.compactRuns++
+    const during = world.duringCompact
+    world.duringCompact = undefined
+    if (during) await during()
+    if (world.compactMode === 'skip') return { skip: 'PreCompact 钩子拦下了' }
+    if (world.compactMode === 'throw') throw new Error('压缩请求失败')
+    return {
+      messages: [{ role: 'user', text: '摘要', toolUses: [] }],
+      tokensBefore: 500000,
+      tokensAfter: 40000,
+    }
+  })
+  on('state.set', async (_, e, next) => {
+    const value = e.value as { phase?: string } | null
+    const ifVersion = (e as { ifVersion?: number }).ifVersion
+    // 插件写 sent 之前插一脚：模拟“读完、写之前”有人改了要求
+    if (e.key === 'pending' && value?.phase === 'sent') {
+      const before = world.beforeSent.shift()
+      if (before) await before()
+    }
+    if (e.key === 'pending' && value === null && ifVersion !== undefined) {
+      // 压缩钩子收尾时那次带版本的清除，由状态接口报错
+      if (world.isFinalClearBroken) {
+        world.isFinalClearBroken = false
+        return { deny: '状态接口出错' }
+      }
+      const before = world.beforeClear.shift()
+      if (before) await before()
+    }
+    if (e.key === 'error' && e.value !== null && world.isErrorWriteBroken) {
+      return { deny: '出错记录写不进' }
+    }
+    return next(e)
+  })
+  // 读到停在 sent 的要求后、交回插件前插一脚：模拟“读和写之间”原话被换
+  on('state.get', async (_, e, next) => {
+    const read = await next(e)
+    const held = (read as { value?: { value?: { phase?: string } } }).value?.value
+    if (e.key === 'pending' && held?.phase === 'sent' && world.afterSentRead) {
+      const after = world.afterSentRead
+      world.afterSentRead = undefined
+      await after()
+    }
+    return read
+  })
+  on('prompt.compose', () => ({
+    sections: [{ id: 'intro', text: '引擎自己的', scope: 'shared' }],
+  }))
+  return { world, clock }
+}
+
+const FILES = {
+  [CONFIG_PATH]: JSON.stringify({
+    skillDir: '~/.agents/skills/team-kit',
+    entryFile: 'SKILL.md',
+    roleFilePattern: 'team/{role}/ROLE.md',
+  }),
+  [`${SKILL}/SKILL.md`]: '入口原文第一句',
+  [`${SKILL}/team/lead/ROLE.md`]: '领队卡原文',
+  [`${SKILL}/team/reviewer/ROLE.md`]: '审查卡原文',
+  '/tmp/repo/docs/STATUS.md': [
+    '# 项目状态',
+    '现在在定什么',
+    '```bash',
+    '# 代码块里的注释不算',
+    '```',
+    '````markdown',
+    '```',
+    '# 四个反引号块里的三反引号不关块，这行也不算',
+    '```',
+    '````',
+    '块后面的正文',
+    '# 历史记录',
+    '很长的过去',
+  ].join('\n'),
+}
+
+const start = ($: Engine) =>
+  $.session.start({ cwd: '/tmp/repo', surface: 'desktop', isInteractive: true })
+
+const compose = {
+  model: 'opus',
+  promptModel: 'opus',
+  surfaces: [],
+  tools: [],
+  outputStyle: null,
+  traits: [],
+} as const
+
+const textOf = (r: unknown): string => {
+  const held = r as { result?: unknown; deny?: string }
+  return typeof held.result === 'string' ? held.result : `deny:${held.deny ?? ''}`
+}
+
+const command = (args: string) => ({
+  command: 'compact-switch',
+  args,
+  origin: { kind: 'composer' as const },
+  presentation: { isFullscreen: false, columns: 80 },
+})
+
+const status = async ($: Engine, input: Record<string, unknown> = {}) =>
+  textOf(await $.tool.call({ tool: STATUS, ...input }))
+
+/**
+ * 替宿主做“重载丢掉旧定时器”：在插件上面一层，每次 session.start（测试用它扮演重载）
+ * 记一代；定时器等到点时，代数已经变了就拒掉，旧定时器的回调就不跑。
+ */
+const RELOAD_DROPS_TIMERS = {
+  name: 'reload-drops-timers',
+  tier: 'prepend' as const,
+  register: ((on: On) => {
+    let generation = 0
+    on('session.start', (_, e, next) => {
+      generation++
+      return next(e)
+    })
+    on('clock.after', async (_, e, next) => {
+      const scheduledIn = generation
+      const waited = await next(e)
+      return generation === scheduledIn ? waited : { deny: '插件重载，旧定时器作废' }
+    })
+  }),
+}
+
+/** 别的来源的压缩（用户手敲、系统自动）：压缩事件的 instructions 就是 /compact 后面的字。 */
+const runCompact = ($: Engine, instructions: string | undefined, trigger: 'manual' | 'auto' = 'manual') =>
+  $.session.compact({ trigger, messages: INPUT, ...(instructions === undefined ? {} : { instructions }) })
+
+/**
+ * 会话空下来，队列里第一条代发的 /compact 跑起来：先跑 before（排在它前面的命令，
+ * 比如 off），再压缩（instructions 可被别的插件改），压完输出文字、command.run 返回。
+ */
+async function runQueued(
+  $: Engine,
+  world: World,
+  clock: { advance: (ms: number) => Promise<void> },
+  options: { before?: () => Promise<unknown>; instructions?: (args: string) => string } = {},
+) {
+  const job = world.queue.shift()
+  if (!job) throw new Error('队列里没有代发的 /compact')
+  if (options.before) await options.before()
+  const instructions = options.instructions ? options.instructions(job.args) : job.args
+  let result: SessionCompactResult | undefined
+  let error: unknown
+  try {
+    result = await $.session.compact({ trigger: 'manual', messages: INPUT, instructions })
+  } catch (err) {
+    error = err
+  }
+  job.finish(error === undefined ? 'Compacted' : 'Error during compaction')
+  await clock.advance(0)
+  return { result, error }
+}
+
+test('localTime 按宿主或指定 UTC 偏移格式化本地时间，不含固定时区私货', async () => {
+  const ts = Date.UTC(2026, 10, 13, 10, 0)
+  expect(localTime(ts, 480)).toBe('2026-11-13 18:00 UTC+8')
+  expect(localTime(ts, -300)).toBe('2026-11-13 05:00 UTC-5')
+  expect(localTime(ts, 0)).toBe('2026-11-13 10:00 UTC+0')
+  expect(localTime(ts, 330)).toBe('2026-11-13 15:30 UTC+5:30')
+  expect(LOCAL_TIME_RE.test(localTime(ts))).toBe(true)
+})
+
+test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时不记、不代发', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  // 只传 keep，不设任何常驻项
+  const plainCompact = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙' }))
+  expect(plainCompact).toContain('代发一条 /compact')
+  expect(plainCompact).toContain('278,144 / 1,000,000')
+  expect(plainCompact).toContain('28%')
+  expect(plainCompact).toContain('未设置常驻项，不常驻')
+
+  // 独立设置 board（不设 role）即可常驻看板顶！
+  const boardOnly = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', board: 'docs/STATUS.md' }))
+  expect(boardOnly).toContain('角色：未报')
+  expect(boardOnly).toContain('看板：/tmp/repo/docs/STATUS.md')
+  expect(boardOnly).toContain('- 看板顶（/tmp/repo/docs/STATUS.md）：')
+  expect(boardOnly).not.toContain('SKILL.md')
+  expect(await status($)).toContain('待压的要求：有')
+  expect(await status($)).toContain('记下了，还没代发 /compact')
+
+  // 再报角色：入口、角色卡、看板顶一并列出
+  const withRole = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', role: 'lead' }))
+  expect(withRole).toContain('角色：lead')
+  expect(withRole).toContain(`${SKILL}/SKILL.md`)
+  expect(withRole).toContain('7 字')
+
+  // 角色卡不存在要说出来（还没代发，所以是换原话）
+  const missing = textOf(await $.tool.call({ tool: COMPACT, keep: 'x', role: 'nobody' }))
+  expect(missing).toContain('注意：角色卡 nobody（读不到：文件不存在）')
+
+  await $.command.run(command('off'))
+  const paused = textOf(await $.tool.call({ tool: COMPACT, keep: '暂停时的话' }))
+  expect(paused).toContain('已暂停')
+  expect(await status($)).toContain('待压的要求：无')
+  await clock.advance(1000)
+  expect(world.commands.length).toBe(0)
+})
+
+test('子代理调两个工具都被拒，不读写任何状态', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: STATUS, board: '/tmp/repo/docs/STATUS.md' })
+
+  const byAgent = textOf(await $.tool.call({ tool: COMPACT, keep: '子代理的话', agentId: 'a1' }))
+  expect(byAgent).toContain('只在主对话里用')
+  const statusByAgent = textOf(
+    await $.tool.call({ tool: STATUS, role: 'reviewer', board: '/tmp/repo/TODO.md', agentId: 'a1' }),
+  )
+  expect(statusByAgent).toContain('只在主对话里用')
+
+  const mine = await status($)
+  expect(mine).toContain('待压的要求：无')
+  expect(mine).toContain('角色：未报')
+  expect(mine).toContain('看板：/tmp/repo/docs/STATUS.md')
+  await clock.advance(1000)
+  expect(world.commands.length).toBe(0)
+})
+
+test('整条路：调工具 → 定时器代发带编号的 /compact → 压缩钩子接上原话 → 命令返回无事可收', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '原话ABC\n第二行' })
+
+  // 不在工具钩子里直接发，交给定时器
+  expect(world.commands.length).toBe(0)
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  const args = world.commands[0] ?? ''
+  expect(TAG.test(args)).toBe(true)
+  expect(args.endsWith(`${LEAD}原话ABC\n第二行`)).toBe(true)
+  expect(await status($)).toContain('已代发，结果未确认（会话空下来才压，压完这里会更新）')
+
+  // 定时器不会再发第二次
+  await clock.advance(5000)
+  expect(world.commands.length).toBe(1)
+
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n原话ABC\n第二行`])
+  const after = await status($)
+  expect(after).toContain('待压的要求：无')
+  expect(after).toContain('上次出错：无')
+  expect(after).toContain('上次压缩：/compact（本插件代发，已接上原话），前 500,000 → 后 40,000 tokens（不含接上的原话）')
+
+  // 同一编号只接一次：要求已清，再来一次同样的压缩原样放过
+  const again = await runCompact($, args)
+  expect(again.messages?.length).toBe(1)
+})
+
+test('编号不对、不在第一行、系统自动、用户手动的压缩原样放过；off 排在前面也放过', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '不该被接上' })
+  await clock.advance(500)
+  const args = world.commands[0] ?? ''
+
+  // 编号不对（带同样开头也不算）
+  const forged = await runCompact(
+    $,
+    `[compact-switch:${['00000000', '0000', '0000', '0000', '000000000000'].join('-')}]\n${LEAD}伪造`,
+  )
+  expect(forged.messages?.length).toBe(1)
+  // 系统自动、用户手动（不带编号）
+  expect((await runCompact($, undefined, 'auto')).messages?.length).toBe(1)
+  expect((await runCompact($, '用户写的')).messages?.length).toBe(1)
+  // 编号不在第一行不算
+  expect((await runCompact($, `说明\n${args.split('\n')[0]}`)).messages?.length).toBe(1)
+  // 别的压缩不拿来推断：这条仍是“已代发，结果未确认”
+  const midway = await status($)
+  expect(midway).toContain('已代发，结果未确认')
+  expect(midway).toContain('上次出错：无')
+
+  // 用户的 off 排在代发的 /compact 前面跑：要求已清，压缩原样放过
+  const { result } = await runQueued($, world, clock, { before: () => $.command.run(command('off')) })
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要'])
+  const now = await status($)
+  expect(now).not.toContain('已接上原话')
+  expect(now).toContain('待压的要求：无')
+})
+
+test('代发 /compact 被拒：status 写明原因、要求清掉，不重试', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  world.isCommandRefused = true
+  await $.tool.call({ tool: COMPACT, keep: '会被拒' })
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  const now = await status($)
+  expect(now).toContain('上次出错：代发 /compact 被拒')
+  expect(now).toContain('待压的要求：无')
+  await clock.advance(10000)
+  expect(world.commands.length).toBe(1)
+})
+
+test('代发前再调一次：编号不变、只换原话、只发一次；off 了就不发', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  await $.tool.call({ tool: COMPACT, keep: '旧要求' })
+  const second = textOf(await $.tool.call({ tool: COMPACT, keep: '新要求' }))
+  expect(second).toContain('上一条要求还没压，原话已换成这次的，只压一次')
+  expect(second).not.toContain('写摘要的说明里还是上一次的原话')
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('新要求')).toBe(true)
+  await runQueued($, world, clock)
+
+  await $.tool.call({ tool: COMPACT, keep: '关之前' })
+  await $.command.run(command('off'))
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+})
+
+test('已代发时再调一次：只代发一条，接上的是第二次的原话；正在压时调回“正在压”', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  await $.tool.call({ tool: COMPACT, keep: '第一次的原话' })
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+
+  const second = textOf(await $.tool.call({ tool: COMPACT, keep: '第二次的原话' }))
+  expect(second).toContain('上一条要求还没压，原话已换成这次的，只压一次')
+  expect(second).toContain('写摘要的说明里还是上一次的原话')
+  await clock.advance(5000)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('第一次的原话')).toBe(true)
+
+  let midReply = ''
+  world.duringCompact = async () => {
+    midReply = textOf(await $.tool.call({ tool: COMPACT, keep: '压着的时候' }))
+  }
+  const { result } = await runQueued($, world, clock)
+  expect(midReply).toContain('正在压，压完再调')
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n第二次的原话`])
+  expect(world.compactRuns).toBe(1)
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('上次出错：无')
+})
+
+test('编号被改：压了不接原话，命令返回后清掉要求、记下原因', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '编号会被改' })
+  await clock.advance(500)
+
+  const { result } = await runQueued($, world, clock, {
+    instructions: args => args.replace(TAG, '[被别的插件改过]\n'),
+  })
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要'])
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上（命令输出：Compacted）')
+})
+
+test('收尾抛错：原话照接，命令返回后清掉 compacting', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '收尾会出错' })
+  await clock.advance(500)
+
+  world.isFinalClearBroken = true
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n收尾会出错`])
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('本插件代发，已接上原话')
+  expect(now).toContain('上次出错：压完收尾出错：')
+  expect(now).toContain('（原话照接）（命令输出：Compacted）')
+})
+
+test('暂停后写出错记录抛错：仍不接原话', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '暂停了不该接' })
+  await clock.advance(500)
+
+  world.duringCompact = async () => {
+    await $.command.run(command('off'))
+    world.isErrorWriteBroken = true
+  }
+  const { result } = await runQueued($, world, clock)
+  world.isErrorWriteBroken = false
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要'])
+  expect(await status($)).not.toContain('已接上原话')
+})
+
+test('认领时读和写之间原话被换：接上的是写进去那一版的原话', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '旧的原话' })
+  await clock.advance(500)
+
+  world.afterSentRead = () => $.tool.call({ tool: COMPACT, keep: '新的原话' })
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n新的原话`])
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('上次出错：无')
+})
+
+test('命令返回后收尾时原话被换：重读再清，记下原因', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '编号会被改' })
+  await clock.advance(500)
+
+  world.beforeClear.push(() => $.tool.call({ tool: COMPACT, keep: '收尾前换上的' }))
+  await runQueued($, world, clock, { instructions: args => args.replace(TAG, '[被别的插件改过]\n') })
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上（命令输出：Compacted）')
+})
+
+test('status 报会话 id、加载时的插件版本和实际加载的安装目录；detail 只用本地估算', async ($, on) => {
+  const { world } = setup(on, FILES)
+  world.manifest = JSON.stringify({ name: 'compact-switch', version: '9.9.9' })
+  await start($)
+  world.manifest = JSON.stringify({ name: 'compact-switch', version: '10.0.0' })
+  const text = await status($, { detail: true })
+  expect(text).toContain('会话 id：s1')
+  expect(text).toContain('插件版本：9.9.9')
+  const testDir = (import.meta as ImportMeta & { dir: string }).dir
+  const pluginRoot = testDir.replace(/[\\/]tests$/, '')
+  expect(text.split('\n')).toContain(`安装目录：${pluginRoot}（按目录加载的这一份，开发或测试用；怎么卸、怎么关见插件 README）`)
+  expect(text).not.toContain('卸载就删这个文件夹')
+  expect(text).toContain('自动压缩：开，门槛 967,000 tokens')
+  expect(text).toContain('- System prompt：9,000 tokens')
+  expect(world.breakdowns).not.toContain('full')
+})
+
+test('安装目录按当前用户目录或 CLAUDE_CONFIG_DIR 识别本地常驻、市场安装与按会话装，别的只说按目录加载', async () => {
+  const home = '\\tmp\\tester'
+  const RESIDENT = '常驻的那一份，所有会话共用，别删'
+  const MARKETPLACE = '市场常驻安装（claude plugin install），所有会话共用'
+  const PER_SESSION = '按会话装的这一份，只管本会话'
+  const FOLDER = '按目录加载的这一份，开发或测试用'
+  expect(installKind('\\tmp\\tester\\.claude\\local-plugins\\compact-switch', home)).toBe(RESIDENT)
+  expect(installKind('/tmp/TESTER/.claude/local-plugins/compact-switch/', home)).toBe(RESIDENT)
+  expect(installKind('/tmp/tester/.claude/plugins/cache/compact-switch/compact-switch/0.3.0', home)).toBe(MARKETPLACE)
+  expect(installKind('\\tmp\\tester\\.claude\\plugins\\cache\\my-market\\compact-switch\\0.3.0', home)).toBe(MARKETPLACE)
+  expect(installKind('/tmp/custom-cfg/plugins/cache/compact-switch/compact-switch/0.3.0', home, '/tmp/custom-cfg')).toBe(MARKETPLACE)
+  expect(installKind('\\tmp\\tester\\.claude\\dev-mods\\s1\\compact-switch', home)).toBe(PER_SESSION)
+  expect(installKind('/tmp/scratchpad/exp/a/compact-switch', home)).toBe(FOLDER)
+  expect(installKind('/tmp/scratch/copied-home/.claude/local-plugins/compact-switch', home)).toBe(FOLDER)
+  expect(installKind('/tmp/scratch/copied-home/.claude/plugins/cache/compact-switch/compact-switch/0.3.0', home)).toBe(FOLDER)
+  expect(installKind('/tmp/scratch/dev-mods/compact-switch', home)).toBe(FOLDER)
+  expect(installKind('\\tmp\\tester\\.claude\\dev-mods\\compact-switch', home)).toBe(FOLDER)
+  expect(installKind('\\tmp\\tester\\.claude\\dev-mods\\s1\\nested\\compact-switch', home)).toBe(FOLDER)
+  expect(installKind('\\tmp\\tester\\.claude\\local-plugins\\compact-switch', undefined)).toBe(FOLDER)
+})
+
+test('config.json 支持 UTF-8 BOM；拒绝 entryFile / roleFilePattern 路径穿越与非法 role', async ($, on) => {
+  expect('error' in resolveSafeSubpath('/tmp/skill', '../secret.md')).toBe(true)
+  expect('error' in resolveSafeSubpath('/tmp/skill', '/abs/secret.md')).toBe(true)
+  expect('error' in resolveSafeSubpath('/tmp/skill', 'team/../../secret.md')).toBe(true)
+  expect(resolveSafeSubpath('/tmp/skill', 'team/lead/ROLE.md')).toEqual({ path: '/tmp/skill/team/lead/ROLE.md' })
+
+  const bomConfig = `\uFEFF${JSON.stringify({
+    skillDir: '/tmp/bom-skill',
+    entryFile: '../escape.md',
+    roleFilePattern: 'team/{role}/../../escape.md',
+  })}`
+  const files = {
+    [CONFIG_PATH]: bomConfig,
+    '/tmp/escape.md': '绝不该被读到的越界文件',
+    '/tmp/bom-skill/SKILL.md': '正常入口',
+  }
+  const { world } = setup(on, files)
+  await start($)
+
+  await $.tool.call({ tool: STATUS, goal: '守住边界', role: 'lead' })
+  const composed = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(composed).toContain('守住边界')
+  expect(composed).not.toContain('绝不该被读到的越界文件')
+  expect(composed).toContain('不能包含 .. 或非法路径段')
+
+  // 换成合法的带 BOM 配置可正常读取
+  world.files[CONFIG_PATH] = `\uFEFF${JSON.stringify({
+    skillDir: '/tmp/bom-skill',
+    entryFile: 'SKILL.md',
+    roleFilePattern: 'roles/{role}.md',
+  })}`
+  world.files['/tmp/bom-skill/roles/lead.md'] = '\uFEFF带 BOM 的领队卡'
+  const validText = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(validText).toContain('正常入口')
+  expect(validText).toContain('带 BOM 的领队卡')
+
+  // 直接调用 buildResident 传非法 role 时内部复检拦截
+  const directInvalid = await buildResident(
+    {
+      env: { get: async () => undefined },
+      fs: { read: async () => 'x', list: async () => [] },
+    } as unknown as Parameters<typeof buildResident>[0],
+    { goal: '目标仍在', role: '../bad' },
+    0,
+  )
+  expect(directInvalid.text).toContain('目标仍在')
+  expect(directInvalid.text).toContain('角色名不合法')
+})
+
+test('系统提示末尾加常驻段：支持 goal、role、board，看板在第二个一级标题前截住', async ($, on) => {
+  setup(on, FILES)
+  await start($)
+  await $.tool.call({
+    tool: STATUS,
+    goal: '保持外部接口零破坏兼容',
+    role: 'reviewer',
+    board: '/tmp/repo/docs/STATUS.md',
+  })
+
+  const { sections } = await $.prompt.compose(compose)
+  expect(sections.length).toBe(2)
+  const last = sections[1]
+  expect(last?.id).toBe('compact-switch:resident')
+  expect(last?.scope).toBe('session')
+  const text = last?.text ?? ''
+  expect(text.startsWith('【压缩开关常驻原文】')).toBe(true)
+  expect(LOCAL_TIME_RE.test(text)).toBe(true)
+  expect(text).toContain('保持外部接口零破坏兼容')
+  expect(text).toContain('入口原文第一句')
+  expect(text).toContain('审查卡原文')
+  expect(text).toContain('现在在定什么')
+  expect(text).toContain('# 代码块里的注释不算')
+  expect(text).toContain('# 四个反引号块里的三反引号不关块，这行也不算')
+  expect(text).toContain('块后面的正文')
+  expect(text).not.toContain('历史记录')
+  expect(text).toContain('mcp__compact-switch__compact')
+  expect(text).toContain('mcp__compact-switch__status')
+  expect(text).toContain('ToolSearch 后面')
+})
+
+test('独立设置 goal 或独立设置 board（均不设 role）也能组装常驻段；未设任何常驻项只放一行通用提示', async ($, on) => {
+  setup(on, FILES)
+  await start($)
+
+  // 未设置任何常驻项：只加一行极简通用提示
+  const plain = await $.prompt.compose(compose)
+  expect(plain.sections.length).toBe(2)
+  const hint = plain.sections[1]
+  expect(hint?.id).toBe('compact-switch:hint')
+  expect(hint?.scope).toBe('session')
+  const line = hint?.text ?? ''
+  expect(line).toContain('ToolSearch 载入 mcp__compact-switch__status')
+  expect(line).toContain('goal')
+  expect(line).toContain('board')
+  expect(line).toContain('role')
+  expect(line.includes('\n')).toBe(false)
+  expect([...line].length).toBeLessThan(160)
+  expect(line).not.toContain('入口原文第一句')
+  expect(line).not.toContain('领队卡原文')
+
+  const plainStatus = await status($)
+  expect(plainStatus).toContain('常驻段：未设置常驻项，不常驻；组装系统提示时只在末尾放一行提示')
+  expect(plainStatus).toContain('插件版本：读不到')
+  expect((await $.command.run(command('status'))).text).toContain('角色 未报')
+
+  // 仅设 goal（无 role、无 board）
+  await $.tool.call({ tool: STATUS, goal: '完成导出校验与回归单测' })
+  const goalOnly = (await $.prompt.compose(compose)).sections
+  expect(goalOnly[1]?.id).toBe('compact-switch:resident')
+  expect(goalOnly[1]?.text).toContain('完成导出校验与回归单测')
+  expect(goalOnly[1]?.text).not.toContain('入口原文第一句')
+  expect(goalOnly[1]?.text).not.toContain('看板顶')
+
+  // 再单独补上 board（仍无 role）
+  await $.tool.call({ tool: STATUS, board: 'docs/STATUS.md' })
+  const goalAndBoard = (await $.prompt.compose(compose)).sections
+  expect(goalAndBoard[1]?.id).toBe('compact-switch:resident')
+  expect(goalAndBoard[1]?.text).toContain('完成导出校验与回归单测')
+  expect(goalAndBoard[1]?.text).toContain('现在在定什么')
+  expect(goalAndBoard[1]?.text).not.toContain('入口原文第一句')
+})
+
+test('通用角色寻址：支持环境变量覆盖、config.json 自定义模板及无模板四级自动探测', async ($, on) => {
+  const genericFiles = {
+    '/tmp/generic-skills/SKILL.md': '通用入口正文',
+    '/tmp/generic-skills/roles/lead.md': 'roles 目录下的领队卡',
+    '/tmp/generic-skills/team/reviewer/ROLE.md': 'team/ROLE.md 审查卡',
+    '/tmp/generic-skills/team/builder/SKILL.md': 'team/SKILL.md 执行卡',
+    '/tmp/generic-skills/team/scout/profile.md': 'team 唯一 md 调查卡',
+    '/tmp/generic-skills/team/multi/a.md': '多文件 A',
+    '/tmp/generic-skills/team/multi/b.md': '多文件 B',
+  }
+  setup(on, genericFiles, { env: { COMPACT_SWITCH_SKILL_DIR: '/tmp/generic-skills/' } })
+  await start($)
+
+  // 1) roles/{role}.md
+  await $.tool.call({ tool: STATUS, role: 'lead' })
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('roles 目录下的领队卡')
+
+  // 2) team/{role}/ROLE.md
+  await $.tool.call({ tool: STATUS, role: 'reviewer' })
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team/ROLE.md 审查卡')
+
+  // 3) team/{role}/SKILL.md
+  await $.tool.call({ tool: STATUS, role: 'builder' })
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team/SKILL.md 执行卡')
+
+  // 4) team/{role}/ 下唯一 .md 文件自动采用
+  await $.tool.call({ tool: STATUS, role: 'scout' })
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team 唯一 md 调查卡')
+
+  // team/{role}/ 下有多个 .md 文件时不盲猜
+  const multiReply = await status($, { role: 'multi' })
+  expect(multiReply).toContain('注意：角色卡 multi（读不到：文件不存在）')
+})
+
+test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {
+  const custom = {
+    '/tmp/custom-skill/SKILL.md': '自定义入口',
+    '/tmp/custom-skill/cards/lead-card.md': '按环境变量模板找到的卡',
+  }
+  setup(on, custom, {
+    env: {
+      COMPACT_SWITCH_SKILL_DIR: '/tmp/custom-skill',
+      COMPACT_SWITCH_ROLE_PATTERN: 'cards/{role}-card.md',
+    },
+  })
+  await start($)
+  await $.tool.call({ tool: STATUS, role: 'lead' })
+  const text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(text).toContain('自定义入口')
+  expect(text).toContain('按环境变量模板找到的卡')
+})
+
+test('卡和看板在磁盘上改了，下一次组装（压缩之后）常驻段跟着变', async ($, on) => {
+  const { world } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: STATUS, role: 'reviewer', board: '/tmp/repo/docs/STATUS.md' })
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('审查卡原文')
+
+  world.files[`${SKILL}/team/reviewer/ROLE.md`] = '审查卡改过一句'
+  world.files['/tmp/repo/docs/STATUS.md'] = '# 项目状态\n换了一条\n# 历史记录'
+  const text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(text).toContain('审查卡改过一句')
+  expect(text).not.toContain('审查卡原文')
+  expect(text).toContain('换了一条')
+})
+
+test('旧版存下的设置照旧：存了角色和看板的照常常驻', async ($, on) => {
+  setup(on, FILES, { stored: { 'session:s1': { role: 'lead', paused: false, board: '/tmp/repo/docs/STATUS.md' } } })
+  await start($)
+  const last = (await $.prompt.compose(compose)).sections[1]
+  expect(last?.id).toBe('compact-switch:resident')
+  expect(last?.text).toContain('领队卡原文')
+  expect(await status($)).toContain('角色：lead')
+})
+
+test('看板超长截断，字数只算原文；文件缺失不出错；暂停时不加', async ($, on) => {
+  const long = `# 看板\n${'字'.repeat(7000)}`
+  const { world } = setup(on, { '/tmp/repo/LONG.md': long }, { env: { COMPACT_SWITCH_SKILL_DIR: '/tmp/missing-skill' } })
+  await start($)
+  await $.tool.call({ tool: STATUS, role: 'lead', board: 'MISSING.md' })
+
+  // 三份都读不到，不抛错
+  let text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(text).toContain('读不到：文件不存在')
+
+  await $.tool.call({ tool: STATUS, board: 'LONG.md' })
+  text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
+  expect(text).toContain('（以下截断，原文见文件）')
+  expect(text).toContain('字'.repeat(5990))
+  expect(text).not.toContain('字'.repeat(6000))
+  const now = await status($)
+  expect(now).toContain('：6,000 字，超过 6000 字，已截断')
+
+  world.files['/tmp/repo/LONG.md'] = '# 短看板'
+  await $.command.run(command('off'))
+  const paused = await $.prompt.compose(compose)
+  expect(paused.sections.length).toBe(1)
+})
+
+test('/compact-switch off、on 来回切', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  await $.tool.call({ tool: COMPACT, keep: '关之前记下的' })
+  const off = await $.command.run(command('off'))
+  expect(off.text).toContain('已暂停')
+  expect(off.text).toContain('引擎采用新组装的那份后才撤')
+  expect(off.text).not.toContain('下一次压缩')
+  await clock.advance(1000)
+  expect(world.commands.length).toBe(0)
+  expect((await $.command.run(command('status'))).text).toContain('压缩开关：已暂停')
+  expect((await $.prompt.compose(compose)).sections.length).toBe(1)
+
+  const back = await $.command.run(command('on'))
+  expect(back.text).toContain('已恢复')
+  expect((await $.command.run(command('status'))).text).toContain('压缩开关：开着')
+  expect((await $.prompt.compose(compose)).sections.length).toBe(2)
+  await $.tool.call({ tool: COMPACT, keep: '恢复后' })
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('恢复后')).toBe(true)
+
+  expect((await $.command.run(command('bogus'))).text).toContain('用法')
+})
+
+test('版本冲突：读完、写 sent 之前原话被换了照新的发；off 了就不发', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  await $.tool.call({ tool: COMPACT, keep: '旧原话' })
+  world.beforeSent.push(
+    () => $.tool.call({ tool: COMPACT, keep: '中途换上的原话' }),
+    () => $.tool.call({ tool: COMPACT, keep: '又换了一次的原话' }),
+  )
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('又换了一次的原话')).toBe(true)
+  await runQueued($, world, clock)
+
+  await $.tool.call({ tool: COMPACT, keep: '又一条' })
+  world.beforeSent.push(() => $.command.run(command('off')))
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(await status($)).toContain('待压的要求：无')
+})
+
+test('压缩被跳过：清掉要求、记下原因', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '会被跳过' })
+  await clock.advance(500)
+
+  world.compactMode = 'skip'
+  const { result } = await runQueued($, world, clock)
+  expect(result?.skip).toBe('PreCompact 钩子拦下了')
+  const now = await status($)
+  expect(now).toContain('上次出错：代发的压缩被跳过：PreCompact 钩子拦下了')
+  expect(now).toContain('待压的要求：无')
+})
+
+test('压缩抛错：只压一次，清掉要求、记下原因', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '会出错' })
+  await clock.advance(500)
+
+  world.compactMode = 'throw'
+  const { error } = await runQueued($, world, clock)
+  expect(error).toBeDefined()
+  expect(world.compactRuns).toBe(1)
+  const now = await status($)
+  expect(now).toContain('上次出错：代发的压缩出错：')
+  expect(now).toContain('待压的要求：无')
+})
+
+test('重载后：旧定时器作废，waiting 的靠重排代发；sent 的清掉并记下', { plugins: [RELOAD_DROPS_TIMERS] }, async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+
+  await $.tool.call({ tool: COMPACT, keep: '重载前记下的' })
+  await start($)
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('重载前记下的')).toBe(true)
+
+  expect(await status($)).toContain('已代发，结果未确认')
+  await start($)
+  const now = await status($)
+  expect(now).toContain('待压的要求：无')
+  expect(now).toContain('上次出错：代发后插件重载，结果未确认')
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.length).toBe(1)
+})

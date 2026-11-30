@@ -1,0 +1,9 @@
+{
+  "name": "compact-switch",
+  "version": "0.3.0",
+  "description": "压缩开关：让会话里的 Claude 自己发起压缩并逐字保留指定内容；支持将核心目标、进度看板或团队角色卡常驻在系统提示里。",
+  "author": {
+    "name": "XianYuLSya"
+  },
+  "types": "./types/index.d.ts"
+}
