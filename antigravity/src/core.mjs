@@ -1069,7 +1069,9 @@ export function consumePendingCompactTicket({
   saveSessionState(conversationId, state, env, host);
   return {
     status: 'ready',
+    host: effectiveHost,
     slashCommand: pending.slashCommand,
+    handoverPrompt: buildHandoverPrompt({ conversationId, state, env }),
     idleTrigger: pending.idleTrigger,
   };
 }
@@ -1331,6 +1333,11 @@ export async function performProactiveHandover({
   archiveCurrent = false,
   env = process.env,
 }) {
+  if (state.pendingCompact && !state.pendingCompact.consumedAt) {
+    state.pendingCompact.consumedAt = new Date().toISOString();
+    state.pendingCompact.idleTrigger = 'cli_handover';
+    if (conversationId) saveSessionState(conversationId, state, env, 'antigravity');
+  }
   const tx = transcript || inspectTranscript(conversationId, undefined, env);
   const promptText = buildHandoverPrompt({ conversationId, state, env });
 

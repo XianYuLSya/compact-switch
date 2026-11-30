@@ -1202,10 +1202,49 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
   assert.equal(cardA.sentMessages.length, 1);
   assert.deepEqual(cardA.sentMessages[0], {
     role: 'user',
+    content: [{ type: 'text', text: '接力新窗正文' }],
+    _meta: {
+      'com.google.antigravity/message': { target: 'new' },
+    },
+  });
+  assert.match(cardA.cardRoot.textContent, /已自动开启干净接力会话/);
+  assert.equal(reports[0]?.reportStatus, 'handover_auto_sent');
+
+  // Scenario A2: Codex App (`host: 'codex'`) sends `/compact` directly via `ui/message`
+  const cardA2 = mountSimulatedCard({
+    onServerTool: async (args) => {
+      if (args.action === 'poll_and_consume') {
+        return {
+          content: [{ type: 'text', text: '{"status":"ready","host":"codex","slashCommand":"/compact 自动续跑指令"}' }],
+          structuredContent: { status: 'ready', host: 'codex', slashCommand: '/compact 自动续跑指令' },
+        };
+      }
+      return { content: [{ type: 'text', text: '{"status":"recorded"}' }], structuredContent: { status: 'recorded' } };
+    },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  cardA2.deliverToIframe({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        mode: 'compact',
+        host: 'codex',
+        conversationId: 'conv-ui-codex',
+        ticket: 'ticket-ui-codex',
+        slashCommand: '/compact 自动续跑指令',
+        keepChars: 28,
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 550));
+  assert.equal(cardA2.sentMessages.length, 1);
+  assert.deepEqual(cardA2.sentMessages[0], {
+    role: 'user',
     content: [{ type: 'text', text: '/compact 自动续跑指令' }],
   });
-  assert.match(cardA.cardRoot.textContent, /已自动下发 \/compact 压缩续跑指令/);
-  assert.equal(reports[0]?.reportStatus, 'sent');
+  assert.match(cardA2.cardRoot.textContent, /已自动下发 \/compact 压缩续跑指令/);
 
   // Scenario B: Reopened historical conversation (`already_consumed`) -> NEVER sends `/compact`!
   const cardB = mountSimulatedCard({

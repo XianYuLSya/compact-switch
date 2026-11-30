@@ -512,7 +512,13 @@ async function handleToolCall(name, args = {}, msg) {
       let triggerGuidance;
       let cliDaemon = { spawned: false };
 
-      if (clientSupportsMcpUi) {
+      if (clientSupportsMcpUi && host === 'antigravity') {
+        triggerGuidance = [
+          `- Antigravity 桌面端自主清零上下文（双保险已就绪）：`,
+          `  1) **推荐同模精准接力**：现在直接在 \`run_command\` 执行一句零参数 \`compact-switch handover --archive-current\`，立即锁定当前真实模型（${transcript.model || 'pro'}）继承原标题开启干净新会话续跑并归档旧窗；`,
+          `  2) **无命令自动兜底**：若直接结束本轮回复，内嵌卡片检测到空闲后也会自动通过 \`target: "new"\` 拉起同项目干净接力新会话（若仅想留在当前旧窗等系统自动压缩，请传 \`mode: "arm"\`）。`,
+        ].join('\n');
+      } else if (clientSupportsMcpUi) {
         triggerGuidance = `- 自动压缩已就绪（内嵌 MCP App 卡片单次票据已签发）：请立即用一两句话向用户收尾并**直接结束本轮回复**（不要再调用其他工具），卡片检测到本轮收尾落盘后将自动下发 \`/compact\` 并无缝续跑！`;
       } else if (isManagedSingleTurnCli(process.env)) {
         triggerGuidance = `- 当前处于单回合受管 CLI 态（COMPACT_SWITCH_MANAGED_CLI）：防失忆留言与常驻项已安全锁盘（未拉起抢占式后台压缩）；下一回合或压缩后可直接调 \`compact_switch_status({ restore: true })\` 完整取回。`;
