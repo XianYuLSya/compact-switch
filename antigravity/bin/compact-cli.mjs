@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// CLI companion for Antigravity compact-switch.
-// When invoked from `run_command`, inherits ANTIGRAVITY_CONVERSATION_ID,
-// ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, and ANTIGRAVITY_PROJECT_ID,
-// allowing 1-command status, memo arming, or immediate proactive session handover!
+// CLI companion for compact-switch (Antigravity + Codex).
+// Supports status, save, restore, and proactive same-model session handover!
 import path from 'node:path';
 import {
+  PLUGIN_VERSION,
   buildResidentPayload,
-  inspectTranscript,
+  detectHost,
+  inspectHostTranscript,
   loadSessionState,
   performProactiveHandover,
   saveSessionState,
@@ -17,7 +17,8 @@ function parseArgs(argv) {
   const opts = { cmd };
   for (let i = 0; i < rest.length; i += 1) {
     const a = rest[i];
-    if (a === '--id') opts.id = rest[++i];
+    if (a === '--host') opts.host = rest[++i];
+    else if (a === '--id') opts.id = rest[++i];
     else if (a === '--role') opts.role = rest[++i];
     else if (a === '--board') opts.board = rest[++i];
     else if (a === '--goal') opts.goal = rest[++i];
@@ -25,19 +26,38 @@ function parseArgs(argv) {
     else if (a === '--title') opts.title = rest[++i];
     else if (a === '--model') opts.model = rest[++i];
     else if (a === '--archive-current') opts.archiveCurrent = true;
+    else if (a === '--restore') opts.restore = true;
   }
   return opts;
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const convId = opts.id || process.env.ANTIGRAVITY_CONVERSATION_ID;
+const host = detectHost({
+  argv: opts.host ? ['--host', opts.host] : [],
+  env: process.env,
+});
+
+const initialId =
+  opts.id ||
+  (host === 'codex'
+    ? process.env.CODEX_THREAD_ID?.trim()
+    : process.env.ANTIGRAVITY_CONVERSATION_ID?.trim());
+
+const transcript = inspectHostTranscript({
+  host,
+  conversationId: initialId || undefined,
+  cwd: process.cwd(),
+  env: process.env,
+});
+
+const convId = initialId || (host === 'codex' ? transcript.threadId : undefined);
+
 if (!convId) {
-  process.stderr.write('Missing conversation ID (pass --id <uuid> or run inside Antigravity shell).\n');
+  process.stderr.write('Missing conversation/thread ID (pass --id <uuid> or run inside Antigravity/Codex session).\n');
   process.exit(1);
 }
 
-const state = loadSessionState(convId, process.env);
-const transcript = inspectTranscript(convId, undefined, process.env);
+const state = loadSessionState(convId, process.env, host);
 if (!state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
 if (opts.role) {
   const cleanRole = String(opts.role).trim();
@@ -53,15 +73,21 @@ if (opts.keep) {
   state.keep = opts.keep;
   state.keepUpdatedAt = new Date().toISOString();
 }
-saveSessionState(convId, state, process.env);
+saveSessionState(convId, state, process.env, host);
 
-if (opts.cmd === 'status' || opts.cmd === 'save') {
+if (opts.cmd === 'restore' || opts.restore) {
+  const resident = buildResidentPayload(state, process.env);
+  process.stdout.write(`${resident.text || '（无已锁存恢复内容）'}\n`);
+} else if (opts.cmd === 'status' || opts.cmd === 'save') {
   const resident = buildResidentPayload(state, process.env);
   process.stdout.write(
     `${JSON.stringify(
       {
         ok: true,
+        version: PLUGIN_VERSION,
+        host,
         conversationId: convId,
+        model: transcript.model ?? null,
         contextTokens: transcript.latestContextTokens,
         peakContextTokens: Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0),
         role: state.role ?? null,
@@ -79,6 +105,7 @@ if (opts.cmd === 'status' || opts.cmd === 'save') {
   const res = await performProactiveHandover({
     conversationId: convId,
     state,
+    transcript,
     title: opts.title,
     model: opts.model,
     archiveCurrent: Boolean(opts.archiveCurrent),
@@ -86,6 +113,6 @@ if (opts.cmd === 'status' || opts.cmd === 'save') {
   });
   process.stdout.write(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
 } else {
-  process.stderr.write(`Unknown command: ${opts.cmd} (expected status | save | handover)\n`);
+  process.stderr.write(`Unknown command: ${opts.cmd} (expected status | save | restore | handover)\n`);
   process.exit(1);
 }

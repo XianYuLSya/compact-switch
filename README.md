@@ -5,7 +5,7 @@ QQ 交流群：259109974
 面向长对话与复杂工程协作的**双端上下文防失忆与自主压缩插件**，同一仓库同时提供：
 
 - **Claude Code 插件**（仓库根目录，当前版本 `0.3.0`）：让主对话里的 Claude 自己发起 `/compact`，把 `keep` 原话一字不改接在摘要后面，并支持将核心目标（`goal`）、进度文档顶部（`board`）或团队角色卡（`role`）常驻在系统提示末尾。
-- **Google Antigravity 插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.1.0`）：首轮自动锁死用户总目标，平时普通轮次 **0 额外 Token**；支持直读真实上下文 Token 用量、保存 `keep` 自留原话，在检测到自动或手动压缩时自动原样恢复，或通过 `handover` 直接新建干净接力会话无缝续跑。
+- **Google Antigravity & Codex 多端插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.2.0`）：同时覆盖 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI / App (`codex`)** 全角色！直读真实上下文 Token 用量、锁存 `keep` 自留原话，通过内嵌 MCP App 卡片或后台 CLI 守护在收尾后**自主触发原地 `/compact` 续跑**（单次票据防重放、`CHECKPOINT` 首拍恢复、`restore: true` 一键原样捞回），或新建同模型干净会话接力。
 
 **开箱即用，不依赖任何私有工作流或额外 skill。** 只用 `keep`、`goal`、`board` 即可完成防失忆压缩与项目状态常驻；如果你有自己的多角色协作规范，也可以通过可选的 `config.json` 或环境变量接入 `role` 角色常驻。
 
@@ -24,16 +24,16 @@ claude plugin install compact-switch@compact-switch --scope user
 
 新开一个 Claude 主对话，说“用压缩开关的 status 看一下插件版本和上下文用量”（若工具启用了延迟加载，Claude 会先用 `ToolSearch` 载入 `mcp__compact-switch__status`）。本版显示 `0.3.0`，并会列出实际加载目录。
 
-### 2. Google Antigravity 版（`antigravity/` 目录）
+### 2. Google Antigravity & Codex 版（`antigravity/` 目录）
 
-需要 Node.js ≥ 22（零第三方依赖）。克隆本仓库后运行安装脚本：
+需要 Node.js ≥ 22（运行时零第三方依赖）。克隆本仓库后运行安装脚本：
 
 ```sh
 git clone https://github.com/XianYuLSya/compact-switch.git
 node compact-switch/antigravity/install.mjs
 ```
 
-安装脚本会将插件部署到 `~/.gemini/config/plugins/compact-switch/`，并自动生成绑定当前 Node 路径的 `hooks.json`（`SessionStart` / `PreInvocation`）与 `mcp_config.json`（提供 `compact_switch_status` 与 `compact_switch_compact` 两个 MCP 工具）。卸载时直接删除 `~/.gemini/config/plugins/compact-switch/` 目录即可。
+安装脚本会将插件与内嵌 UI 部署到 `~/.gemini/config/plugins/compact-switch/`，自动生成绑定当前 Node 路径的 `hooks.json` 与 `mcp_config.json`，在 `~/.local/bin/` 写入纯 ASCII 的 `compact-switch.cmd` / `compact-switch.ps1` CLI 入口（若检测到中文用户名导致的乱码 `agy.cmd` 会一并自动修复）；若本机存在 `~/.codex`，还会幂等挂载 `[mcp_servers.compact-switch]` 到 `~/.codex/config.toml` 并同步 `~/.codex/skills/compact-switch`，最后在 Antigravity 终端内自动调用 `RefreshMcpServers` 热重载 MCP 服务。
 
 ---
 
@@ -78,17 +78,14 @@ node compact-switch/antigravity/install.mjs
    claude plugin marketplace remove compact-switch
    ```
 
-### Google Antigravity 端工作流
+### Google Antigravity & Codex 端工作流
 
-1. **零操作目标兜底 + 平时零开销**：对话第 1 轮自动提取并锁死用户的原始目标；未发生压缩的普通轮次钩子直接静默放行，消耗 **0 额外 Token**。
-2. **原地压缩恢复（默认 `mode: "arm"`）**：Agent 调用 `compact_switch_compact({ keep: "...", board: "/path/to/repo/docs/STATUS.md" })`（`board` 建议传绝对路径）锁盘留言后，一旦发生手动 `/compact`、摘要步、上下文 Token 从历史峰值骤降（降幅 ≥30% 且减少 ≥15,000 tokens）或日志重写，下一轮 `PreInvocation` 钩子自动把【总目标 + `keep` 原话 + 已配置的角色卡/看板顶】原样注入回来。
-3. **主动换新接力（`mode: "handover"`）**：当上下文过重、不想等压缩摘要损耗时，可调用 `compact_switch_compact({ keep: "...", mode: "handover", title: "续接：..." })`，或在终端（PowerShell / bash / zsh 通用）执行：
-
-   ```sh
-   node "$HOME/.gemini/config/plugins/compact-switch/bin/compact-cli.mjs" handover --title "续接任务"
-   ```
-
-   插件会调用本地 `ConversationService/CreateConversation` 新建同项目干净会话，把总目标、常驻内容与 `keep` 原话直接作为首轮提示投递过去无缝续跑。
+1. **真实用量直读 + 零操作目标兜底 + 高水位提醒**：Antigravity 首轮自动锁死用户原始目标，普通轮次消耗 **0 额外 Token**，突破预警线（默认 `300,000` tokens）时自动提醒收尾自压；Codex 端自动按 `CODEX_THREAD_ID` 或当前 `cwd` 匹配 `~/.codex/sessions/` 最新 rollout 日志直读真实 `input_tokens` 与模型名（支持 `COMPACT_SWITCH_ROLE` 默认回填角色）。
+2. **全角色自主原地压缩续跑（默认 `mode: "compact"`）**：Agent 调用 `compact_switch_compact({ keep: "...", board: "/path/to/repo/docs/STATUS.md" })` 后直接结束本轮回复：
+   - **Antigravity App / Codex App（内嵌 UI）**：内嵌卡片检测到收尾步落盘后凭单次防重放票据自动代发 `/compact` 并续跑（历史回看绝不重发；仅存留言不立即压缩可传 `mode: "arm"`）。
+   - **Antigravity CLI (`agy`)**：后台守护在本轮收尾后自动调用 `agy --conversation <id> -p "/compact ..."` 完成原地压缩续跑，压完首轮 `PreInvocation` 钩子自动把【总目标 + `keep` 原话 + 角色卡/看板顶】原样注回。
+   - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑；压缩后调用 `compact_switch_status({ restore: true })` 即可一键 100% 原样捞回磁盘锁存的全部内容。
+3. **主动同模型换新接力（`mode: "handover"`，Antigravity）**：调用 `compact_switch_compact({ keep: "...", mode: "handover" })` 或运行 `compact-switch handover`，自动继承当前真实模型（`HTTP 400` 时兜底 `pro`）并读取原标题生成 `[续] <原标题>`，新建干净会话无缝续跑。
 
 ---
 
@@ -119,7 +116,7 @@ node compact-switch/antigravity/install.mjs
 ## 四、已知限制与开销说明（Claude Code 端）
 
 - **系统提示更新时间点**：Claude Code 引擎在首次请求时缓存系统提示，通常在压缩后重新组装系统提示时才换上新读的磁盘文件；若重启进程续接旧会话且第一件事就是手敲 `/compact`，少数情况下可能晚一轮更新（常驻段开头带有本地读取时间戳便于核对）。
-- **Token 开销**：未设任何常驻项时，Claude 端仅增加一行简短提示与延迟工具名（约 200 tokens）；启用 `goal` / `board` / `role` 常驻时，开销取决于所选文本字数（命中 Prompt Cache 时按缓存读取计费）。Antigravity 端在普通轮次为 0 额外 Token，仅在压缩发生后的恢复轮注入一次。
+- **Token 开销**：未设任何常驻项时，Claude 端仅增加一行简短提示与延迟工具名（约 200 tokens）；启用 `goal` / `board` / `role` 常驻时，开销取决于所选文本字数（命中 Prompt Cache 时按缓存读取计费）。Antigravity 端在普通轮次为 0 额外 Token，仅在高水位预警轮或压缩发生后的恢复轮注入一次。
 
 ---
 

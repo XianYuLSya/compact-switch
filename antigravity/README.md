@@ -1,32 +1,28 @@
-# 压缩开关 · Google Antigravity 版（Compact Switch for Antigravity）
+# 压缩开关 · Antigravity & Codex 多端通用版（Compact Switch `v1.2.0`）
 
-与仓库根目录的 Claude Code 版一脉相承，面向 **Google Antigravity**（Node.js ≥ 22，零第三方依赖），解决长对话自动压缩或手动 `/compact` 把会话总目标、验收红线和交接细节压丢的问题。
+与仓库根目录的 Claude Code 原生插件一脉相承，面向 **Google Antigravity App / CLI (`agy`)** 与 **OpenAI Codex CLI / App (`codex`)**（Node.js ≥ 22，运行时零第三方依赖），解决长对话自动压缩（`CHECKPOINT`）或 `/compact` 把会话总目标、验收红线和交接细节压丢的问题，让四端全角色都能自己按下原地 `/compact` 开关。
 
 ## 核心能力
 
-1. **首轮自动锁死总目标（零操作兜底）**：`SessionStart` / `PreInvocation` 钩子在第 1 轮自动从 `transcript.jsonl` 提取并锁定用户的 `<USER_REQUEST>` 原始总目标，哪怕未手动调用工具也不会在自动压缩中丢失目标。
-2. **查看真实 Token 用量与留存关键上下文（MCP 工具）**：
-   - `compact_switch_status`：直读本会话本地 `transcript.jsonl` 的真实 `input_tokens + cache_read_tokens`，查看峰值与恢复记录；可顺手绑定或更新 `goal`（核心目标）、`board`（进度/状态 Markdown 文件的绝对路径，如 `/path/to/repo/docs/STATUS.md`，自动截取第二个 `# ` 前 ≤6,000 字）及可选 `role`（如 `lead`、`reviewer`）。
-   - `compact_switch_compact`：写下压缩或换新后必须**一字不改原样保留的话（`keep`）**：
-     - `mode: "arm"`（默认）：原地装填护盾。普通轮次 **0 额外 Token**；一旦检测到 `/compact`、摘要步、上下文 Token 从峰值骤降（≥30% 且 ≥15,000 tokens）或日志重写，下一轮 `PreInvocation` 自动将 **【总目标 + keep 原话 + 已配置的角色卡/看板顶】** 原样注入回上下文。
-     - `mode: "handover"`（或运行 `node "$HOME/.gemini/config/plugins/compact-switch/bin/compact-cli.mjs" handover`）：通过本地回环 `ConversationService/CreateConversation` 在当前项目直接新建干净接力会话，把总目标、原话与看板/角色配置同步移交过去无缝续跑。
-     - `mode: "inject_now"`：下一轮强制注入一次常驻段与原话。
-3. **可选团队角色寻址（`role`）**：
-   设置 `role` 时按以下顺序查找入口文件与角色卡：
-   - ① 环境变量 `COMPACT_SWITCH_SKILL_DIR`（及可选 `COMPACT_SWITCH_ROLE_PATTERN`，如 `team/{role}/ROLE.md`）；
-   - ② 用户级可选配置文件 `~/.agents/compact-switch/config.json`（格式：`{ "skillDir": "~/.agents/skills/my-team", "entryFile": "SKILL.md", "roleFilePattern": "team/{role}/ROLE.md" }`）；
-   - ③ 未指定 `roleFilePattern` 时按通用顺序自动探测：`roles/{role}.md` → `team/{role}/ROLE.md` → `team/{role}/SKILL.md` → `team/{role}/` 下唯一的 `.md` 文件。
+1. **全角色真实 Token 直读 + 首轮目标兜底 + 高水位提醒**：
+   - **Antigravity 端**：直读 `transcript.jsonl` 的真实 `input_tokens + cache_read_tokens` 与模型名；`SessionStart` / `PreInvocation` 钩子首轮自动锁死用户原始目标，平时 **0 额外 Token**；突破预警线（默认 `300,000` tokens，`+80k` 冷却）时自动提醒 Agent 收尾自压。
+   - **Codex 端**：按 `CODEX_THREAD_ID` 或当前工作目录 `cwd` 自动匹配 `~/.codex/sessions/` 最新活跃 `rollout-*.jsonl`，直读 OpenAI Responses 最新 `last_token_usage.input_tokens`（不重复叠加 `cached_input_tokens`）、模型名与首轮目标，并支持从 `COMPACT_SWITCH_ROLE` 自动回填角色标识。
+2. **自主按需压缩与原样恢复（`compact_switch_compact` + `compact_switch_status`）**：
+   - `mode: "compact"`（默认）：写入必留原话 `keep` 并签发单次防重放票据：
+     - **App 内嵌 UI 态（Antigravity App / Codex App）**：挂载紧凑内嵌卡片 `ui://compact-switch/compact-card.html`，待本轮收尾落盘后自动代发 `/compact`（历史回看绝不重复触发，受阻时提供一键手动执行与新建同模接力窗按钮）。
+     - **Antigravity CLI (`agy`) 态**：后台守护在本轮收尾后自动调用真实 `%LOCALAPPDATA%\agy\bin\agy.exe --conversation <id> -p "/compact ..."` 原地压缩续跑，压完首轮钩子精准识别 `CHECKPOINT` 原样注回总目标与 `keep`（第 2 拍不重复触发）。
+     - **Codex CLI (`codex`) 态**：后台守护在本轮 `task_complete` 后自动调用最新 `codex.exe queue --thread <threadId> --message "/compact ..." --resume` 入队压缩续跑；压完后调用 `compact_switch_status({ restore: true })` 一键 100% 原样取回磁盘锁存的【总目标 + `keep` 原话 + 角色卡 + 看板顶】（`COMPACT_SWITCH_MANAGED_CLI` 单回合受管态下自动只锁盘不抢占进程）。
+   - `mode: "arm"`：仅锁存防失忆护盾，不主动触发 `/compact`。
+   - `mode: "handover"`（或 `compact-switch handover` CLI）：Antigravity 下自动继承当前真实模型（内部模型名 `HTTP 400` 时回退 `pro`）与 `[续] <原标题>` 新建干净会话无缝接力。
 
-## 安装、更新与测试
+## 安装、热重载与测试
 
-在克隆后的仓库根目录运行（需 Node.js ≥ 22）：
+在 `plugins/compact-switch` 目录运行（需 Node.js ≥ 22）：
 
 ```sh
-# 安装或更新至 ~/.gemini/config/plugins/compact-switch/
+# 一键部署 Antigravity 插件 + CLI shims + 修复乱码 agy.cmd + 幂等挂载 ~/.codex/config.toml & skills + 热重载 MCP
 node antigravity/install.mjs
 
-# 运行单元测试
+# 运行全量单元测试
 node --test antigravity/tests/agy-compact-switch.test.mjs
 ```
-
-安装脚本会自动将插件文件复制到 `~/.gemini/config/plugins/compact-switch/`，并写入带当前 Node 可执行文件路径的 `hooks.json` 与 `mcp_config.json`，新开或刷新 Antigravity 会话即可生效。如需卸载，直接删除 `~/.gemini/config/plugins/compact-switch/` 目录即可。

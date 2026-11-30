@@ -1,18 +1,207 @@
 #!/usr/bin/env node
-// Installer for Antigravity compact-switch plugin -> ~/.gemini/config/plugins/compact-switch/
-// Generates mcp_config.json with resolved Node executable & script path so GUI sessions always find Node.
+// Installer for compact-switch (Antigravity App/CLI + Codex CLI/App):
+// 1) Deploys plugin + inline MCP App UI + CLI daemon to ~/.gemini/config/plugins/compact-switch/
+// 2) Installs strictly pure-ASCII CLI shims (`compact-switch.cmd` & `compact-switch.ps1`) in ~/.local/bin/
+// 3) Repairs garbled `~/.local/bin/agy.cmd` (`C:\Users\??\...`) to pure-ASCII `%LOCALAPPDATA%\agy\bin\agy.exe` when applicable
+// 4) Idempotently mounts `[mcp_servers.compact-switch]` in `~/.codex/config.toml` and syncs `~/.codex/skills/compact-switch`
+//    (when `~/.codex` exists; NEVER touches `~/.agents/mcp.json` to avoid duplicate mounting!)
+// 5) Hot-reloads `compact-switch_compact-switch` via `RefreshMcpServers` when Antigravity LS env vars are present.
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PLUGIN_VERSION, parseLoopbackLsAddress } from './src/core.mjs';
 
 const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
+function isPureAscii(str) {
+  return typeof str === 'string' && str.length > 0 && /^[\x20-\x7E]+$/.test(str);
+}
+
+export function buildCliShims({ nodeExec = process.execPath } = {}) {
+  const cmdNode = isPureAscii(nodeExec) ? `"${nodeExec}"` : 'node';
+  const psNode = isPureAscii(nodeExec) ? `'${nodeExec.replace(/'/g, "''")}'` : 'node';
+
+  // Strictly pure ASCII using %USERPROFILE% / $env:USERPROFILE so Windows cmd.exe & PowerShell 5.1
+  // NEVER garble non-ASCII usernames (e.g. CJK characters in home directory paths).
+  const cmdContent = [
+    '@echo off',
+    `${cmdNode} "%USERPROFILE%\\.gemini\\config\\plugins\\compact-switch\\bin\\compact-cli.mjs" %*`,
+    '',
+  ].join('\r\n');
+
+  const ps1Content = [
+    '#!/usr/bin/env pwsh',
+    "$cli = Join-Path $env:USERPROFILE '.gemini\\config\\plugins\\compact-switch\\bin\\compact-cli.mjs'",
+    `& ${psNode} $cli @args`,
+    'exit $LASTEXITCODE',
+    '',
+  ].join('\n');
+
+  return { cmdContent, ps1Content };
+}
+
+function isTomlTableHeader(line) {
+  const stripped = String(line || '').replace(/\s+#.*$/, '').trim();
+  if (!stripped.startsWith('[') || !stripped.endsWith(']')) return false;
+  if (stripped.includes(',')) return false;
+  return /^\[{1,2}\s*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')(\s*\.\s*(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+'))*\s*\]{1,2}$/.test(
+    stripped
+  );
+}
+
+function isCompactSwitchMcpHeader(line) {
+  const stripped = String(line || '').replace(/\s+#.*$/, '').trim();
+  return /^\[mcp_servers\.(?:compact-switch|"compact-switch"|'compact-switch')\]$/.test(stripped);
+}
+
+/**
+  * Idempotently update or append `[mcp_servers.compact-switch]` inside `~/.codex/config.toml`
+  * without disturbing any other sections, comments, or keys.
+  */
+export function upsertCodexConfigToml(existingToml, { nodeExec = process.execPath, mcpServerPath }) {
+  const raw = String(existingToml || '');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.length > 0 ? raw.split(/\r?\n/) : [];
+
+  const desiredBlock = [
+    '[mcp_servers.compact-switch]',
+    `command = ${JSON.stringify(nodeExec)}`,
+    `args = [${JSON.stringify(mcpServerPath)}, "--host", "codex"]`,
+  ];
+
+  const out = [];
+  let replaced = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (isCompactSwitchMcpHeader(line)) {
+      let nextHeader = i + 1;
+      while (nextHeader < lines.length && !isTomlTableHeader(lines[nextHeader])) {
+        nextHeader += 1;
+      }
+      if (!replaced) {
+        out.push(...desiredBlock);
+        if (nextHeader < lines.length) {
+          out.push('');
+        }
+        replaced = true;
+      }
+      i = nextHeader;
+      continue;
+    }
+    out.push(line);
+    i += 1;
+  }
+
+  if (!replaced) {
+    while (out.length > 0 && out[out.length - 1].trim() === '') {
+      out.pop();
+    }
+    if (out.length > 0) {
+      out.push('');
+    }
+    out.push(...desiredBlock);
+  }
+
+  while (out.length > 0 && out[out.length - 1] === '') {
+    out.pop();
+  }
+  return out.join(eol) + eol;
+}
+
+export function repairBrokenAgyCmd({ binDir, localAppData }) {
+  if (!binDir || !localAppData) return false;
+  const agyCmdPath = path.join(binDir, 'agy.cmd');
+  const realAgyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
+  try {
+    if (!fs.existsSync(realAgyExe) || !fs.statSync(realAgyExe).isFile()) return false;
+    if (!fs.existsSync(agyCmdPath) || !fs.statSync(agyCmdPath).isFile()) return false;
+    const content = fs.readFileSync(agyCmdPath, 'utf8');
+    if (content.includes('??') && /agy[\\/]bin[\\/]agy\.exe/i.test(content)) {
+      const fixed = '@echo off\r\n"%LOCALAPPDATA%\\agy\\bin\\agy.exe" %*\r\n';
+      fs.writeFileSync(agyCmdPath, fixed, 'ascii');
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export function refreshAntigravityMcpServer(
+  env = process.env,
+  serverName = 'compact-switch_compact-switch'
+) {
+  return new Promise((resolve) => {
+    const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+    const csrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+    if (!addr || !csrf) {
+      resolve({ attempted: false, refreshed: false, reason: 'missing_ls_env' });
+      return;
+    }
+
+    let endpoint;
+    try {
+      endpoint = parseLoopbackLsAddress(addr);
+    } catch (err) {
+      resolve({ attempted: true, refreshed: false, error: err?.message || 'invalid_ls_address' });
+      return;
+    }
+
+    const payload = JSON.stringify({ serverName });
+    const transport = endpoint.protocol === 'https:' ? https : http;
+    const req = transport.request(
+      {
+        host: endpoint.host,
+        port: endpoint.port,
+        path: `${endpoint.basePath}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(payload),
+          'connect-protocol-version': '1',
+          'x-codeium-csrf-token': csrf,
+          'x-antigravity-csrf-token': csrf,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          const ok = (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300;
+          resolve({
+            attempted: true,
+            refreshed: ok,
+            statusCode: res.statusCode,
+            ...(ok ? {} : { error: bodyText.slice(0, 300) }),
+          });
+        });
+      }
+    );
+
+    req.setTimeout(5000, () => {
+      req.destroy(new Error('RefreshMcpServers timeout'));
+    });
+    req.once('error', (err) => {
+      resolve({ attempted: true, refreshed: false, error: err?.message || 'request_failed' });
+    });
+    req.end(payload);
+  });
+}
+
 export function installAntigravityCompactSwitch({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
+  localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'),
   nodeExec = process.execPath,
 } = {}) {
   const targetRoot = path.join(homeDir, '.gemini', 'config', 'plugins', 'compact-switch');
+  const binDir = path.join(homeDir, '.local', 'bin');
+
   const copyRelFiles = [
     'plugin.json',
     'assets/logo.svg',
@@ -20,6 +209,8 @@ export function installAntigravityCompactSwitch({
     'src/mcp-server.mjs',
     'hooks/hook-runner.mjs',
     'bin/compact-cli.mjs',
+    'bin/cli-auto-compact.mjs',
+    'ui/compact-card.html',
     'skills/compact-switch/SKILL.md',
   ];
 
@@ -53,7 +244,56 @@ export function installAntigravityCompactSwitch({
   };
   fs.writeFileSync(path.join(targetRoot, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8');
 
-  return { ok: true, targetRoot, nodeExec };
+  // Write pure-ASCII CLI shims in ~/.local/bin/
+  fs.mkdirSync(binDir, { recursive: true });
+  const { cmdContent, ps1Content } = buildCliShims({ nodeExec });
+  const cmdShimPath = path.join(binDir, 'compact-switch.cmd');
+  const ps1ShimPath = path.join(binDir, 'compact-switch.ps1');
+  fs.writeFileSync(cmdShimPath, cmdContent, 'ascii');
+  fs.writeFileSync(ps1ShimPath, ps1Content, 'ascii');
+
+  // Repair garbled ~/.local/bin/agy.cmd (`C:\Users\??\AppData\Local\agy\bin\agy.exe`) if present
+  const agyCmdRepaired = repairBrokenAgyCmd({ binDir, localAppData });
+
+  // Mount in ~/.codex/config.toml + sync ~/.codex/skills/compact-switch ONLY when ~/.codex exists
+  // (NEVER touch ~/.agents/mcp.json to avoid duplicate mounting in Antigravity / Claude!)
+  const codexDir = path.join(homeDir, '.codex');
+  let codexMounted = false;
+  let codexConfigPath = null;
+  let codexSkillPath = null;
+  try {
+    if (fs.existsSync(codexDir) && fs.statSync(codexDir).isDirectory()) {
+      codexConfigPath = path.join(codexDir, 'config.toml');
+      const existingToml = fs.existsSync(codexConfigPath)
+        ? fs.readFileSync(codexConfigPath, 'utf8')
+        : '';
+      const updatedToml = upsertCodexConfigToml(existingToml, { nodeExec, mcpServerPath });
+      if (updatedToml !== existingToml) {
+        fs.writeFileSync(codexConfigPath, updatedToml, 'utf8');
+      }
+
+      codexSkillPath = path.join(codexDir, 'skills', 'compact-switch', 'SKILL.md');
+      fs.mkdirSync(path.dirname(codexSkillPath), { recursive: true });
+      fs.copyFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'), codexSkillPath);
+      codexMounted = true;
+    }
+  } catch {
+    codexMounted = false;
+  }
+
+  return {
+    ok: true,
+    version: PLUGIN_VERSION,
+    targetRoot,
+    binDir,
+    cmdShimPath,
+    ps1ShimPath,
+    agyCmdRepaired,
+    codexMounted,
+    codexConfigPath,
+    codexSkillPath,
+    nodeExec,
+  };
 }
 
 function safeRealpath(p) {
@@ -74,5 +314,6 @@ const invokedDirectly =
 
 if (invokedDirectly) {
   const res = installAntigravityCompactSwitch();
-  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  const refresh = await refreshAntigravityMcpServer(process.env);
+  process.stdout.write(`${JSON.stringify({ ...res, mcpRefresh: refresh }, null, 2)}\n`);
 }

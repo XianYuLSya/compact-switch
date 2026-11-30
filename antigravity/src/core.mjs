@@ -1,25 +1,75 @@
-// Antigravity compact-switch core engine (Node >= 22, zero external dependencies).
-// Protects Antigravity conversations against goal-dropping / amnesia during compaction,
-// and empowers the agent to inspect real token usage, leave verbatim self-memos (`keep`),
-// pin `goal` + `board` + optional team `role`, and either arm in-place compaction recovery or
-// proactively hand over to a fresh clean Antigravity conversation via ConversationService.
+// Dual-host (Antigravity + Codex) compact-switch core engine (Node >= 22, zero external dependencies).
+// Protects Antigravity App/CLI and Codex CLI/App conversations against goal-dropping / amnesia during compaction,
+// reads real context tokens from Antigravity `transcript.jsonl` or Codex `rollout-*.jsonl`,
+// manages single-use anti-replay auto-compact tickets, and supports same-model proactive handover.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
-export const PLUGIN_VERSION = '1.1.0';
+export const PLUGIN_VERSION = '1.2.0';
 export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
 export const BOARD_LIMIT = 6000;
 export const CUT_NOTE = '（以下截断，原文见文件）';
+export const DEFAULT_WARN_TOKENS = 300000;
+export const WARN_STEP_DELTA_TOKENS = 80000;
+export const DEFAULT_TICKET_TTL_MS = 120000;
 
 export function resolveHomeDir(env = process.env) {
   return env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir();
 }
 
-export function resolveStateRoot(env = process.env) {
+export function resolveLocalAppData(env = process.env) {
+  const explicit = env.LOCALAPPDATA?.trim();
+  if (explicit) return path.resolve(explicit);
+  return path.join(resolveHomeDir(env), 'AppData', 'Local');
+}
+
+export function detectHost({ argv = [], env = process.env } = {}) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = String(argv[i] || '');
+    if (a === '--host' && argv[i + 1]) {
+      const v = String(argv[i + 1]).trim().toLowerCase();
+      if (v === 'codex' || v === 'antigravity') return v;
+    }
+    if (a.startsWith('--host=')) {
+      const v = a.slice('--host='.length).trim().toLowerCase();
+      if (v === 'codex' || v === 'antigravity') return v;
+    }
+  }
+  const explicitEnv = env.COMPACT_SWITCH_HOST?.trim().toLowerCase();
+  if (explicitEnv === 'codex' || explicitEnv === 'antigravity') return explicitEnv;
+  if (
+    (env.CODEX_THREAD_ID?.trim() || env.CODEX_CI?.trim()) &&
+    !env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+  ) {
+    return 'codex';
+  }
+  return 'antigravity';
+}
+
+export function isManagedSingleTurnCli(env = process.env) {
+  const raw = String(env.COMPACT_SWITCH_MANAGED_CLI || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+export function resolveDefaultCallerRole(env = process.env) {
+  const raw = String(env.COMPACT_SWITCH_ROLE || '').trim();
+  if (raw && /^[A-Za-z0-9_-]+$/.test(raw)) return raw;
+  return undefined;
+}
+
+export function resolveStateRoot(env = process.env, host = 'antigravity') {
+  if (host === 'codex') {
+    const explicitCodex = env.COMPACT_SWITCH_CODEX_DIR?.trim();
+    if (explicitCodex) return path.resolve(explicitCodex);
+    const explicitAgy = env.COMPACT_SWITCH_AGY_DIR?.trim();
+    if (explicitAgy) return path.join(path.resolve(explicitAgy), 'codex');
+    return path.join(resolveHomeDir(env), '.agents', 'compact-switch', 'codex');
+  }
   const explicit = env.COMPACT_SWITCH_AGY_DIR?.trim();
   if (explicit) return path.resolve(explicit);
   return path.join(resolveHomeDir(env), '.agents', 'compact-switch', 'antigravity');
@@ -38,11 +88,11 @@ function expandHomePath(raw, home) {
 }
 
 /**
- * Fault-tolerant single-file text reader:
- * - Verifies target is a regular file via `fs.statSync(p).isFile()`
- * - Strips optional UTF-8 BOM (`\uFEFF`)
- * - Never throws (returns `{ ok: false, error }` on missing, directory, or permission errors)
- */
+  * Fault-tolerant single-file text reader:
+  * - Verifies target is a regular file via `fs.statSync(p).isFile()`
+  * - Strips optional UTF-8 BOM (`\uFEFF`)
+  * - Never throws (returns `{ ok: false, error }` on missing, directory, or permission errors)
+  */
 export function safeReadTextFile(filePath) {
   if (!filePath || typeof filePath !== 'string') {
     return { ok: false, error: '路径为空' };
@@ -63,9 +113,9 @@ export function safeReadTextFile(filePath) {
 }
 
 /**
- * Safely resolve a relative subpath (`entryFile` or expanded `roleFilePattern`) inside `skillRoot`.
- * Rejects absolute paths, drive prefixes, `~`, `.`, `..`, and verifies target stays strictly inside `skillRoot`.
- */
+  * Safely resolve a relative subpath (`entryFile` or expanded `roleFilePattern`) inside `skillRoot`.
+  * Rejects absolute paths, drive prefixes, `~`, `.`, `..`, and verifies target stays strictly inside `skillRoot`.
+  */
 export function resolveSafeSubpath(skillRoot, rel) {
   const trimmed = String(rel || '').trim();
   if (!trimmed) return { ok: false, error: '配置子路径为空' };
@@ -138,12 +188,12 @@ function probeGenericRolePath(skillRoot, role) {
 }
 
 /**
- * Resolve `skillDir`, `entryPath`, and `rolePath` in priority order:
- * 1) `COMPACT_SWITCH_SKILL_DIR` (and optional `COMPACT_SWITCH_ROLE_PATTERN`)
- * 2) `~/.agents/compact-switch/config.json` (`{ skillDir, entryFile, roleFilePattern }`)
- * 3) Generic fallback probing when `skillDir` + `role` are given without `roleFilePattern`:
- *    `roles/{role}.md` -> `team/{role}/ROLE.md` -> `team/{role}/SKILL.md` -> single `.md` inside `team/{role}/`
- */
+  * Resolve `skillDir`, `entryPath`, and `rolePath` in priority order:
+  * 1) `COMPACT_SWITCH_SKILL_DIR` (and optional `COMPACT_SWITCH_ROLE_PATTERN`)
+  * 2) `~/.agents/compact-switch/config.json` (`{ skillDir, entryFile, roleFilePattern }`)
+  * 3) Generic fallback probing when `skillDir` + `role` are given without `roleFilePattern`:
+  *    `roles/{role}.md` -> `team/{role}/ROLE.md` -> `team/{role}/SKILL.md` -> single `.md` inside `team/{role}/`
+  */
 export function resolveRoleFiles(role, env = process.env) {
   const cleanRole = String(role || '').trim();
   if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
@@ -227,7 +277,7 @@ export function resolveTranscriptCandidates(conversationId, explicitPath, env = 
   if (explicitPath && typeof explicitPath === 'string') out.push(path.resolve(explicitPath));
   if (isSafeConversationId(conversationId)) {
     const home = resolveHomeDir(env);
-    for (const product of ['antigravity', 'antigravity-ide', 'antigravity-cli']) {
+    for (const product of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
       out.push(
         path.join(home, '.gemini', product, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
       );
@@ -236,47 +286,70 @@ export function resolveTranscriptCandidates(conversationId, explicitPath, env = 
   return [...new Set(out)];
 }
 
-export function sessionFilePath(conversationId, env = process.env) {
+export function sessionFilePath(conversationId, env = process.env, host = 'antigravity') {
   const safeId = String(conversationId || '').replace(/[^A-Za-z0-9._-]/g, '_');
   if (!safeId || safeId === '.' || safeId === '..') throw new Error('Missing valid conversationId');
-  return path.join(resolveStateRoot(env), 'sessions', `${safeId}.json`);
+  return path.join(resolveStateRoot(env, host), 'sessions', `${safeId}.json`);
 }
 
-export function loadSessionState(conversationId, env = process.env) {
-  const file = sessionFilePath(conversationId, env);
+export function loadSessionState(conversationId, env = process.env, host = 'antigravity') {
+  const file = sessionFilePath(conversationId, env, host);
+  const defaultRole = resolveDefaultCallerRole(env);
   const readRes = safeReadTextFile(file);
   if (!readRes.ok) {
     return {
       conversationId,
+      host,
       paused: false,
       autoGoal: undefined,
       goal: undefined,
-      role: undefined,
+      role: defaultRole,
       board: undefined,
       keep: undefined,
       keepUpdatedAt: undefined,
       armImmediateInject: false,
       peakContextTokens: 0,
       lastContextTokens: 0,
+      lastHighWaterWarnTokens: 0,
       lastStepIndex: -1,
       lastTranscriptLines: 0,
       lastInjectedAt: undefined,
       lastInjectedReason: undefined,
       compactionCount: 0,
+      pendingCompact: undefined,
     };
   }
   try {
-    return { paused: false, peakContextTokens: 0, compactionCount: 0, ...JSON.parse(readRes.text) };
+    const parsed = JSON.parse(readRes.text);
+    const loaded = {
+      paused: false,
+      peakContextTokens: 0,
+      lastHighWaterWarnTokens: 0,
+      compactionCount: 0,
+      ...parsed,
+    };
+    if (!loaded.role && defaultRole) {
+      loaded.role = defaultRole;
+    }
+    return loaded;
   } catch {
-    return { conversationId, paused: false, peakContextTokens: 0, compactionCount: 0 };
+    return {
+      conversationId,
+      host,
+      paused: false,
+      role: defaultRole,
+      peakContextTokens: 0,
+      lastHighWaterWarnTokens: 0,
+      compactionCount: 0,
+    };
   }
 }
 
-export function saveSessionState(conversationId, state, env = process.env) {
-  const file = sessionFilePath(conversationId, env);
+export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity') {
+  const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...state, conversationId }, null, 2) + '\n', 'utf8');
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...state, conversationId, host }, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, file);
   return file;
 }
@@ -286,6 +359,7 @@ export function extractCleanUserRequest(rawText) {
   const m = rawText.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   const body = (m ? m[1] : rawText).trim();
   if (!body || body.startsWith('/compact')) return '';
+  if (body.startsWith('<environment_context>') || body.startsWith('<permissions instructions>')) return '';
   return [...body].slice(0, 1500).join('');
 }
 
@@ -304,6 +378,7 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
   if (!found || !readRes) {
     return {
       exists: false,
+      host: 'antigravity',
       path: candidates[0] || '',
       bytes: 0,
       lineCount: 0,
@@ -314,6 +389,10 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
       hasExplicitCompactStep: false,
       lastCompactStepIndex: -1,
       model: undefined,
+      lastStepType: undefined,
+      lastStepStatus: undefined,
+      lastStepHasToolCalls: false,
+      lastStepCreatedAtMs: 0,
     };
   }
 
@@ -324,6 +403,10 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
   let firstUserRequest = '';
   let lastCompactStepIndex = -1;
   let model;
+  let lastStepType;
+  let lastStepStatus;
+  let lastStepHasToolCalls = false;
+  let lastStepCreatedAtMs = 0;
 
   for (const line of lines) {
     let entry;
@@ -332,32 +415,63 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     } catch {
       continue;
     }
-    if (typeof entry.step_index === 'number' && entry.step_index > lastStepIndex) {
+    const typeStr = String(entry.type || '').toUpperCase();
+    const isStepAdvance = typeof entry.step_index === 'number' ? entry.step_index >= lastStepIndex : true;
+    if (typeof entry.step_index === 'number' && entry.step_index >= lastStepIndex) {
       lastStepIndex = entry.step_index;
     }
-    if (!firstUserRequest && entry.source === 'USER_EXPLICIT' && entry.type === 'USER_INPUT') {
+    if (isStepAdvance) {
+      lastStepType = typeStr || undefined;
+      lastStepStatus = typeof entry.status === 'string' && entry.status ? entry.status.toUpperCase() : undefined;
+      lastStepHasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
+      const rawTs = entry.created_at ?? entry.timestamp ?? entry.createdAt;
+      const parsedTs =
+        typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
+      if (Number.isFinite(parsedTs) && parsedTs > 0) {
+        lastStepCreatedAtMs = parsedTs;
+      }
+    }
+
+    if (!firstUserRequest && entry.source === 'USER_EXPLICIT' && typeStr === 'USER_INPUT') {
       firstUserRequest = extractCleanUserRequest(entry.content);
     }
-    const typeStr = String(entry.type || '').toUpperCase();
-    if (
+
+    const isCheckpoint = typeStr === 'CHECKPOINT';
+    const isExplicitCompact =
+      isCheckpoint ||
       typeStr.includes('COMPACT') ||
       typeStr.includes('SUMMARY') ||
-      (entry.source === 'USER_EXPLICIT' && typeof entry.content === 'string' && /^\s*\/compact\b/i.test(extractCleanUserRequest(entry.content) || entry.content))
-    ) {
-      if (typeof entry.step_index === 'number') lastCompactStepIndex = entry.step_index;
+      (entry.source === 'USER_EXPLICIT' &&
+        typeof entry.content === 'string' &&
+        /^\s*\/compact\b/i.test(extractCleanUserRequest(entry.content) || entry.content));
+
+    if (isExplicitCompact && typeof entry.step_index === 'number') {
+      lastCompactStepIndex = entry.step_index;
     }
+
     const inTok = typeof entry.input_tokens === 'number' ? entry.input_tokens : 0;
     const cacheTok = typeof entry.cache_read_tokens === 'number' ? entry.cache_read_tokens : 0;
     const ctx = inTok + cacheTok;
-    if (ctx > 0) {
-      latestContextTokens = ctx;
-      if (ctx > maxContextTokensSeen) maxContextTokensSeen = ctx;
+    if (ctx > maxContextTokensSeen) {
+      maxContextTokensSeen = ctx;
     }
-    if (typeof entry.model === 'string' && entry.model) model = entry.model;
+    if (isExplicitCompact) {
+      // CHECKPOINT / explicit compaction entries carry pre-compaction tokens fed into the summarizer
+      // (e.g. 514k). Reset latestContextTokens to 0 until a subsequent PLANNER_RESPONSE reports real
+      // post-compaction usage, avoiding missed turn-1 detection and false turn-2 token-drop triggers.
+      latestContextTokens = 0;
+    } else if (ctx > 0) {
+      latestContextTokens = ctx;
+    }
+
+    if (typeof entry.model === 'string' && entry.model.trim()) {
+      model = entry.model.trim();
+    }
   }
 
   return {
     exists: true,
+    host: 'antigravity',
     path: found,
     bytes: readRes.size ?? Buffer.byteLength(readRes.text, 'utf8'),
     lineCount: lines.length,
@@ -368,7 +482,363 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
     lastCompactStepIndex,
     model,
+    lastStepType,
+    lastStepStatus,
+    lastStepHasToolCalls,
+    lastStepCreatedAtMs,
   };
+}
+
+function normalizePathKey(p) {
+  if (!p || typeof p !== 'string') return '';
+  const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function resolveCodexHome(env = process.env) {
+  const explicit = env.CODEX_HOME?.trim();
+  if (explicit) return path.resolve(explicit);
+  return path.join(resolveHomeDir(env), '.codex');
+}
+
+function collectCodexRolloutFiles(dir, out = []) {
+  try {
+    if (!fs.existsSync(dir)) return out;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        collectCodexRolloutFiles(full, out);
+      } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        try {
+          out.push({ path: full, name: entry.name, mtimeMs: fs.statSync(full).mtimeMs });
+        } catch {
+          // ignore race-deleted file
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return out;
+}
+
+function peekCodexRolloutMeta(filePath) {
+  const readRes = safeReadTextFile(filePath);
+  if (!readRes.ok) return null;
+  const lines = readRes.text.split(/\r?\n/);
+  let threadId = '';
+  let cwd = '';
+  const limit = Math.min(lines.length, 30);
+  for (let i = 0; i < limit; i += 1) {
+    const line = lines[i]?.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj.type === 'session_meta' && obj.payload) {
+        threadId = String(obj.payload.session_id || obj.payload.id || threadId).trim();
+        if (typeof obj.payload.cwd === 'string' && obj.payload.cwd) cwd = obj.payload.cwd;
+      } else if (obj.type === 'turn_context' && typeof obj.payload?.cwd === 'string' && obj.payload.cwd) {
+        cwd = obj.payload.cwd;
+      }
+      if (threadId && cwd) break;
+    } catch {
+      continue;
+    }
+  }
+  return { threadId, cwd, readRes };
+}
+
+/**
+  * Inspect Codex CLI / App rollout `.jsonl` under `~/.codex/sessions/`:
+  * - Matches by explicit `threadId` (`CODEX_THREAD_ID`, e.g. `rollout-*<threadId>.jsonl`) OR by `cwd === process.cwd()`
+  * - Reads last `event_msg` (`payload.type === 'token_count'`) `payload.info.last_token_usage.input_tokens`
+  *   (OpenAI Responses `input_tokens` ALREADY includes `cached_input_tokens` — never double-add!)
+  * - Extracts model (`thread_settings_applied` / `turn_context`), first user prompt, and turn completion (`task_complete`).
+  */
+export function inspectCodexTranscript({
+  threadId,
+  cwd = process.cwd(),
+  explicitPath,
+  env = process.env,
+} = {}) {
+  const cleanThreadId =
+    typeof threadId === 'string' &&
+    isSafeConversationId(threadId.trim()) &&
+    threadId.trim() !== 'default-session' &&
+    threadId.trim() !== 'codex-default'
+      ? threadId.trim()
+      : env.CODEX_THREAD_ID?.trim() || '';
+
+  let targetPath = '';
+  let readRes = null;
+
+  if (explicitPath && typeof explicitPath === 'string') {
+    const res = safeReadTextFile(path.resolve(explicitPath));
+    if (res.ok) {
+      targetPath = path.resolve(explicitPath);
+      readRes = res;
+    }
+  }
+
+  if (!readRes) {
+    const sessionsRoot = path.join(resolveCodexHome(env), 'sessions');
+    const files = collectCodexRolloutFiles(sessionsRoot).sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    if (cleanThreadId) {
+      const needle = cleanThreadId.toLowerCase();
+      const matched = files.find((f) => f.name.toLowerCase().includes(needle));
+      if (matched) {
+        const res = safeReadTextFile(matched.path);
+        if (res.ok) {
+          targetPath = matched.path;
+          readRes = res;
+        }
+      }
+    }
+
+    if (!readRes && cwd) {
+      const wantCwd = normalizePathKey(cwd);
+      const scanLimit = Math.min(files.length, 35);
+      for (let i = 0; i < scanLimit; i += 1) {
+        const peeked = peekCodexRolloutMeta(files[i].path);
+        if (!peeked) continue;
+        if (cleanThreadId && peeked.threadId && peeked.threadId === cleanThreadId) {
+          targetPath = files[i].path;
+          readRes = peeked.readRes;
+          break;
+        }
+        if (!cleanThreadId && peeked.cwd && normalizePathKey(peeked.cwd) === wantCwd) {
+          targetPath = files[i].path;
+          readRes = peeked.readRes;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!targetPath || !readRes) {
+    return {
+      exists: false,
+      host: 'codex',
+      threadId: cleanThreadId || undefined,
+      path: '',
+      bytes: 0,
+      lineCount: 0,
+      lastStepIndex: -1,
+      latestContextTokens: 0,
+      maxContextTokensSeen: 0,
+      firstUserRequest: '',
+      hasExplicitCompactStep: false,
+      lastCompactStepIndex: -1,
+      model: undefined,
+      cwd: undefined,
+      lastStepType: undefined,
+      lastStepStatus: undefined,
+      lastStepHasToolCalls: false,
+      lastStepCreatedAtMs: 0,
+    };
+  }
+
+  const lines = readRes.text.split(/\r?\n/).filter(Boolean);
+  let resolvedThreadId = cleanThreadId || undefined;
+  let resolvedCwd;
+  let lastStepIndex = -1;
+  let latestContextTokens = 0;
+  let maxContextTokensSeen = 0;
+  let firstUserRequest = '';
+  let lastCompactStepIndex = -1;
+  let model;
+  let lastStepType;
+  let lastStepStatus;
+  let lastStepHasToolCalls = false;
+  let lastStepCreatedAtMs = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    let entry;
+    try {
+      entry = JSON.parse(lines[idx]);
+    } catch {
+      continue;
+    }
+
+    const stepIdx = typeof entry.ordinal === 'number' ? entry.ordinal : idx;
+    if (stepIdx >= lastStepIndex) {
+      lastStepIndex = stepIdx;
+    }
+
+    const rawTs = entry.timestamp ?? entry.created_at;
+    const parsedTs =
+      typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
+    if (Number.isFinite(parsedTs) && parsedTs > 0) {
+      lastStepCreatedAtMs = parsedTs;
+    }
+
+    const topType = String(entry.type || '');
+    const payload = entry.payload || {};
+    const subType = String(payload.type || '');
+
+    if (topType === 'session_meta') {
+      const sid = String(payload.session_id || payload.id || '').trim();
+      if (sid) resolvedThreadId = sid;
+      if (typeof payload.cwd === 'string' && payload.cwd) resolvedCwd = payload.cwd;
+      if (typeof payload.model === 'string' && payload.model.trim()) model = payload.model.trim();
+    } else if (topType === 'turn_context') {
+      if (typeof payload.cwd === 'string' && payload.cwd) resolvedCwd = payload.cwd;
+      if (typeof payload.model === 'string' && payload.model.trim()) model = payload.model.trim();
+    } else if (topType === 'event_msg') {
+      if (subType === 'thread_settings_applied') {
+        const m = payload.thread_settings?.model;
+        if (typeof m === 'string' && m.trim()) model = m.trim();
+      } else if (subType === 'token_count') {
+        // OpenAI Responses `input_tokens` ALREADY includes `cached_input_tokens`! Do NOT add them together.
+        const inTok = payload.info?.last_token_usage?.input_tokens;
+        if (typeof inTok === 'number' && inTok > 0) {
+          latestContextTokens = inTok;
+          if (inTok > maxContextTokensSeen) maxContextTokensSeen = inTok;
+        }
+      } else if (subType === 'user_message' && typeof payload.message === 'string') {
+        const cleaned = extractCleanUserRequest(payload.message);
+        if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
+        if (/^\s*\/compact\b/i.test(payload.message.trim())) {
+          lastCompactStepIndex = stepIdx;
+          latestContextTokens = 0;
+        }
+      } else if (subType === 'item_completed' && payload.item?.type === 'UserMessage') {
+        const blocks = Array.isArray(payload.item.content) ? payload.item.content : [];
+        const joined = blocks
+          .map((b) => (typeof b?.text === 'string' ? b.text : ''))
+          .filter(Boolean)
+          .join('\n');
+        const cleaned = extractCleanUserRequest(joined);
+        if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
+        if (/^\s*\/compact\b/i.test(joined.trim())) {
+          lastCompactStepIndex = stepIdx;
+          latestContextTokens = 0;
+        }
+      } else if (subType === 'task_started') {
+        lastStepType = 'TASK_STARTED';
+        lastStepStatus = 'RUNNING';
+        lastStepHasToolCalls = true;
+      } else if (subType === 'task_complete' || subType === 'turn_complete') {
+        lastStepType = 'TASK_COMPLETE';
+        lastStepStatus = 'DONE';
+        lastStepHasToolCalls = false;
+      } else if (subType === 'context_compacted' || subType === 'compacted') {
+        lastCompactStepIndex = stepIdx;
+        latestContextTokens = 0;
+      }
+    } else if (topType === 'compacted') {
+      lastCompactStepIndex = stepIdx;
+      latestContextTokens = 0;
+    } else if (topType === 'response_item') {
+      if (subType === 'function_call' || subType === 'custom_tool_call') {
+        lastStepType = 'TOOL_CALL';
+        lastStepStatus = 'RUNNING';
+        lastStepHasToolCalls = true;
+      } else if (subType === 'message' && payload.role === 'user') {
+        const blocks = Array.isArray(payload.content) ? payload.content : [];
+        const joined = blocks
+          .map((b) => (typeof b?.text === 'string' ? b.text : ''))
+          .filter(Boolean)
+          .join('\n');
+        const cleaned = extractCleanUserRequest(joined);
+        if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
+      }
+    }
+  }
+
+  return {
+    exists: true,
+    host: 'codex',
+    threadId: resolvedThreadId,
+    cwd: resolvedCwd,
+    path: targetPath,
+    bytes: readRes.size ?? Buffer.byteLength(readRes.text, 'utf8'),
+    lineCount: lines.length,
+    lastStepIndex,
+    latestContextTokens,
+    maxContextTokensSeen,
+    firstUserRequest,
+    hasExplicitCompactStep: lastCompactStepIndex >= 0,
+    lastCompactStepIndex,
+    model,
+    lastStepType,
+    lastStepStatus,
+    lastStepHasToolCalls,
+    lastStepCreatedAtMs,
+  };
+}
+
+export function inspectHostTranscript({
+  host = 'antigravity',
+  conversationId,
+  cwd = process.cwd(),
+  explicitPath,
+  env = process.env,
+} = {}) {
+  if (host === 'codex') {
+    return inspectCodexTranscript({ threadId: conversationId, cwd, explicitPath, env });
+  }
+  return inspectTranscript(conversationId, explicitPath, env);
+}
+
+/**
+  * Locate real `agy.exe` (preferring `%LOCALAPPDATA%\agy\bin\agy.exe` directly to avoid broken `.cmd` wrappers).
+  */
+export function resolveAgyExecutable(env = process.env) {
+  const explicit = env.COMPACT_SWITCH_AGY_EXE?.trim();
+  if (explicit && isRegularFile(explicit)) return path.resolve(explicit);
+
+  if (process.platform === 'win32') {
+    const localCandidate = path.join(resolveLocalAppData(env), 'agy', 'bin', 'agy.exe');
+    if (isRegularFile(localCandidate)) return localCandidate;
+  }
+
+  const homeBin = path.join(
+    resolveHomeDir(env),
+    '.local',
+    'bin',
+    process.platform === 'win32' ? 'agy.cmd' : 'agy'
+  );
+  if (isRegularFile(homeBin)) return homeBin;
+  return process.platform === 'win32' ? 'agy.exe' : 'agy';
+}
+
+/**
+  * Locate latest `codex.exe` under `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` sorted by mtime descending,
+  * falling back to `CODEX_CLI_PATH` or `codex` on PATH.
+  */
+export function resolveCodexExecutable(env = process.env) {
+  const explicit = env.COMPACT_SWITCH_CODEX_EXE?.trim();
+  if (explicit && isRegularFile(explicit)) return path.resolve(explicit);
+
+  if (process.platform === 'win32') {
+    const binRoot = path.join(resolveLocalAppData(env), 'OpenAI', 'Codex', 'bin');
+    try {
+      if (fs.existsSync(binRoot) && fs.statSync(binRoot).isDirectory()) {
+        const candidates = [];
+        for (const d of fs.readdirSync(binRoot, { withFileTypes: true })) {
+          if (!d.isDirectory()) continue;
+          const exe = path.join(binRoot, d.name, 'codex.exe');
+          if (isRegularFile(exe)) {
+            candidates.push({ exe, mtimeMs: fs.statSync(exe).mtimeMs });
+          }
+        }
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          return candidates[0].exe;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const cliPathEnv = env.CODEX_CLI_PATH?.trim();
+  if (cliPathEnv && isRegularFile(cliPathEnv)) return path.resolve(cliPathEnv);
+
+  return process.platform === 'win32' ? 'codex.exe' : 'codex';
 }
 
 export function boardTop(text) {
@@ -472,27 +942,155 @@ export function buildResidentPayload(state, env = process.env) {
     }
   }
 
-  const header = `【反重力压缩开关 · 防失忆原样恢复】检测到上下文压缩或换新恢复（时间：${new Date().toISOString()}）。以下总目标、你压缩前给自己的留言与常驻规范均为磁盘原样读取，严禁遗忘或偏离：`;
+  const hostLabel = state.host === 'codex' ? 'Codex 压缩开关' : '反重力压缩开关';
+  const header = `【${hostLabel} · 防失忆原样恢复】检测到上下文压缩或换新恢复（时间：${new Date().toISOString()}）。以下总目标、你压缩前给自己的留言与常驻规范均为磁盘原样读取，严禁遗忘或偏离：`;
   const fullText = blocks.length > 0 ? [header, ...blocks].join('\n\n') : '';
   return { text: fullText, parts, totalChars: [...fullText].length };
 }
 
+export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt } = {}) {
+  const cleanContinue =
+    typeof continuePrompt === 'string' && continuePrompt.trim()
+      ? continuePrompt.replace(/\s+/g, ' ').trim()
+      : '请按恢复的【压缩前要求原样保留的话】中的“下一步第一件事”直接继续推进';
+
+  if (host === 'codex') {
+    return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后第一步请立即调用 compact_switch_status({ restore: true }) 原样取回磁盘锁存的完整【总目标 + keep 自留原话 + 角色卡 + 看板顶】，随后${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
+  }
+
+  return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后 PreInvocation 钩子会自动注回总目标与 keep 原话，${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
+}
+
+export function buildHandoverPrompt({ conversationId, state, env = process.env }) {
+  const resident = buildResidentPayload(state, env);
+  return [
+    `【压缩开关 · 主动换新接力会话】（接棒自原会话 \`${conversationId}\`）`,
+    resident.text ||
+      `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
+    '请直接从上方【压缩前要求原样保留的话】中的“下一步第一件事”无缝继续推进，无需重复寒暄。',
+  ].join('\n\n');
+}
+
+export function armPendingCompactTicket({
+  host = 'antigravity',
+  state,
+  transcript,
+  continuePrompt,
+  nowMs = Date.now(),
+}) {
+  const slashCommand = buildCompactSlashCommand({ host, state, continuePrompt });
+  const pending = {
+    ticket: crypto.randomUUID(),
+    host,
+    armedAtStepIndex: typeof transcript?.lastStepIndex === 'number' ? transcript.lastStepIndex : -1,
+    createdAtMs: nowMs,
+    slashCommand,
+    consumedAt: null,
+    reportStatus: null,
+    reportDetail: null,
+  };
+  state.pendingCompact = pending;
+  return pending;
+}
+
+export function consumePendingCompactTicket({
+  host = 'antigravity',
+  conversationId,
+  ticket,
+  action = 'poll_and_consume',
+  force = false,
+  reportStatus,
+  detail,
+  transcriptPath,
+  cwd = process.cwd(),
+  nowMs = Date.now(),
+  env = process.env,
+}) {
+  const state = loadSessionState(conversationId, env, host);
+  const pending = state.pendingCompact;
+
+  if (action === 'report') {
+    if (!pending || !ticket || pending.ticket !== ticket) {
+      return { status: 'already_consumed' };
+    }
+    pending.reportStatus = reportStatus || 'reported';
+    pending.reportDetail = detail || null;
+    pending.reportedAt = new Date(nowMs).toISOString();
+    if (force && !pending.consumedAt) {
+      pending.consumedAt = pending.reportedAt;
+    }
+    saveSessionState(conversationId, state, env, host);
+    return { status: 'recorded', reportStatus: pending.reportStatus };
+  }
+
+  if (!pending || !ticket || pending.ticket !== ticket || pending.consumedAt) {
+    return { status: 'already_consumed' };
+  }
+
+  const rawTtl = env.COMPACT_SWITCH_TICKET_TTL_MS;
+  const ttlMs =
+    rawTtl !== undefined && String(rawTtl).trim() !== '' ? Number(rawTtl) : DEFAULT_TICKET_TTL_MS;
+  if (!force && Number.isFinite(ttlMs) && ttlMs > 0 && nowMs - pending.createdAtMs > ttlMs) {
+    pending.consumedAt = new Date(nowMs).toISOString();
+    pending.idleTrigger = 'expired';
+    saveSessionState(conversationId, state, env, host);
+    return { status: 'already_consumed', reason: 'expired' };
+  }
+
+  const effectiveHost = pending.host || host;
+  const transcript = inspectHostTranscript({
+    host: effectiveHost,
+    conversationId,
+    cwd,
+    explicitPath: transcriptPath,
+    env,
+  });
+
+  const plannerIdle =
+    transcript.lastStepIndex > pending.armedAtStepIndex &&
+    (transcript.lastStepType === 'PLANNER_RESPONSE' || transcript.lastStepType === 'TASK_COMPLETE') &&
+    transcript.lastStepStatus === 'DONE' &&
+    !transcript.lastStepHasToolCalls;
+
+  const timeoutIdle =
+    nowMs - pending.createdAtMs >= 6500 &&
+    (transcript.lastStepCreatedAtMs <= 0 || nowMs - transcript.lastStepCreatedAtMs >= 1800);
+
+  if (!force && !plannerIdle && !timeoutIdle) {
+    return {
+      status: 'waiting',
+      lastStepIndex: transcript.lastStepIndex,
+      lastStepType: transcript.lastStepType || null,
+    };
+  }
+
+  pending.consumedAt = new Date(nowMs).toISOString();
+  pending.idleTrigger = force ? 'manual_force' : plannerIdle ? 'planner_done' : 'timeout_fallback';
+  saveSessionState(conversationId, state, env, host);
+  return {
+    status: 'ready',
+    slashCommand: pending.slashCommand,
+    idleTrigger: pending.idleTrigger,
+  };
+}
+
 /**
- * Evaluate PreInvocation / SessionStart hook logic:
- * - Captures initial user goal automatically on turn 1 so auto-compact can NEVER lose it.
- * - Detects compaction via:
- *   1) `/compact` in lastUserInput
- *   2) New explicit compact/summary step in transcript.jsonl
- *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
- *   4) Transcript line-count shrinkage
- *   5) Explicit `armImmediateInject` flag
- * - Injects at 0 token cost on ordinary turns, and 100% resurrects immediately after compaction!
- */
+  * Evaluate Antigravity PreInvocation / SessionStart hook logic:
+  * - Captures initial user goal automatically on turn 1 so auto-compact can NEVER lose it.
+  * - Detects compaction via:
+  *   1) New explicit CHECKPOINT / compact / summary step in transcript.jsonl
+  *   2) `/compact` in lastUserInput
+  *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
+  *   4) Transcript line-count shrinkage
+  *   5) Explicit `armImmediateInject` flag
+  * - Emits lightweight high-water warning (>= 300k default, +80k step cooldown) when context grows heavy.
+  * - Injects at 0 token cost on ordinary turns, and 100% resurrects immediately after compaction!
+  */
 export function evaluateHookPayload(payload = {}, env = process.env) {
   const conversationId = payload.conversationId || env.ANTIGRAVITY_CONVERSATION_ID;
   if (!conversationId) return {};
 
-  const state = loadSessionState(conversationId, env);
+  const state = loadSessionState(conversationId, env, 'antigravity');
   if (state.paused) return {};
 
   const transcript = inspectTranscript(conversationId, payload.transcriptPath, env);
@@ -508,14 +1106,13 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
   let compactionReason = null;
   const lastInputRaw = String(payload.lastUserInput || '').trim();
 
-  if (/^\/compact\b/i.test(lastInputRaw)) {
-    compactionReason = 'user-slash-compact';
-  } else if (
+  if (
     transcript.hasExplicitCompactStep &&
     transcript.lastCompactStepIndex > (state.lastInjectedCompactStep ?? -1)
   ) {
     compactionReason = `transcript-compact-step-${transcript.lastCompactStepIndex}`;
-    state.lastInjectedCompactStep = transcript.lastCompactStepIndex;
+  } else if (/^\/compact\b/i.test(lastInputRaw)) {
+    compactionReason = 'user-slash-compact';
   } else if (
     state.peakContextTokens >= 30000 &&
     transcript.latestContextTokens > 0 &&
@@ -534,17 +1131,45 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
     compactionReason = 'explicit-inject-armed';
   }
 
+  let shouldWarnHighWater = false;
+  const rawWarn = env.COMPACT_SWITCH_WARN_TOKENS;
+  const warnTokens =
+    rawWarn !== undefined && String(rawWarn).trim() !== '' ? Number(rawWarn) : DEFAULT_WARN_TOKENS;
+
   // Update telemetry watermarks
   if (compactionReason) {
+    if (
+      transcript.hasExplicitCompactStep &&
+      transcript.lastCompactStepIndex > (state.lastInjectedCompactStep ?? -1)
+    ) {
+      state.lastInjectedCompactStep = transcript.lastCompactStepIndex;
+    }
     state.peakContextTokens = transcript.latestContextTokens || 0;
+    state.lastHighWaterWarnTokens = 0;
     state.armImmediateInject = false;
+    if (state.pendingCompact && !state.pendingCompact.consumedAt) {
+      state.pendingCompact.consumedAt = new Date().toISOString();
+    }
     state.compactionCount = (state.compactionCount || 0) + 1;
     state.lastInjectedAt = new Date().toISOString();
     state.lastInjectedReason = compactionReason;
     dirty = true;
-  } else if (transcript.latestContextTokens > (state.peakContextTokens || 0)) {
-    state.peakContextTokens = transcript.latestContextTokens;
-    dirty = true;
+  } else {
+    if (transcript.latestContextTokens > (state.peakContextTokens || 0)) {
+      state.peakContextTokens = transcript.latestContextTokens;
+      dirty = true;
+    }
+    if (
+      Number.isFinite(warnTokens) &&
+      warnTokens > 0 &&
+      transcript.latestContextTokens >= warnTokens &&
+      (!state.lastHighWaterWarnTokens ||
+        transcript.latestContextTokens - state.lastHighWaterWarnTokens >= WARN_STEP_DELTA_TOKENS)
+    ) {
+      state.lastHighWaterWarnTokens = transcript.latestContextTokens;
+      shouldWarnHighWater = true;
+      dirty = true;
+    }
   }
 
   if (transcript.latestContextTokens !== state.lastContextTokens) {
@@ -560,30 +1185,48 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
     dirty = true;
   }
 
-  if (dirty) saveSessionState(conversationId, state, env);
+  if (dirty) saveSessionState(conversationId, state, env, 'antigravity');
 
-  if (!compactionReason) return {};
+  if (compactionReason) {
+    const resident = buildResidentPayload(state, env);
+    if (!resident.text) return {};
 
-  const resident = buildResidentPayload(state, env);
-  if (!resident.text) return {};
-
-  return {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: resident.text,
-          metadata: {
-            user_markdown: `> **压缩开关护盾已生效**（触发原因：\`${compactionReason}\`）—— 已原样找回总目标${state.keep ? '、自留原话' : ''}${state.role ? `与 \`${state.role}\` 角色卡` : ''}${state.board ? '及看板顶' : ''}（共 ${resident.totalChars.toLocaleString('en-US')} 字）。`,
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: resident.text,
+            metadata: {
+              user_markdown: `> **压缩开关护盾已生效**（触发原因：\`${compactionReason}\`）—— 已原样找回总目标${state.keep ? '、自留原话' : ''}${state.role ? `与 \`${state.role}\` 角色卡` : ''}${state.board ? '及看板顶' : ''}（共 ${resident.totalChars.toLocaleString('en-US')} 字）。`,
+            },
           },
         },
-      },
-    ],
-  };
+      ],
+    };
+  }
+
+  if (shouldWarnHighWater) {
+    const warnText = `【压缩开关 · 高水位提醒】当前会话上下文已达 ${transcript.latestContextTokens.toLocaleString('en-US')} tokens（预警线 ${warnTokens.toLocaleString('en-US')} tokens）。请在当前小节收尾后主动调用 \`compact_switch_compact({ keep: "...", mode: "compact" })\` 锁存关键进展与下一步第一件事，并直接结束本轮回复以自动触发原地 \`/compact\` 压缩续跑。`;
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: warnText,
+            metadata: {
+              user_markdown: `> **压缩开关高水位预警**：当前上下文 \`${transcript.latestContextTokens.toLocaleString('en-US')}\` tokens，已提醒 Agent 收尾后自主触发 \`/compact\`。`,
+            },
+          },
+        },
+      ],
+    };
+  }
+
+  return {};
 }
 
 /**
- * Parse `ANTIGRAVITY_LS_ADDRESS` supporting with/without `http://` (or `https://`) and IPv4/IPv6/localhost loopback checks.
- */
+  * Parse `ANTIGRAVITY_LS_ADDRESS` supporting with/without `http://` (or `https://`) and IPv4/IPv6/localhost loopback checks.
+  */
 export function parseLoopbackLsAddress(rawAddr) {
   const trimmed = String(rawAddr || '').trim();
   if (!trimmed) throw new Error('Empty ANTIGRAVITY_LS_ADDRESS');
@@ -616,9 +1259,9 @@ export function parseLoopbackLsAddress(rawAddr) {
 }
 
 /**
- * Call Antigravity local ConversationService over HTTP+JSON (strictly loopback, bypassing proxies)
- * to proactively hand over a bloated session into a brand-new clean conversation with verbatim self-memo!
- */
+  * Call Antigravity local ConversationService over HTTP+JSON (strictly loopback, bypassing proxies)
+  * to proactively hand over a bloated session into a brand-new clean conversation with verbatim self-memo!
+  */
 export function postConversationService(method, body, env = process.env) {
   return new Promise((resolve, reject) => {
     const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
@@ -626,7 +1269,7 @@ export function postConversationService(method, body, env = process.env) {
     if (!addr || !csrf) {
       reject(
         new Error(
-          'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `node "$HOME/.gemini/config/plugins/compact-switch/bin/compact-cli.mjs" handover` via run_command, or ask user to type `/compact` (your keep memo is already safely armed!).'
+          'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `compact-switch handover` via run_command, or use mode="compact" to auto-trigger `/compact` in-place.'
         )
       );
       return;
@@ -651,6 +1294,7 @@ export function postConversationService(method, body, env = process.env) {
           'content-length': Buffer.byteLength(payload),
           'connect-protocol-version': '1',
           'x-antigravity-csrf-token': csrf,
+          'x-codeium-csrf-token': csrf,
         },
       },
       (res) => {
@@ -681,27 +1325,57 @@ export function postConversationService(method, body, env = process.env) {
 export async function performProactiveHandover({
   conversationId,
   state,
+  transcript,
   title,
   model,
   archiveCurrent = false,
   env = process.env,
 }) {
-  const resident = buildResidentPayload(state, env);
-  const promptText = [
-    `【压缩开关 · 主动换新接力会话】（接棒自原会话 \`${conversationId}\`）`,
-    resident.text || `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
-    '请直接从上方【压缩前要求原样保留的话】中的“下一步第一件事”无缝继续推进，无需重复寒暄。',
-  ].join('\n\n');
+  const tx = transcript || inspectTranscript(conversationId, undefined, env);
+  const promptText = buildHandoverPrompt({ conversationId, state, env });
 
-  const reqBody = {
+  let effectiveTitle = typeof title === 'string' && title.trim() ? title.trim() : '';
+  if (!effectiveTitle && conversationId) {
+    try {
+      const currentConv = await postConversationService('GetConversation', { conversationId }, env);
+      const convObj = currentConv?.conversation || currentConv;
+      const rawTitle = String(convObj?.annotations?.title || convObj?.state?.summary || '').trim();
+      if (rawTitle) {
+        effectiveTitle = rawTitle.startsWith('[续]') ? rawTitle : `[续] ${rawTitle}`;
+      }
+    } catch {
+      // Non-fatal if GetConversation fails
+    }
+  }
+
+  const explicitModel = typeof model === 'string' && model.trim() ? model.trim() : '';
+  const transcriptModel = typeof tx?.model === 'string' && tx.model.trim() ? tx.model.trim() : '';
+  let usedModel = explicitModel || transcriptModel || 'pro';
+
+  const baseReqBody = {
     ...(env.ANTIGRAVITY_PROJECT_ID ? { projectId: env.ANTIGRAVITY_PROJECT_ID } : {}),
-    ...(title ? { title } : {}),
-    ...(model ? { model } : {}),
+    ...(effectiveTitle ? { title: effectiveTitle } : {}),
     tags: ['compact-switch-handover'],
     prompt: [{ text: promptText }],
   };
 
-  const created = await postConversationService('CreateConversation', reqBody, env);
+  let created;
+  try {
+    created = await postConversationService(
+      'CreateConversation',
+      { ...baseReqBody, ...(usedModel ? { model: usedModel } : {}) },
+      env
+    );
+  } catch (err) {
+    const errMsg = String(err?.message || '');
+    if (!explicitModel && usedModel !== 'pro' && /\bHTTP\s+400\b/i.test(errMsg)) {
+      usedModel = 'pro';
+      created = await postConversationService('CreateConversation', { ...baseReqBody, model: 'pro' }, env);
+    } else {
+      throw err;
+    }
+  }
+
   const newId = created?.conversation?.id;
   if (newId) {
     saveSessionState(
@@ -716,9 +1390,11 @@ export async function performProactiveHandover({
         keep: state.keep,
         keepUpdatedAt: new Date().toISOString(),
         peakContextTokens: 0,
+        lastHighWaterWarnTokens: 0,
         compactionCount: 0,
       },
-      env
+      env,
+      'antigravity'
     );
   }
   if (archiveCurrent && conversationId) {
@@ -728,5 +1404,10 @@ export async function performProactiveHandover({
       env
     ).catch(() => {});
   }
-  return { newConversationId: newId, created };
+  return {
+    newConversationId: newId,
+    model: usedModel,
+    title: effectiveTitle || undefined,
+    created,
+  };
 }
