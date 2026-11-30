@@ -22,6 +22,7 @@ import {
 
 const PENDING = { plugin: 'compact-switch', key: 'pending' } as const
 const LAST = { plugin: 'compact-switch', key: 'last' } as const
+const LAST_KEEP = { plugin: 'compact-switch', key: 'last-keep-at' } as const
 const ERROR = { plugin: 'compact-switch', key: 'error' } as const
 
 const SECTION_ID = 'compact-switch:resident'
@@ -39,6 +40,8 @@ export const INSTRUCTIONS_LEAD =
 const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用不算数，没有读写任何状态。'
 /** 代发 /compact 前等一下：不在工具钩子里直接调（那里会被拒），交给定时器。 */
 const SEND_DELAY_MS = 500
+const DEFAULT_STALE_KEEP_TOKENS = 250_000
+const STALE_KEEP_MAX_AGE_MS = 3_600_000
 const PHASES: readonly CompactSwitchPhase[] = ['waiting', 'sent', 'compacting']
 
 /**
@@ -423,6 +426,7 @@ export const register: Register = on => {
       return { deny: '待压的要求一直在变，这次没有记下，稍后再调。' }
     }
     try {
+      await $.state.set(LAST_KEEP, now)
       await $.state.set(ERROR, null)
       if (createdId !== undefined) scheduleSend($, createdId)
       return {
@@ -459,8 +463,10 @@ export const register: Register = on => {
 
     // summary 是本地估算，不调计数接口
     let categories: readonly { name: string; tokens: number; kind: string }[] | undefined
+    let contextTokens: number | undefined
     try {
       const { context } = await $.session.usage({ breakdown: 'summary' })
+      contextTokens = context.tokens
       const b = context.breakdown
       categories = b?.categories
       if (b === undefined) lines.push('自动压缩：读不到（没有细分）')
@@ -489,6 +495,14 @@ export const register: Register = on => {
     lines.push(`暂停：${saved.paused ? '是（/compact-switch on 恢复）' : '否'}`)
 
     const last = (await $.state.get(LAST)).value
+    if ((contextTokens ?? 0) >= DEFAULT_STALE_KEEP_TOKENS) {
+      const lastKeepAt = (await $.state.get(LAST_KEEP)).value
+      const pendingAt = isKnown(pending) ? pending.at : undefined
+      const keepAt = Math.max(lastKeepAt ?? (last?.isOurs ? last.at : -Infinity), pendingAt ?? -Infinity)
+      if (now - keepAt >= STALE_KEEP_MAX_AGE_MS) {
+        lines.push('⚠️ 预警：当前上下文至少 250,000 tokens，keep 尚未记录或已满 1 小时未刷新。请立即先调用 compact 刷新 keep。')
+      }
+    }
     if (last) {
       const from = { manual: '/compact', auto: '系统自动', plugin: '插件' }[last.trigger] ?? last.trigger
       const fmt = (n: number | null) => (n === null ? '未知' : n.toLocaleString('en-US'))

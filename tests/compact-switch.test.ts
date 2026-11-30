@@ -595,6 +595,41 @@ test('status 报会话 id、加载时的插件版本和实际加载的安装目�
   expect(world.breakdowns).not.toContain('full')
 })
 
+test('高水位 status 在没有待压留言且记录满一小时时提醒刷新 keep', async ($, on) => {
+  const { clock, world } = setup(on, FILES)
+  await start($)
+  expect(await status($)).toContain('⚠️ 预警')
+  await $.tool.call({ tool: COMPACT, keep: '原话' })
+  expect(await status($)).not.toContain('⚠️ 预警')
+  await clock.advance(500)
+  await runQueued($, world, clock)
+  expect(await status($)).not.toContain('⚠️ 预警')
+  await clock.advance(3_600_000)
+  expect(await status($)).toContain('⚠️ 预警')
+})
+
+test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) => {
+  setup(on, FILES)
+  await start($)
+  await runCompact($, undefined)
+  const text = await status($)
+  expect(text).toContain('上次压缩：/compact')
+  expect(text).toContain('⚠️ 预警')
+})
+
+test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
+  const { clock, world } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '本轮还在运行' })
+  await clock.advance(3_599_999)
+  expect(await status($)).not.toContain('⚠️ 预警')
+  await clock.advance(1)
+  const stale = await status($)
+  expect(stale).toContain('待压的要求：有')
+  expect(stale).toContain('⚠️ 预警')
+  await runQueued($, world, clock)
+})
+
 test('安装目录按当前用户目录或 CLAUDE_CONFIG_DIR 识别本地常驻、市场安装与按会话装，别的只说按目录加载', async () => {
   const home = '\\tmp\\tester'
   const RESIDENT = '常驻的那一份，所有会话共用，别删'
@@ -826,10 +861,10 @@ test('看板超长截断，字数只算原文；文件缺失不出错；暂停�
   await $.tool.call({ tool: STATUS, board: 'LONG.md' })
   text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
   expect(text).toContain('（以下截断，原文见文件）')
-  expect(text).toContain('字'.repeat(5990))
-  expect(text).not.toContain('字'.repeat(6000))
+  expect(text).toContain('字'.repeat(1490))
+  expect(text).not.toContain('字'.repeat(1501))
   const now = await status($)
-  expect(now).toContain('：6,000 字，超过 6000 字，已截断')
+  expect(now).toContain('：1,500 字，超过 1500 字，已截断')
 
   world.files['/tmp/repo/LONG.md'] = '# 短看板'
   await $.command.run(command('off'))

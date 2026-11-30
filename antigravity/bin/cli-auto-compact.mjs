@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Detached CLI auto-compact daemon for headless / terminal sessions without MCP App iframe UI:
 // - Antigravity CLI (`agy`): waits until current turn's final PLANNER_RESPONSE is DONE, atomically consumes
-//   the single-use ticket, and invokes `agy.exe --conversation <convId> -p "/compact ..." --dangerously-skip-permissions`.
+//   the single-use ticket, and invokes `agy.exe --conversation <convId> -p "/compact ..."`.
 // - Codex CLI (`codex`): waits until current turn's `task_complete` event lands in rollout `.jsonl`, atomically
 //   consumes the single-use ticket, and invokes `codex.exe queue --thread <threadId> --message "/compact ..." --resume`.
 import { execFile } from 'node:child_process';
@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   consumePendingCompactTicket,
+  isManagedSingleTurnCli,
   resolveAgyExecutable,
   resolveCodexExecutable,
 } from '../src/core.mjs';
@@ -78,6 +79,7 @@ export async function runCliAutoCompact({
   transcriptPath,
   env = process.env,
 } = {}) {
+  if (isManagedSingleTurnCli(env)) return { ok: false, reason: 'managed_cli' };
   if (!id || !ticket) {
     return { ok: false, reason: 'missing_id_or_ticket' };
   }
@@ -153,7 +155,7 @@ export async function runCliAutoCompact({
     const agyBin = resolveAgyExecutable(env);
     await runExecFile(
       agyBin,
-      ['--conversation', id, '-p', slashCommand, '--dangerously-skip-permissions'],
+      ['--conversation', id, '-p', slashCommand],
       { cwd, env }
     );
     consumePendingCompactTicket({

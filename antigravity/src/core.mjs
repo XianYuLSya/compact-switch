@@ -8,13 +8,16 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
-export const PLUGIN_VERSION = '1.2.0';
+export const PLUGIN_VERSION = '1.3.0';
 export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
-export const BOARD_LIMIT = 6000;
+export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
 export const DEFAULT_WARN_TOKENS = 300000;
+export const DEFAULT_STALE_KEEP_TOKENS = 250000;
+export const STALE_KEEP_MAX_AGE_MS = 3600000;
 export const WARN_STEP_DELTA_TOKENS = 80000;
 export const DEFAULT_TICKET_TTL_MS = 120000;
 
@@ -40,6 +43,8 @@ export function detectHost({ argv = [], env = process.env } = {}) {
       if (v === 'codex' || v === 'antigravity') return v;
     }
   }
+  if (env.FUTUREAIDE_MANAGED_TARGET === 'codex-cli') return 'codex';
+  if (env.FUTUREAIDE_MANAGED_TARGET === 'agy-cli') return 'antigravity';
   const explicitEnv = env.COMPACT_SWITCH_HOST?.trim().toLowerCase();
   if (explicitEnv === 'codex' || explicitEnv === 'antigravity') return explicitEnv;
   if (
@@ -51,15 +56,91 @@ export function detectHost({ argv = [], env = process.env } = {}) {
   return 'antigravity';
 }
 
+export function isFutureAideManagedCli(env = process.env) {
+  return String(env.FUTUREAIDE_MANAGED_CLI || '').trim() === '1';
+}
+
 export function isManagedSingleTurnCli(env = process.env) {
   const raw = String(env.COMPACT_SWITCH_MANAGED_CLI || '').trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'yes';
+  return raw === '1' || raw === 'true' || raw === 'yes' || isFutureAideManagedCli(env);
 }
 
 export function resolveDefaultCallerRole(env = process.env) {
   const raw = String(env.COMPACT_SWITCH_ROLE || '').trim();
   if (raw && /^[A-Za-z0-9_-]+$/.test(raw)) return raw;
+  const role = String(env.FUTUREAIDE_CALLER_ROLE || '').trim();
+  if (/^(领队(?:\s*\/\s*主策)?|主策)$/.test(role)) return 'planner-lead';
+  if (/^(审查员|审查官)\d*$/.test(role)) return 'reviewer';
+  if (/^(?:后端|前端)?执行师\d*$/.test(role)) return 'builder';
+  if (/^调查员\d*$/.test(role)) return 'scout';
+  if (role === 'Boss') return 'boss';
+  if (/^[A-Za-z0-9_-]+$/.test(role)) return role;
   return undefined;
+}
+
+export function resolveFutureAideTurnSession(env = process.env, host = detectHost({ env })) {
+  const directory = env.FUTUREAIDE_TURN_DIR?.trim();
+  const fields = host === 'codex' ? ['threadId', 'thread_id'] : ['conversationId', 'conversation_id'];
+  let workspace;
+  const inspect = (line) => {
+    let record;
+    try { record = JSON.parse(line); } catch { return; }
+    for (const item of [record, record?.init, record?.step_update, record?.result]) {
+      if (!item || typeof item !== 'object') continue;
+      const cwd = item.workspace || item.cwd || item.sessionCwd;
+      if (!workspace && typeof cwd === 'string' && cwd.trim()) workspace = cwd.trim();
+      for (const field of [...fields, 'session_id']) {
+        const id = item[field];
+        if (typeof id === 'string' && isSafeConversationId(id.trim())) return id.trim();
+      }
+    }
+  };
+
+  if (directory) {
+    for (const file of ['state.json', 'terminal.json', 'turn.json']) {
+      const read = safeReadTextFile(path.join(directory, file));
+      if (!read.ok) continue;
+      const sessionId = inspect(read.text) ||
+        read.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).reverse().map(inspect).find(Boolean);
+      if (sessionId) return { sessionId, workspace };
+    }
+    let fd;
+    try {
+      const streamPath = path.join(directory, 'stdout.stream.jsonl');
+      if (!fs.statSync(streamPath).isFile()) return { sessionId: undefined, workspace };
+      fd = fs.openSync(streamPath, 'r');
+      const chunk = Buffer.alloc(8192);
+      const decoder = new TextDecoder('utf-8');
+      let remainder = '';
+      let linesRead = 0;
+      while (linesRead < 30) {
+        const bytes = fs.readSync(fd, chunk);
+        const lines = (remainder + decoder.decode(chunk.subarray(0, bytes), { stream: bytes > 0 })).split('\n');
+        remainder = bytes ? lines.pop() : '';
+        for (const line of lines.slice(0, 30 - linesRead)) {
+          linesRead += 1;
+          const sessionId = inspect(line);
+          if (sessionId) return { sessionId, workspace };
+        }
+        if (!bytes) break;
+      }
+    } catch {
+      // The worker can create or replace its files while we read them.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+  return { sessionId: undefined, workspace };
+}
+
+export function futureAideSessionKey(env = process.env) {
+  const agentId = env.FUTUREAIDE_PARENT_AGENT_ID?.trim();
+  const turnDir = env.FUTUREAIDE_TURN_DIR?.trim();
+  const runId = env.FUTUREAIDE_RUN_ID?.trim();
+  if (!agentId && !turnDir && !runId) return undefined;
+  const scope = JSON.stringify([agentId, turnDir && normalizePathKey(turnDir), runId, !turnDir && !runId ? process.pid : null]);
+  const prefix = isSafeConversationId(agentId) ? `fa-${agentId.slice(0, 80)}` : 'fa';
+  return `${prefix}-${textSignature(scope)}`;
 }
 
 export function resolveStateRoot(env = process.env, host = 'antigravity') {
@@ -277,7 +358,10 @@ export function resolveTranscriptCandidates(conversationId, explicitPath, env = 
   if (explicitPath && typeof explicitPath === 'string') out.push(path.resolve(explicitPath));
   if (isSafeConversationId(conversationId)) {
     const home = resolveHomeDir(env);
-    for (const product of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+    const products = isFutureAideManagedCli(env) && env.FUTUREAIDE_MANAGED_TARGET === 'agy-cli'
+      ? ['antigravity-cli']
+      : ['antigravity', 'antigravity-cli', 'antigravity-ide'];
+    for (const product of products) {
       out.push(
         path.join(home, '.gemini', product, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl')
       );
@@ -292,7 +376,251 @@ export function sessionFilePath(conversationId, env = process.env, host = 'antig
   return path.join(resolveStateRoot(env, host), 'sessions', `${safeId}.json`);
 }
 
+const loadedSessions = new WeakMap();
+
+const DEFAULT_STATE_LOCK_TIMEOUT_MS = 5000;
+const DEFAULT_STATE_LOCK_STALE_MS = 400;
+const IN_PROGRESS_STEP_STATUSES = new Set(['RUNNING', 'PENDING', 'IN_PROGRESS']);
+const FAILED_STEP_STATUSES = new Set(['CANCELLED', 'CANCELED', 'FAILED', 'ERROR', 'ABORTED']);
+const SUCCEEDED_STEP_STATUSES = new Set(['DONE', 'COMPLETED', 'SUCCESS', 'OK']);
+
+function isSucceededStepStatus(status) {
+  return !status || SUCCEEDED_STEP_STATUSES.has(status);
+}
+
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  const atomics = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(atomics, 0, 0, ms);
+}
+
+function lockConfig(env) {
+  const timeout = positiveInteger(env.COMPACT_SWITCH_STATE_LOCK_TIMEOUT_MS, DEFAULT_STATE_LOCK_TIMEOUT_MS);
+  const stale = positiveInteger(env.COMPACT_SWITCH_STATE_LOCK_STALE_MS, DEFAULT_STATE_LOCK_STALE_MS);
+  return { timeout, stale };
+}
+
+function readLockMetadata(lockPath) {
+  const res = safeReadTextFile(lockPath);
+  if (!res.ok) return null;
+  try {
+    const parsed = JSON.parse(res.text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function acquireStateFileLock(lockPath, tmpPath, env) {
+  const { timeout, stale } = lockConfig(env);
+  const startedAt = Date.now();
+  const token = `${process.pid}:${startedAt}:${crypto.randomBytes(4).toString('hex')}`;
+  let reclaimedLiveWriter = false;
+
+  for (;;) {
+    let fd;
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token, tmpPath }) + '\n', 'utf8');
+      fs.closeSync(fd);
+      fd = undefined;
+      return { token, reclaimedLiveWriter };
+    } catch (err) {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+      if (err?.code !== 'EEXIST' || Date.now() - startedAt >= timeout) throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs >= stale) {
+          const oldMeta = readLockMetadata(lockPath);
+          if (oldMeta?.tmpPath && fs.existsSync(oldMeta.tmpPath)) {
+            reclaimedLiveWriter = true;
+          }
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepSync(5);
+    }
+  }
+}
+
+export function cleanupExpiredTicketReceipts(env = process.env, host = 'antigravity', nowMs = Date.now()) {
+  const root = path.join(resolveStateRoot(env, host), 'sessions');
+  let entries;
+  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.endsWith('.lock.handoff')) {
+      const handoffPath = path.join(root, entry.name);
+      const raw = safeReadTextFile(handoffPath);
+      if (raw.ok) {
+        try {
+          const parsed = JSON.parse(raw.text);
+          if (typeof parsed?.expiresAtMs === 'number' && parsed.expiresAtMs <= nowMs) {
+            fs.rmSync(handoffPath, { force: true });
+          }
+        } catch {
+          try { fs.rmSync(handoffPath, { force: true }); } catch { /* ignore */ }
+        }
+      }
+      continue;
+    }
+    if (!entry.isDirectory() || !entry.name.endsWith('.json.tickets')) continue;
+    const receiptDir = path.join(root, entry.name);
+    let receipts;
+    try { receipts = fs.readdirSync(receiptDir); } catch { continue; }
+    let remaining = 0;
+    for (const receipt of receipts) {
+      if (!/^[0-9a-f]{24}\.consumed$/.test(receipt)) {
+        remaining += 1;
+        continue;
+      }
+      const receiptPath = path.join(receiptDir, receipt);
+      const expiry = safeReadTextFile(receiptPath);
+      if (expiry.ok && /^\d+$/.test(expiry.text.trim()) && Number(expiry.text.trim()) <= nowMs) {
+        try { fs.rmSync(receiptPath, { force: true }); } catch { remaining += 1; }
+      } else {
+        remaining += 1;
+      }
+    }
+    if (remaining === 0) {
+      try { fs.rmdirSync(receiptDir); } catch { /* non-empty or concurrent writer */ }
+    }
+  }
+}
+
+function legacyFutureAideSessionKeys(env = process.env) {
+  const agentId = env.FUTUREAIDE_PARENT_AGENT_ID?.trim();
+  const turnDir = env.FUTUREAIDE_TURN_DIR?.trim();
+  const out = [];
+  if (isSafeConversationId(agentId)) out.push(`fa-${agentId}`);
+  const rawKey = agentId || turnDir;
+  if (rawKey) out.push(`fa-${textSignature(rawKey)}`);
+  return [...new Set(out)];
+}
+
+function futureAideSourceMatchesTurn(sourceState, candidateKey, currentKey, env) {
+  if (!isFutureAideManagedCli(env) || !sourceState || typeof sourceState !== 'object') return false;
+  if (currentKey && candidateKey === currentKey) {
+    return sourceState.futureAideSessionKey === currentKey;
+  }
+  if (sourceState.futureAideSessionKey && sourceState.futureAideSessionKey !== currentKey) return false;
+  const currentDir = env.FUTUREAIDE_TURN_DIR?.trim();
+  const currentRun = env.FUTUREAIDE_RUN_ID?.trim();
+  const recordedDir = typeof sourceState.futureAideTurnDir === 'string' ? sourceState.futureAideTurnDir.trim() : '';
+  const recordedRun = typeof sourceState.futureAideRunId === 'string' ? sourceState.futureAideRunId.trim() : '';
+  if (!recordedDir && !recordedRun) return false;
+  if (recordedDir && (!currentDir || normalizePathKey(recordedDir) !== normalizePathKey(currentDir))) return false;
+  if (recordedRun && (!currentRun || recordedRun !== currentRun)) return false;
+  return true;
+}
+
+function hasSessionPayload(state) {
+  return Boolean(
+    state &&
+    (state.keep !== undefined ||
+      state.goal !== undefined ||
+      state.autoGoal !== undefined ||
+      state.board !== undefined ||
+      state.pendingContinuePrompt !== undefined ||
+      state.pendingCompact !== undefined)
+  );
+}
+
+const MIGRATABLE_SESSION_KEYS = [
+  'paused',
+  'goal',
+  'autoGoal',
+  'role',
+  'board',
+  'keep',
+  'keepUpdatedAt',
+  'armImmediateInject',
+  'peakContextTokens',
+  'lastContextTokens',
+  'lastHighWaterWarnTokens',
+  'lastStaleKeepWarnTokens',
+  'pendingContinuePrompt',
+  'pendingCompact',
+];
+
+function resolveManagedStateWithMigration(conversationId, env, host) {
+  const targetExists = isRegularFile(sessionFilePath(conversationId, env, host));
+  const target = readRawSessionState(conversationId, env, host);
+  if (!isFutureAideManagedCli(env) || !isSafeConversationId(conversationId)) return target;
+
+  const currentKey = futureAideSessionKey(env);
+  const isCurrentFallback = Boolean(currentKey && conversationId === currentKey);
+  const isCurrentRealSession =
+    !isCurrentFallback && resolveFutureAideTurnSession(env, host).sessionId === conversationId;
+
+  if (!isCurrentFallback && !isCurrentRealSession) {
+    return target;
+  }
+
+  const candidates = [];
+  if (!isCurrentFallback && currentKey) candidates.push(currentKey);
+  for (const legacyKey of legacyFutureAideSessionKeys(env)) {
+    if (legacyKey !== conversationId) candidates.push(legacyKey);
+  }
+
+  let matchedKey;
+  let matchedSource;
+  for (const candidate of [...new Set(candidates)]) {
+    if (!isRegularFile(sessionFilePath(candidate, env, host))) continue;
+    const candidateState = readRawSessionState(candidate, env, host);
+    if (futureAideSourceMatchesTurn(candidateState, candidate, currentKey, env) && hasSessionPayload(candidateState)) {
+      matchedKey = candidate;
+      matchedSource = candidateState;
+      break;
+    }
+  }
+
+  if (!matchedSource) return target;
+
+  const sourceNewer =
+    Boolean(matchedSource.keepUpdatedAt) &&
+    (!target.keepUpdatedAt || matchedSource.keepUpdatedAt > target.keepUpdatedAt);
+  const needsMigration = !targetExists || (target.lastMigratedFutureAideKey !== matchedKey && sourceNewer);
+  if (!needsMigration) return target;
+
+  const merged = { ...target, conversationId, host };
+  for (const key of MIGRATABLE_SESSION_KEYS) {
+    if (matchedSource[key] !== undefined && (!targetExists || sourceNewer || merged[key] === undefined)) {
+      merged[key] = matchedSource[key];
+    }
+  }
+  merged.lastMigratedFutureAideKey = matchedKey;
+  if (isCurrentFallback) {
+    merged.futureAideSessionKey = currentKey;
+    merged.futureAideTurnDir = env.FUTUREAIDE_TURN_DIR || matchedSource.futureAideTurnDir;
+    merged.futureAideRunId = env.FUTUREAIDE_RUN_ID || matchedSource.futureAideRunId;
+  }
+
+  try {
+    loadedSessions.set(merged, {});
+    saveSessionState(conversationId, merged, env, host);
+  } catch {
+    // Read-only sandboxes still receive the migrated state in-memory without throwing.
+  }
+  return merged;
+}
+
 export function loadSessionState(conversationId, env = process.env, host = 'antigravity') {
+  const state = resolveManagedStateWithMigration(conversationId, env, host);
+  const pending = state.pendingCompact;
+  if (pending?.ticket && !pending.consumedAt) {
+    const receipt = fs.statSync(ticketReceiptPath(conversationId, pending, env, host), { throwIfNoEntry: false });
+    if (receipt) pending.consumedAt = receipt.mtime.toISOString();
+  }
+  loadedSessions.set(state, structuredClone(state));
+  return state;
+}
+
+function readRawSessionState(conversationId, env, host) {
   const file = sessionFilePath(conversationId, env, host);
   const defaultRole = resolveDefaultCallerRole(env);
   const readRes = safeReadTextFile(file);
@@ -345,22 +673,155 @@ export function loadSessionState(conversationId, env = process.env, host = 'anti
   }
 }
 
-export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity') {
+function mergeSessionChanges(baseState, state, baseline, conversationId, env, host) {
+  const latest = { ...baseState };
+  const previousTicket = latest.pendingCompact;
+  const originalPending = baseline.pendingCompact;
+  const currentPending = state.pendingCompact;
+
+  for (const key of new Set([...Object.keys(baseline), ...Object.keys(state)])) {
+    if (key === 'pendingCompact') continue;
+    if (!isDeepStrictEqual(state[key], baseline[key])) {
+      if (key === 'peakContextTokens' && (state.peakContextTokens || 0) > (baseline.peakContextTokens || 0)) {
+        latest.peakContextTokens = Math.max(latest.peakContextTokens || 0, state.peakContextTokens || 0);
+      } else {
+        latest[key] = state[key];
+      }
+    }
+  }
+
+  if (!isDeepStrictEqual(currentPending, originalPending)) {
+    const ticketKey = (item) => item?.ticket ?? item?.createdAtMs;
+    if (
+      currentPending &&
+      previousTicket &&
+      ticketKey(currentPending) !== undefined &&
+      ticketKey(currentPending) === ticketKey(previousTicket)
+    ) {
+      const merged = { ...previousTicket };
+      for (const key of Object.keys(currentPending)) {
+        if (!isDeepStrictEqual(currentPending[key], originalPending?.[key])) {
+          merged[key] = currentPending[key];
+        }
+      }
+      if (previousTicket.consumedAt) {
+        merged.consumedAt = previousTicket.consumedAt;
+        merged.idleTrigger = previousTicket.idleTrigger;
+      }
+      latest.pendingCompact = merged;
+    } else if (
+      currentPending &&
+      originalPending &&
+      ticketKey(currentPending) !== undefined &&
+      ticketKey(currentPending) === ticketKey(originalPending)
+    ) {
+      latest.pendingCompact = previousTicket;
+    } else {
+      latest.pendingCompact = currentPending;
+    }
+  }
+
+  const fallback = isFutureAideManagedCli(env) ? futureAideSessionKey(env) : undefined;
+  const metadata =
+    isFutureAideManagedCli(env) && conversationId === fallback
+      ? {
+          futureAideSessionKey: fallback,
+          futureAideTurnDir: latest.futureAideTurnDir || env.FUTUREAIDE_TURN_DIR,
+          futureAideRunId: latest.futureAideRunId || env.FUTUREAIDE_RUN_ID,
+        }
+      : {};
+
+  return { ...latest, ...metadata, conversationId, host };
+}
+
+export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity', nowMs = Date.now()) {
   const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...state, conversationId, host }, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, file);
+  cleanupExpiredTicketReceipts(env, host, nowMs);
+  const baseline = loadedSessions.get(state) || {};
+  const lockPath = `${file}.lock`;
+  const handoffPath = `${lockPath}.handoff`;
+  const { timeout } = lockConfig(env);
+
+  const commitOnce = (overrideBase = null) => {
+    const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    const acquired = acquireStateFileLock(lockPath, tmp, env);
+    let preemptedHandoff = null;
+    try {
+      const diskBase = overrideBase || readRawSessionState(conversationId, env, host);
+      const mergedPayload = mergeSessionChanges(diskBase, state, baseline, conversationId, env, host);
+      if (acquired.reclaimedLiveWriter) {
+        try {
+          fs.writeFileSync(
+            handoffPath,
+            JSON.stringify({ expiresAtMs: Date.now() + Math.max(timeout, 10000), state: mergedPayload }) + '\n',
+            'utf8'
+          );
+        } catch {
+          // best effort handoff
+        }
+      }
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(mergedPayload, null, 2) + '\n', 'utf8');
+        fs.renameSync(tmp, file);
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    } finally {
+      const currentMeta = readLockMetadata(lockPath);
+      if (currentMeta?.token === acquired.token) {
+        try { fs.rmSync(lockPath, { force: true }); } catch { /* best effort */ }
+      } else {
+        const rawHandoff = safeReadTextFile(handoffPath);
+        if (rawHandoff.ok) {
+          try { preemptedHandoff = JSON.parse(rawHandoff.text)?.state || null; } catch { preemptedHandoff = null; }
+          try { fs.rmSync(handoffPath, { force: true }); } catch { /* best effort */ }
+        }
+      }
+    }
+    return preemptedHandoff;
+  };
+
+  const preemptedState = commitOnce(null);
+  if (preemptedState) {
+    commitOnce(preemptedState);
+  }
+
+  loadedSessions.set(state, structuredClone(state));
   return file;
+}
+
+export function writeJsonAtomically(file, value) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 export function extractCleanUserRequest(rawText) {
   if (typeof rawText !== 'string') return '';
   const m = rawText.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   const body = (m ? m[1] : rawText).trim();
-  if (!body || body.startsWith('/compact')) return '';
+  if (!body || /^\/compact\b/i.test(body) || (!m && recoverySummary(body))) return '';
   if (body.startsWith('<environment_context>') || body.startsWith('<permissions instructions>')) return '';
   return [...body].slice(0, 1500).join('');
+}
+
+function recoverySummary(text) {
+  if (typeof text !== 'string') return '';
+  const trimmed = text.trim();
+  if (!trimmed || /<USER_REQUEST\b/i.test(trimmed)) return '';
+  const tagged = trimmed.match(/^<CONTEXT_SUMMARY>\s*([\s\S]*?)(?:\s*<\/CONTEXT_SUMMARY>|$)/i);
+  if (tagged) return tagged[1].trim() || '<CONTEXT_SUMMARY>';
+  const heading = trimmed.match(/^# Resuming from a compaction\b[\s\S]*/i);
+  return heading?.[0].trim() || '';
+}
+
+function textSignature(text) {
+  return text ? crypto.createHash('sha256').update(text).digest('hex').slice(0, 24) : undefined;
 }
 
 export function inspectTranscript(conversationId, explicitPath, env = process.env) {
@@ -388,47 +849,65 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
       firstUserRequest: '',
       hasExplicitCompactStep: false,
       lastCompactStepIndex: -1,
+      lastModelStepIndex: -1,
+      lastCompactModelStepIndex: -1,
+      compactionRunning: false,
       model: undefined,
       lastStepType: undefined,
       lastStepStatus: undefined,
       lastStepHasToolCalls: false,
       lastStepCreatedAtMs: 0,
+      terminalStepIndex: -1,
+      terminalCreatedAtMs: 0,
+      lifecycleEvents: [],
     };
   }
 
   const lines = readRes.text.split(/\r?\n/).filter(Boolean);
   let lastStepIndex = -1;
-  let latestContextTokens = 0;
   let maxContextTokensSeen = 0;
   let firstUserRequest = '';
-  let lastCompactStepIndex = -1;
+  let lastModelStepIndex = -1;
+  let lastCompactRecordStepIndex = -1;
+  let compactionRunning = false;
+  let lastTokenStepIndex = -1;
+  let lastNonCompactTokens = 0;
   let model;
   let lastStepType;
   let lastStepStatus;
   let lastStepHasToolCalls = false;
   let lastStepCreatedAtMs = 0;
+  let terminalStepIndex = -1;
+  let terminalCreatedAtMs = 0;
+  const completedModelSteps = [];
+  const compactEntries = [];
+  const lifecycleEvents = [];
 
-  for (const line of lines) {
+  for (const [lineIndex, line] of lines.entries()) {
     let entry;
     try {
       entry = JSON.parse(line);
     } catch {
       continue;
     }
+    if (!entry || typeof entry !== 'object') continue;
     const typeStr = String(entry.type || '').toUpperCase();
-    const isStepAdvance = typeof entry.step_index === 'number' ? entry.step_index >= lastStepIndex : true;
-    if (typeof entry.step_index === 'number' && entry.step_index >= lastStepIndex) {
-      lastStepIndex = entry.step_index;
-    }
+    const stepIndex = typeof entry.step_index === 'number' ? entry.step_index : Math.max(lastStepIndex + 1, lineIndex);
+    const status = typeof entry.status === 'string' && entry.status.trim() ? entry.status.trim().toUpperCase() : undefined;
+    const hasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
+    const rawTs = entry.created_at ?? entry.timestamp ?? entry.createdAt;
+    const parsedTs =
+      typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
+    const stepTs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+
+    const isStepAdvance = stepIndex >= lastStepIndex;
     if (isStepAdvance) {
+      lastStepIndex = stepIndex;
       lastStepType = typeStr || undefined;
-      lastStepStatus = typeof entry.status === 'string' && entry.status ? entry.status.toUpperCase() : undefined;
-      lastStepHasToolCalls = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0;
-      const rawTs = entry.created_at ?? entry.timestamp ?? entry.createdAt;
-      const parsedTs =
-        typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
-      if (Number.isFinite(parsedTs) && parsedTs > 0) {
-        lastStepCreatedAtMs = parsedTs;
+      lastStepStatus = status;
+      lastStepHasToolCalls = hasToolCalls;
+      if (stepTs > 0) {
+        lastStepCreatedAtMs = stepTs;
       }
     }
 
@@ -436,17 +915,49 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
       firstUserRequest = extractCleanUserRequest(entry.content);
     }
 
-    const isCheckpoint = typeStr === 'CHECKPOINT';
-    const isExplicitCompact =
-      isCheckpoint ||
+    const summary = recoverySummary(entry.content);
+    const isCompactRecord =
+      typeStr === 'CHECKPOINT' ||
       typeStr.includes('COMPACT') ||
-      typeStr.includes('SUMMARY') ||
-      (entry.source === 'USER_EXPLICIT' &&
-        typeof entry.content === 'string' &&
-        /^\s*\/compact\b/i.test(extractCleanUserRequest(entry.content) || entry.content));
+      typeStr.includes('SUMMARY');
 
-    if (isExplicitCompact && typeof entry.step_index === 'number') {
-      lastCompactStepIndex = entry.step_index;
+    if (typeStr === 'USER_INPUT' && !summary) {
+      lifecycleEvents.push({ stepIndex, kind: 'user', timestampMs: stepTs });
+    } else if (
+      FAILED_STEP_STATUSES.has(status) ||
+      /^(?:TURN_ABORTED|TASK_ABORTED|CANCELLED|CANCELED|FAILED|ABORTED)$/.test(typeStr)
+    ) {
+      if (!isCompactRecord) {
+        lifecycleEvents.push({ stepIndex, kind: 'aborted', timestampMs: stepTs });
+      }
+    } else if (typeStr === 'PLANNER_RESPONSE' && status === 'DONE' && !hasToolCalls) {
+      if (stepIndex >= terminalStepIndex) {
+        terminalStepIndex = stepIndex;
+        terminalCreatedAtMs = stepTs;
+      }
+      lifecycleEvents.push({ stepIndex, kind: 'terminal', timestampMs: stepTs });
+    }
+
+    if (isCompactRecord && stepIndex >= lastCompactRecordStepIndex) {
+      lastCompactRecordStepIndex = stepIndex;
+      compactionRunning = IN_PROGRESS_STEP_STATUSES.has(status);
+    }
+
+    if (!isCompactRecord && typeStr === 'PLANNER_RESPONSE' && isSucceededStepStatus(status)) {
+      completedModelSteps.push(stepIndex);
+      lastModelStepIndex = Math.max(lastModelStepIndex, stepIndex);
+      if (stepIndex >= lastCompactRecordStepIndex) {
+        compactionRunning = false;
+      }
+    }
+
+    const isExplicitCompact =
+      isSucceededStepStatus(status) &&
+      !compactionRunning &&
+      (isCompactRecord || Boolean(summary));
+
+    if (isExplicitCompact) {
+      compactEntries.push({ stepIndex, summarySig: textSignature(summary) });
     }
 
     const inTok = typeof entry.input_tokens === 'number' ? entry.input_tokens : 0;
@@ -455,19 +966,36 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     if (ctx > maxContextTokensSeen) {
       maxContextTokensSeen = ctx;
     }
-    if (isExplicitCompact) {
-      // CHECKPOINT / explicit compaction entries carry pre-compaction tokens fed into the summarizer
-      // (e.g. 514k). Reset latestContextTokens to 0 until a subsequent PLANNER_RESPONSE reports real
-      // post-compaction usage, avoiding missed turn-1 detection and false turn-2 token-drop triggers.
-      latestContextTokens = 0;
-    } else if (ctx > 0) {
-      latestContextTokens = ctx;
+    if (ctx > 0 && !isCompactRecord && !isExplicitCompact && !FAILED_STEP_STATUSES.has(status) && !IN_PROGRESS_STEP_STATUSES.has(status)) {
+      if (stepIndex >= lastTokenStepIndex) {
+        lastTokenStepIndex = stepIndex;
+        lastNonCompactTokens = ctx;
+      }
     }
 
     if (typeof entry.model === 'string' && entry.model.trim()) {
       model = entry.model.trim();
     }
   }
+
+  let lastCompactStepIndex = -1;
+  let lastCompactSummarySig;
+  for (const item of compactEntries) {
+    if (item.stepIndex >= lastCompactStepIndex) {
+      lastCompactStepIndex = item.stepIndex;
+      lastCompactSummarySig = item.summarySig;
+    }
+  }
+  let lastCompactModelStepIndex = -1;
+  if (lastCompactStepIndex >= 0) {
+    for (const modelStep of completedModelSteps) {
+      if (modelStep <= lastCompactStepIndex && modelStep > lastCompactModelStepIndex) {
+        lastCompactModelStepIndex = modelStep;
+      }
+    }
+  }
+  const latestContextTokens =
+    lastCompactStepIndex >= 0 && lastCompactStepIndex >= lastTokenStepIndex ? 0 : lastNonCompactTokens;
 
   return {
     exists: true,
@@ -481,11 +1009,18 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     firstUserRequest,
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
     lastCompactStepIndex,
+    lastCompactModelStepIndex,
+    lastCompactSummarySig,
+    lastModelStepIndex,
+    compactionRunning,
     model,
     lastStepType,
     lastStepStatus,
     lastStepHasToolCalls,
     lastStepCreatedAtMs,
+    terminalStepIndex,
+    terminalCreatedAtMs,
+    lifecycleEvents,
   };
 }
 
@@ -493,6 +1028,21 @@ function normalizePathKey(p) {
   if (!p || typeof p !== 'string') return '';
   const resolved = path.resolve(p).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function positiveInteger(value, fallback) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+export function staleKeepWarning(state, contextTokens, env = process.env, nowMs = Date.now()) {
+  const threshold = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_TOKENS, DEFAULT_STALE_KEEP_TOKENS);
+  const maxAge = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_MAX_AGE_MS, STALE_KEEP_MAX_AGE_MS);
+  const updatedAt = Date.parse(state.keepUpdatedAt);
+  if (contextTokens < threshold || (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge)) {
+    return '';
+  }
+  return `⚠️ 预警：当前上下文已达 ${contextTokens.toLocaleString('en-US')} tokens，keep 未保存或更新已满 1 小时。请立即先调用 compact_switch_compact 刷新 keep。`;
 }
 
 export function resolveCodexHome(env = process.env) {
@@ -562,18 +1112,29 @@ export function inspectCodexTranscript({
   explicitPath,
   env = process.env,
 } = {}) {
+  const managed = isFutureAideManagedCli(env);
   const cleanThreadId =
     typeof threadId === 'string' &&
     isSafeConversationId(threadId.trim()) &&
     threadId.trim() !== 'default-session' &&
-    threadId.trim() !== 'codex-default'
+      threadId.trim() !== 'codex-default' && (!managed || threadId.trim() !== futureAideSessionKey(env))
       ? threadId.trim()
-      : env.CODEX_THREAD_ID?.trim() || '';
+      : managed
+        ? resolveFutureAideTurnSession(env, 'codex').sessionId || ''
+        : env.CODEX_THREAD_ID?.trim() || '';
 
   let targetPath = '';
   let readRes = null;
+  const matchesThread = (name) => {
+    if (!cleanThreadId) return false;
+    const filename = name.toLowerCase();
+    const id = cleanThreadId.toLowerCase();
+    if (!managed) return filename.startsWith('rollout-') && filename.endsWith(`-${id}.jsonl`);
+    const match = /^rollout-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-\d{2}(?:\.\d+)?z?-(.+)\.jsonl$/.exec(filename);
+    return match?.[1] === id;
+  };
 
-  if (explicitPath && typeof explicitPath === 'string') {
+  if (typeof explicitPath === 'string' && explicitPath && (!managed || matchesThread(path.basename(explicitPath)))) {
     const res = safeReadTextFile(path.resolve(explicitPath));
     if (res.ok) {
       targetPath = path.resolve(explicitPath);
@@ -581,13 +1142,12 @@ export function inspectCodexTranscript({
     }
   }
 
-  if (!readRes) {
+  if (!readRes && (!managed || cleanThreadId)) {
     const sessionsRoot = path.join(resolveCodexHome(env), 'sessions');
     const files = collectCodexRolloutFiles(sessionsRoot).sort((a, b) => b.mtimeMs - a.mtimeMs);
 
     if (cleanThreadId) {
-      const needle = cleanThreadId.toLowerCase();
-      const matched = files.find((f) => f.name.toLowerCase().includes(needle));
+      const matched = files.find(f => matchesThread(f.name));
       if (matched) {
         const res = safeReadTextFile(matched.path);
         if (res.ok) {
@@ -597,7 +1157,7 @@ export function inspectCodexTranscript({
       }
     }
 
-    if (!readRes && cwd) {
+    if (!readRes && !managed && (cleanThreadId || cwd)) {
       const wantCwd = normalizePathKey(cwd);
       const scanLimit = Math.min(files.length, 35);
       for (let i = 0; i < scanLimit; i += 1) {
@@ -637,6 +1197,11 @@ export function inspectCodexTranscript({
       lastStepStatus: undefined,
       lastStepHasToolCalls: false,
       lastStepCreatedAtMs: 0,
+      terminalStepIndex: -1,
+      terminalCreatedAtMs: 0,
+      activeTurnId: undefined,
+      terminalTurnId: undefined,
+      lifecycleEvents: [],
     };
   }
 
@@ -653,6 +1218,11 @@ export function inspectCodexTranscript({
   let lastStepStatus;
   let lastStepHasToolCalls = false;
   let lastStepCreatedAtMs = 0;
+  let terminalStepIndex = -1;
+  let terminalCreatedAtMs = 0;
+  let activeTurnId;
+  let terminalTurnId;
+  const lifecycleEvents = [];
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     let entry;
@@ -670,13 +1240,33 @@ export function inspectCodexTranscript({
     const rawTs = entry.timestamp ?? entry.created_at;
     const parsedTs =
       typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
-    if (Number.isFinite(parsedTs) && parsedTs > 0) {
-      lastStepCreatedAtMs = parsedTs;
+    const stepTs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+    if (stepTs > 0) {
+      lastStepCreatedAtMs = stepTs;
     }
 
     const topType = String(entry.type || '');
     const payload = entry.payload || {};
     const subType = String(payload.type || '');
+    const rawStatus = String(payload.status ?? entry.status ?? '').trim().toUpperCase();
+    const rawTurnId = payload.turn_id ?? entry.turn_id;
+    const eventTurnId = typeof rawTurnId === 'string' && rawTurnId.trim() ? rawTurnId.trim() : undefined;
+    if (eventTurnId) {
+      activeTurnId = eventTurnId;
+    }
+
+    const isAbortedEvent =
+      /^(?:turn|task)_(?:aborted|cancell?ed|failed)$/i.test(subType) ||
+      /^(?:turn|task)_(?:aborted|cancell?ed|failed)$/i.test(topType) ||
+      FAILED_STEP_STATUSES.has(rawStatus);
+
+    if (isAbortedEvent) {
+      lastStepType = 'TURN_ABORTED';
+      lastStepStatus = rawStatus || 'ABORTED';
+      lastStepHasToolCalls = false;
+      lifecycleEvents.push({ stepIndex: stepIdx, kind: 'aborted', turnId: eventTurnId || activeTurnId, timestampMs: stepTs });
+      continue;
+    }
 
     if (topType === 'session_meta') {
       const sid = String(payload.session_id || payload.id || '').trim();
@@ -704,6 +1294,7 @@ export function inspectCodexTranscript({
           lastCompactStepIndex = stepIdx;
           latestContextTokens = 0;
         }
+        lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       } else if (subType === 'item_completed' && payload.item?.type === 'UserMessage') {
         const blocks = Array.isArray(payload.item.content) ? payload.item.content : [];
         const joined = blocks
@@ -716,14 +1307,20 @@ export function inspectCodexTranscript({
           lastCompactStepIndex = stepIdx;
           latestContextTokens = 0;
         }
-      } else if (subType === 'task_started') {
+        lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
+      } else if (subType === 'task_started' || subType === 'turn_started') {
         lastStepType = 'TASK_STARTED';
         lastStepStatus = 'RUNNING';
         lastStepHasToolCalls = true;
+        lifecycleEvents.push({ stepIndex: stepIdx, kind: 'started', turnId: eventTurnId || activeTurnId, timestampMs: stepTs });
       } else if (subType === 'task_complete' || subType === 'turn_complete') {
         lastStepType = 'TASK_COMPLETE';
         lastStepStatus = 'DONE';
         lastStepHasToolCalls = false;
+        terminalStepIndex = stepIdx;
+        terminalCreatedAtMs = stepTs;
+        terminalTurnId = eventTurnId || activeTurnId;
+        lifecycleEvents.push({ stepIndex: stepIdx, kind: 'terminal', turnId: terminalTurnId, timestampMs: stepTs });
       } else if (subType === 'context_compacted' || subType === 'compacted') {
         lastCompactStepIndex = stepIdx;
         latestContextTokens = 0;
@@ -744,6 +1341,7 @@ export function inspectCodexTranscript({
           .join('\n');
         const cleaned = extractCleanUserRequest(joined);
         if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
+        lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       }
     }
   }
@@ -767,6 +1365,11 @@ export function inspectCodexTranscript({
     lastStepStatus,
     lastStepHasToolCalls,
     lastStepCreatedAtMs,
+    terminalStepIndex,
+    terminalCreatedAtMs,
+    activeTurnId,
+    terminalTurnId,
+    lifecycleEvents,
   };
 }
 
@@ -841,7 +1444,7 @@ export function resolveCodexExecutable(env = process.env) {
   return process.platform === 'win32' ? 'codex.exe' : 'codex';
 }
 
-export function boardTop(text) {
+export function boardTop(text, limit = BOARD_LIMIT) {
   const lines = String(text || '').split(/\r?\n/);
   let headings = 0;
   let fence;
@@ -869,15 +1472,15 @@ export function boardTop(text) {
   }
   const top = lines.slice(0, end).join('\n').trimEnd();
   const chars = [...top];
-  if (chars.length <= BOARD_LIMIT) return { text: top, isCut: false, chars: chars.length };
+  if (chars.length <= limit) return { text: top, isCut: false, chars: chars.length };
   return {
-    text: `${chars.slice(0, BOARD_LIMIT).join('')}\n${CUT_NOTE}`,
+    text: `${chars.slice(0, limit).join('')}\n${CUT_NOTE}`,
     isCut: true,
-    chars: BOARD_LIMIT,
+    chars: limit,
   };
 }
 
-export function buildResidentPayload(state, env = process.env) {
+export function buildResidentPayload(state, env = process.env, { includeContinuePrompt = true } = {}) {
   const blocks = [];
   const parts = [];
 
@@ -890,6 +1493,11 @@ export function buildResidentPayload(state, env = process.env) {
   if (state.keep) {
     blocks.push(`${KEEP_MARK}\n${state.keep}`);
     parts.push({ label: '自留原话(keep)', chars: [...state.keep].length, ok: true });
+  }
+
+  if (includeContinuePrompt && state.pendingContinuePrompt) {
+    blocks.push(`【压缩前预设的压后续跑指令】\n${state.pendingContinuePrompt}`);
+    parts.push({ label: '压后续跑指令', chars: [...state.pendingContinuePrompt].length, ok: true });
   }
 
   if (state.role) {
@@ -928,14 +1536,15 @@ export function buildResidentPayload(state, env = process.env) {
   if (state.board) {
     const boardRes = safeReadTextFile(state.board);
     if (boardRes.ok) {
-      const top = boardTop(boardRes.text);
+      const limit = positiveInteger(env.COMPACT_SWITCH_BOARD_LIMIT, BOARD_LIMIT);
+      const top = boardTop(boardRes.text, limit);
       blocks.push(`――― 看板顶（${state.board}）―――\n${top.text}`);
       parts.push({
         label: '看板顶',
         path: state.board,
         chars: top.chars,
         ok: true,
-        ...(top.isCut ? { note: `超过 ${BOARD_LIMIT} 字已截断` } : {}),
+        ...(top.isCut ? { note: `超过 ${limit} 字已截断` } : {}),
       });
     } else {
       parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: boardRes.error });
@@ -948,11 +1557,14 @@ export function buildResidentPayload(state, env = process.env) {
   return { text: fullText, parts, totalChars: [...fullText].length };
 }
 
+export function cleanContinuePrompt(continuePrompt) {
+  return typeof continuePrompt === 'string' && continuePrompt.trim()
+    ? continuePrompt.trim()
+    : '请按恢复的【压缩前要求原样保留的话】中的“下一步第一件事”直接继续推进';
+}
+
 export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt } = {}) {
-  const cleanContinue =
-    typeof continuePrompt === 'string' && continuePrompt.trim()
-      ? continuePrompt.replace(/\s+/g, ' ').trim()
-      : '请按恢复的【压缩前要求原样保留的话】中的“下一步第一件事”直接继续推进';
+  const cleanContinue = cleanContinuePrompt(continuePrompt).replace(/\s+/g, ' ');
 
   if (host === 'codex') {
     return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后第一步请立即调用 compact_switch_status({ restore: true }) 原样取回磁盘锁存的完整【总目标 + keep 自留原话 + 角色卡 + 看板顶】，随后${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
@@ -976,21 +1588,57 @@ export function armPendingCompactTicket({
   state,
   transcript,
   continuePrompt,
+  cardAction,
   nowMs = Date.now(),
+  env = process.env,
 }) {
   const slashCommand = buildCompactSlashCommand({ host, state, continuePrompt });
   const pending = {
     ticket: crypto.randomUUID(),
     host,
     armedAtStepIndex: typeof transcript?.lastStepIndex === 'number' ? transcript.lastStepIndex : -1,
+    armedAtCompactStepIndex: transcript?.lastCompactStepIndex,
+    armedTurnId: transcript?.activeTurnId || null,
     createdAtMs: nowMs,
+    expiresAtMs: nowMs + positiveInteger(env.COMPACT_SWITCH_TICKET_TTL_MS, DEFAULT_TICKET_TTL_MS),
     slashCommand,
+    cardAction,
     consumedAt: null,
     reportStatus: null,
     reportDetail: null,
   };
   state.pendingCompact = pending;
   return pending;
+}
+
+function ticketExpiry(pending, env) {
+  return pending.expiresAtMs ??
+    pending.createdAtMs + positiveInteger(env.COMPACT_SWITCH_TICKET_TTL_MS, DEFAULT_TICKET_TTL_MS);
+}
+
+function ticketReceiptPath(conversationId, pending, env, host) {
+  const receipts = `${sessionFilePath(conversationId, env, host)}.tickets`;
+  return path.join(receipts, `${textSignature(pending.ticket)}.consumed`);
+}
+
+function markTicketInvalidated(conversationId, pending, env, host, nowMs) {
+  try {
+    const claimPath = ticketReceiptPath(conversationId, pending, env, host);
+    fs.mkdirSync(path.dirname(claimPath), { recursive: true });
+    fs.writeFileSync(claimPath, String(ticketExpiry(pending, env)), { flag: 'wx' });
+  } catch {
+    // receipt may already exist or state root may be read-only
+  }
+  try {
+    const latest = loadSessionState(conversationId, env, host);
+    if (latest.pendingCompact?.ticket === pending.ticket && !latest.pendingCompact.consumedAt) {
+      latest.pendingCompact.consumedAt = new Date(nowMs).toISOString();
+      latest.pendingCompact.idleTrigger = 'invalidated';
+      saveSessionState(conversationId, latest, env, host, nowMs);
+    }
+  } catch {
+    // best-effort persistence
+  }
 }
 
 export function consumePendingCompactTicket({
@@ -1006,11 +1654,15 @@ export function consumePendingCompactTicket({
   nowMs = Date.now(),
   env = process.env,
 }) {
+  cleanupExpiredTicketReceipts(env, host, nowMs);
   const state = loadSessionState(conversationId, env, host);
   const pending = state.pendingCompact;
 
   if (action === 'report') {
-    if (!pending || !ticket || pending.ticket !== ticket) {
+    const copiedManualCommand =
+      pending?.cardAction === 'manual_compact_copy' &&
+      !ticket && reportStatus === 'copied_slash_compact';
+    if (!copiedManualCommand && (!pending || !ticket || pending.ticket !== ticket)) {
       return { status: 'already_consumed' };
     }
     pending.reportStatus = reportStatus || 'reported';
@@ -1019,7 +1671,7 @@ export function consumePendingCompactTicket({
     if (force && !pending.consumedAt) {
       pending.consumedAt = pending.reportedAt;
     }
-    saveSessionState(conversationId, state, env, host);
+    saveSessionState(conversationId, state, env, host, nowMs);
     return { status: 'recorded', reportStatus: pending.reportStatus };
   }
 
@@ -1027,13 +1679,7 @@ export function consumePendingCompactTicket({
     return { status: 'already_consumed' };
   }
 
-  const rawTtl = env.COMPACT_SWITCH_TICKET_TTL_MS;
-  const ttlMs =
-    rawTtl !== undefined && String(rawTtl).trim() !== '' ? Number(rawTtl) : DEFAULT_TICKET_TTL_MS;
-  if (!force && Number.isFinite(ttlMs) && ttlMs > 0 && nowMs - pending.createdAtMs > ttlMs) {
-    pending.consumedAt = new Date(nowMs).toISOString();
-    pending.idleTrigger = 'expired';
-    saveSessionState(conversationId, state, env, host);
+  if (nowMs >= ticketExpiry(pending, env)) {
     return { status: 'already_consumed', reason: 'expired' };
   }
 
@@ -1046,17 +1692,83 @@ export function consumePendingCompactTicket({
     env,
   });
 
+  const codex = effectiveHost === 'codex';
+  const armedStep = typeof pending.armedAtStepIndex === 'number' ? pending.armedAtStepIndex : -1;
+  const events = Array.isArray(transcript.lifecycleEvents) ? transcript.lifecycleEvents : [];
+
+  if (armedStep >= 0) {
+    const postArmEvents = events.filter((ev) => ev.stepIndex > armedStep);
+    const invalidated = postArmEvents.some(
+      (ev) =>
+        ev.kind === 'user' ||
+        ev.kind === 'aborted' ||
+        ev.kind === 'started' ||
+        Boolean(pending.armedTurnId && ev.turnId && ev.turnId !== pending.armedTurnId)
+    );
+    if (invalidated) {
+      markTicketInvalidated(conversationId, pending, env, host, nowMs);
+      return { status: 'already_consumed', reason: 'invalidated' };
+    }
+  } else if (events.length > 0) {
+    const postCreateEvents = events.filter((ev) => ev.timestampMs >= pending.createdAtMs);
+    let seenTurnId = pending.armedTurnId || null;
+    let seenTurnPhase = false;
+    let invalidated = false;
+    for (const ev of postCreateEvents) {
+      if (ev.kind === 'aborted') {
+        invalidated = true;
+        break;
+      }
+      if (ev.kind === 'user' && (seenTurnPhase || ev.timestampMs > pending.createdAtMs)) {
+        invalidated = true;
+        break;
+      }
+      if (ev.turnId) {
+        if (seenTurnId && ev.turnId !== seenTurnId) {
+          invalidated = true;
+          break;
+        }
+        seenTurnId = ev.turnId;
+      }
+      if (ev.kind === 'started') {
+        if (seenTurnPhase) {
+          invalidated = true;
+          break;
+        }
+        seenTurnPhase = true;
+      } else if (ev.kind === 'terminal') {
+        seenTurnPhase = true;
+      }
+    }
+    if (invalidated) {
+      markTicketInvalidated(conversationId, pending, env, host, nowMs);
+      return { status: 'already_consumed', reason: 'invalidated' };
+    }
+  }
+
+  const terminalStep = codex ? transcript.terminalStepIndex ?? -1 : transcript.terminalStepIndex ?? transcript.lastStepIndex;
+  const terminalTs = transcript.terminalCreatedAtMs ?? 0;
+  const running =
+    transcript.lastStepHasToolCalls ||
+    IN_PROGRESS_STEP_STATUSES.has(transcript.lastStepStatus) ||
+    transcript.lastStepType === 'TASK_STARTED' ||
+    transcript.lastStepType === 'TOOL_CALL';
+  const hasTurnBinding =
+    armedStep >= 0
+      ? terminalStep > armedStep &&
+        (!pending.armedTurnId || !transcript.terminalTurnId || transcript.terminalTurnId === pending.armedTurnId)
+      : terminalStep >= 0 && terminalTs >= pending.createdAtMs;
   const plannerIdle =
-    transcript.lastStepIndex > pending.armedAtStepIndex &&
-    (transcript.lastStepType === 'PLANNER_RESPONSE' || transcript.lastStepType === 'TASK_COMPLETE') &&
+    hasTurnBinding &&
+    transcript.lastStepType === (codex ? 'TASK_COMPLETE' : 'PLANNER_RESPONSE') &&
     transcript.lastStepStatus === 'DONE' &&
-    !transcript.lastStepHasToolCalls;
+    !running;
 
-  const timeoutIdle =
-    nowMs - pending.createdAtMs >= 6500 &&
-    (transcript.lastStepCreatedAtMs <= 0 || nowMs - transcript.lastStepCreatedAtMs >= 1800);
+  const missingActivity = !transcript.exists || (!transcript.lastStepCreatedAtMs && !transcript.lastStepType);
+  const timeoutIdle = !pending.cardAction && !running && missingActivity &&
+    (force || nowMs - pending.createdAtMs >= 6500);
 
-  if (!force && !plannerIdle && !timeoutIdle) {
+  if (!plannerIdle && !timeoutIdle) {
     return {
       status: 'waiting',
       lastStepIndex: transcript.lastStepIndex,
@@ -1064,15 +1776,34 @@ export function consumePendingCompactTicket({
     };
   }
 
-  pending.consumedAt = new Date(nowMs).toISOString();
-  pending.idleTrigger = force ? 'manual_force' : plannerIdle ? 'planner_done' : 'timeout_fallback';
-  saveSessionState(conversationId, state, env, host);
+  const latest = loadSessionState(conversationId, env, host);
+  if (latest.pendingCompact?.ticket !== ticket || latest.pendingCompact.consumedAt) {
+    return { status: 'already_consumed' };
+  }
+
+  // Keep the atomic receipt through expiry, even if a writer replaces the session JSON.
+  const claimPath = ticketReceiptPath(conversationId, pending, env, host);
+  const receipts = path.dirname(claimPath);
+  fs.mkdirSync(receipts, { recursive: true });
+  try {
+    fs.writeFileSync(claimPath, String(ticketExpiry(pending, env)), { flag: 'wx' });
+  } catch (err) {
+    if (err.code === 'EEXIST') return { status: 'already_consumed' };
+    throw err;
+  }
+  const idleTrigger = plannerIdle ? 'planner_done' : force ? 'manual_force' : 'timeout_fallback';
+  latest.pendingCompact.consumedAt = new Date(nowMs).toISOString();
+  latest.pendingCompact.idleTrigger = idleTrigger;
+  saveSessionState(conversationId, latest, env, host, nowMs);
+
+  cleanupExpiredTicketReceipts(env, host, nowMs);
   return {
     status: 'ready',
     host: effectiveHost,
+    cardAction: pending.cardAction,
     slashCommand: pending.slashCommand,
-    handoverPrompt: buildHandoverPrompt({ conversationId, state, env }),
-    idleTrigger: pending.idleTrigger,
+    handoverPrompt: buildHandoverPrompt({ conversationId, state: latest, env }),
+    idleTrigger,
   };
 }
 
@@ -1081,55 +1812,131 @@ export function consumePendingCompactTicket({
   * - Captures initial user goal automatically on turn 1 so auto-compact can NEVER lose it.
   * - Detects compaction via:
   *   1) New explicit CHECKPOINT / compact / summary step in transcript.jsonl
-  *   2) `/compact` in lastUserInput
+  *   2) A recovery summary present in the hook payload before the transcript catches up
   *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
   *   4) Transcript line-count shrinkage
   *   5) Explicit `armImmediateInject` flag
   * - Emits lightweight high-water warning (>= 300k default, +80k step cooldown) when context grows heavy.
   * - Injects at 0 token cost on ordinary turns, and 100% resurrects immediately after compaction!
   */
-export function evaluateHookPayload(payload = {}, env = process.env) {
-  const conversationId = payload.conversationId || env.ANTIGRAVITY_CONVERSATION_ID;
+export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
+  const transcriptPath = payload.transcriptPath || payload.transcript_path;
+  const pathId = typeof transcriptPath === 'string'
+    ? transcriptPath.match(/(?:^|[\\/])brain[\\/]([^\\/]+)[\\/]/i)?.[1]
+    : undefined;
+  const managed = isFutureAideManagedCli(env);
+  const conversationId = managed
+    ? resolveFutureAideTurnSession(env, 'antigravity').sessionId || futureAideSessionKey(env)
+    : [payload.conversationId, payload.conversation_id, payload.sessionId, payload.session_id, pathId,
+      env.ANTIGRAVITY_CONVERSATION_ID].find(isSafeConversationId);
   if (!conversationId) return {};
 
   const state = loadSessionState(conversationId, env, 'antigravity');
   if (state.paused) return {};
 
-  const transcript = inspectTranscript(conversationId, payload.transcriptPath, env);
+  const transcript = inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
   let dirty = false;
 
   // Auto-lock the initial user goal so even unexpected auto-compaction never drops the goal!
-  const candidateGoal = transcript.firstUserRequest || extractCleanUserRequest(payload.lastUserInput);
+  const lastInput = payload.lastUserInput ?? payload.last_user_input;
+  const candidateGoal = transcript.firstUserRequest || extractCleanUserRequest(lastInput);
   if (!state.autoGoal && candidateGoal) {
     state.autoGoal = candidateGoal;
     dirty = true;
   }
 
-  let compactionReason = null;
-  const lastInputRaw = String(payload.lastUserInput || '').trim();
+  // SessionStart (and any non-PreInvocation lifecycle event) cannot inject `injectSteps` into a model turn!
+  // Never advance compaction watermarks or consume `pendingContinuePrompt` outside PreInvocation, otherwise
+  // SessionStart on `agy --conversation` resume or App reload steals the one-shot post-CHECKPOINT recovery!
+  const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
+  if (rawHookEvent && !/^pre[_-]?invocation$/i.test(rawHookEvent)) {
+    if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
+    return {};
+  }
 
+  let compactionReason = null;
+  const slashInput = /^\s*(?:<USER_REQUEST>\s*)?\/compact\b/i.test(lastInput || '');
+  const payloadSummary = [lastInput, payload.prompt, payload.contextSummary, payload.context_summary,
+    payload.summary, payload.systemMessage?.systemMessage ?? payload.systemMessage]
+    .map(recoverySummary).find(Boolean);
+  const payloadSig = textSignature(payloadSummary);
+  const compactStep = transcript.lastCompactStepIndex;
+  const pendingBaseline = state.pendingCompact?.armedAtCompactStepIndex;
+  const newCompactStep = compactStep > Math.max(state.lastInjectedCompactStep ?? -1, pendingBaseline ?? -1);
+  const modelStep = transcript.lastModelStepIndex;
+  const canRecover = !transcript.compactionRunning && !slashInput;
+
+  // Both recovery signals belong to the completed model step preceding compaction.
+  // Once a newer completed model step is observed, clear per-cycle summary deduplication
+  // so a subsequent independent compaction (even with identical summary text or unmetered steps)
+  // always injects again, while a delayed older CHECKPOINT from the previous cycle never re-injects.
+  let previousRecovery = state.lastRecoveryModelStepIndex;
+  if (previousRecovery === undefined &&
+    ((compactStep >= 0 && compactStep === state.lastInjectedCompactStep) ||
+      (state.awaitingSummaryCheckpoint && transcript.lastCompactModelStepIndex <= state.lastStepIndex))) {
+    previousRecovery = newCompactStep ? transcript.lastCompactModelStepIndex : modelStep;
+  }
+
+  const summaryGuardStep =
+    typeof state.lastInjectedSummaryModelStep === 'number'
+      ? state.lastInjectedSummaryModelStep
+      : typeof previousRecovery === 'number'
+        ? previousRecovery
+        : undefined;
   if (
-    transcript.hasExplicitCompactStep &&
-    transcript.lastCompactStepIndex > (state.lastInjectedCompactStep ?? -1)
+    !transcript.compactionRunning &&
+    state.lastInjectedSummarySig !== undefined &&
+    typeof summaryGuardStep === 'number' &&
+    modelStep > summaryGuardStep
   ) {
-    compactionReason = `transcript-compact-step-${transcript.lastCompactStepIndex}`;
-  } else if (/^\/compact\b/i.test(lastInputRaw)) {
-    compactionReason = 'user-slash-compact';
-  } else if (
+    delete state.lastInjectedSummarySig;
+    delete state.lastInjectedSummaryModelStep;
+    dirty = true;
+  }
+
+  const newSummary = Boolean(!slashInput && payloadSig && payloadSig !== state.lastInjectedSummarySig);
+  const isFreshRecoveryStep = (step) =>
+    previousRecovery === null || previousRecovery === undefined || step > previousRecovery;
+  const freshCompactStep = newCompactStep && isFreshRecoveryStep(transcript.lastCompactModelStepIndex);
+  const freshSummary = newSummary && isFreshRecoveryStep(modelStep);
+  let recoveryModelStep = newCompactStep ? transcript.lastCompactModelStepIndex : modelStep;
+
+  if (!transcript.compactionRunning && (newCompactStep || newSummary)) {
+    if (freshCompactStep || freshSummary) {
+      compactionReason = freshCompactStep ? `transcript-compact-step-${compactStep}` : 'hook-compaction-summary';
+      recoveryModelStep =
+        freshCompactStep && freshSummary
+          ? Math.max(transcript.lastCompactModelStepIndex, modelStep)
+          : freshCompactStep
+            ? transcript.lastCompactModelStepIndex
+            : modelStep;
+    }
+    if (newCompactStep) state.lastInjectedCompactStep = compactStep;
+    if (state.awaitingSummaryCheckpoint && !compactionReason) {
+      state.lastRecoveryModelStepIndex = recoveryModelStep;
+      delete state.awaitingSummaryCheckpoint;
+    }
+    const signature = payloadSig || (compactStep > modelStep ? transcript.lastCompactSummarySig : undefined);
+    if (signature) {
+      state.lastInjectedSummarySig = signature;
+      state.lastInjectedSummaryModelStep = payloadSig ? modelStep : transcript.lastCompactModelStepIndex;
+    }
+    dirty = true;
+  } else if (canRecover &&
     state.peakContextTokens >= 30000 &&
     transcript.latestContextTokens > 0 &&
     transcript.latestContextTokens <= state.peakContextTokens * 0.7 &&
     state.peakContextTokens - transcript.latestContextTokens >= 15000
   ) {
     compactionReason = `token-drop-${state.peakContextTokens}-to-${transcript.latestContextTokens}`;
-  } else if (
+  } else if (canRecover &&
     state.lastTranscriptLines > 10 &&
     transcript.exists &&
     transcript.lineCount > 0 &&
     transcript.lineCount < state.lastTranscriptLines
   ) {
     compactionReason = `transcript-rewritten-${state.lastTranscriptLines}-to-${transcript.lineCount}`;
-  } else if (state.armImmediateInject === true) {
+  } else if (canRecover && state.armImmediateInject === true) {
     compactionReason = 'explicit-inject-armed';
   }
 
@@ -1138,30 +1945,35 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
   const warnTokens =
     rawWarn !== undefined && String(rawWarn).trim() !== '' ? Number(rawWarn) : DEFAULT_WARN_TOKENS;
 
-  // Update telemetry watermarks
+  let warning = '';
+  let resident;
   if (compactionReason) {
-    if (
-      transcript.hasExplicitCompactStep &&
-      transcript.lastCompactStepIndex > (state.lastInjectedCompactStep ?? -1)
-    ) {
-      state.lastInjectedCompactStep = transcript.lastCompactStepIndex;
-    }
-    state.peakContextTokens = transcript.latestContextTokens || 0;
-    state.lastHighWaterWarnTokens = 0;
+    const actualCompaction = compactionReason !== 'explicit-inject-armed';
+    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction });
     state.armImmediateInject = false;
-    if (state.pendingCompact && !state.pendingCompact.consumedAt) {
-      state.pendingCompact.consumedAt = new Date().toISOString();
+    if (actualCompaction) {
+      state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
+      state.lastHighWaterWarnTokens = 0;
+      state.lastStaleKeepWarnTokens = 0;
+      state.lastRecoveryModelStepIndex = recoveryModelStep;
+      delete state.awaitingSummaryCheckpoint;
+      delete state.pendingContinuePrompt;
+      if (state.pendingCompact && !state.pendingCompact.consumedAt &&
+        state.pendingCompact.cardAction !== 'auto_handover_new') {
+        state.pendingCompact.consumedAt = new Date(nowMs).toISOString();
+      }
+      state.compactionCount = (state.compactionCount || 0) + 1;
     }
-    state.compactionCount = (state.compactionCount || 0) + 1;
-    state.lastInjectedAt = new Date().toISOString();
+    state.lastInjectedAt = new Date(nowMs).toISOString();
     state.lastInjectedReason = compactionReason;
     dirty = true;
   } else {
-    if (transcript.latestContextTokens > (state.peakContextTokens || 0)) {
+    const freshTelemetry = isFreshRecoveryStep(modelStep) && !transcript.compactionRunning;
+    if (freshTelemetry && transcript.latestContextTokens > (state.peakContextTokens || 0)) {
       state.peakContextTokens = transcript.latestContextTokens;
       dirty = true;
     }
-    if (
+    if (freshTelemetry &&
       Number.isFinite(warnTokens) &&
       warnTokens > 0 &&
       transcript.latestContextTokens >= warnTokens &&
@@ -1170,6 +1982,13 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
     ) {
       state.lastHighWaterWarnTokens = transcript.latestContextTokens;
       shouldWarnHighWater = true;
+      dirty = true;
+    }
+    const stale = staleKeepWarning(state, transcript.latestContextTokens, env, nowMs);
+    if (freshTelemetry && stale && (!state.lastStaleKeepWarnTokens ||
+      transcript.latestContextTokens - state.lastStaleKeepWarnTokens >= WARN_STEP_DELTA_TOKENS)) {
+      state.lastStaleKeepWarnTokens = transcript.latestContextTokens;
+      warning = stale;
       dirty = true;
     }
   }
@@ -1187,36 +2006,27 @@ export function evaluateHookPayload(payload = {}, env = process.env) {
     dirty = true;
   }
 
-  if (dirty) saveSessionState(conversationId, state, env, 'antigravity');
+  if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
 
-  if (compactionReason) {
-    const resident = buildResidentPayload(state, env);
-    if (!resident.text) return {};
-
+  if (resident?.text) {
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage: resident.text,
-            metadata: {
-              user_markdown: `> **压缩开关护盾已生效**（触发原因：\`${compactionReason}\`）—— 已原样找回总目标${state.keep ? '、自留原话' : ''}${state.role ? `与 \`${state.role}\` 角色卡` : ''}${state.board ? '及看板顶' : ''}（共 ${resident.totalChars.toLocaleString('en-US')} 字）。`,
-            },
           },
         },
       ],
     };
   }
 
-  if (shouldWarnHighWater) {
-    const warnText = `【压缩开关 · 高水位提醒】当前会话上下文已达 ${transcript.latestContextTokens.toLocaleString('en-US')} tokens（预警线 ${warnTokens.toLocaleString('en-US')} tokens）。请在当前小节收尾后主动调用 \`compact_switch_compact({ keep: "...", mode: "compact" })\` 锁存关键进展与下一步第一件事，并直接结束本轮回复以自动触发原地 \`/compact\` 压缩续跑。`;
+  if (warning || shouldWarnHighWater) {
+    const warnText = warning || `【压缩开关 · 高水位提醒】当前会话上下文已达 ${transcript.latestContextTokens.toLocaleString('en-US')} tokens（预警线 ${warnTokens.toLocaleString('en-US')} tokens）。请在当前小节收尾后调用 \`compact_switch_compact({ keep: "...", mode: "compact" })\` 锁存关键进展与下一步第一件事，再按工具提示完成原地 \`/compact\`。`;
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage: warnText,
-            metadata: {
-              user_markdown: `> **压缩开关高水位预警**：当前上下文 \`${transcript.latestContextTokens.toLocaleString('en-US')}\` tokens，已提醒 Agent 收尾后自主触发 \`/compact\`。`,
-            },
           },
         },
       ],

@@ -5,7 +5,7 @@ import type { EngineInterface } from 'claude-code'
 
 export const TOOL_COMPACT = 'mcp__compact-switch__compact'
 export const TOOL_STATUS = 'mcp__compact-switch__status'
-export const BOARD_LIMIT = 6000
+export const BOARD_LIMIT = 1500
 export const CUT_NOTE = '（以下截断，原文见文件）'
 
 /**

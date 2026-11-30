@@ -45,6 +45,7 @@ declare module 'claude-code' {
   interface PluginState {
     'compact-switch': {
       pending: CompactSwitchPending | null
+      'last-keep-at': number
       last: CompactSwitchLast | null
       error: CompactSwitchError | null
     }

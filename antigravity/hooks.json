@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node hooks/hook-runner.mjs",
+        "command": "node hooks/hook-runner.mjs --event SessionStart",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node hooks/hook-runner.mjs",
+        "command": "node hooks/hook-runner.mjs --event PreInvocation",
         "timeout": 5
       }
     ]

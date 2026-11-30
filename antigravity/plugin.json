@@ -1,7 +1,7 @@
 {
   "name": "compact-switch",
   "displayName": "压缩开关 (Compact Switch)",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "反重力自主压缩与防失忆插件：自动锁死首轮目标、高水位智能提醒，支持 Agent 查询真实上下文用量、写下逐字保留的自留原话（keep）、常驻进度看板顶与团队角色卡，通过内嵌 MCP App 卡片自主触发原地 /compact 续跑或一键新建同模型干净会话接力。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

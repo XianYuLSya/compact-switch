@@ -6,9 +6,12 @@ import {
   PLUGIN_VERSION,
   buildResidentPayload,
   detectHost,
+  futureAideSessionKey,
   inspectHostTranscript,
+  isFutureAideManagedCli,
   loadSessionState,
   performProactiveHandover,
+  resolveFutureAideTurnSession,
   saveSessionState,
 } from '../src/core.mjs';
 
@@ -37,8 +40,9 @@ const host = detectHost({
   env: process.env,
 });
 
-const initialId =
-  opts.id ||
+const managed = isFutureAideManagedCli();
+const turn = managed ? resolveFutureAideTurnSession(process.env, host) : {};
+const initialId = managed ? turn.sessionId : opts.id ||
   (host === 'codex'
     ? process.env.CODEX_THREAD_ID?.trim()
     : process.env.ANTIGRAVITY_CONVERSATION_ID?.trim());
@@ -46,11 +50,11 @@ const initialId =
 const transcript = inspectHostTranscript({
   host,
   conversationId: initialId || undefined,
-  cwd: process.cwd(),
+  cwd: turn.workspace || process.cwd(),
   env: process.env,
 });
 
-const convId = initialId || (host === 'codex' ? transcript.threadId : undefined);
+const convId = initialId || transcript.threadId || (managed ? futureAideSessionKey() : undefined);
 
 if (!convId) {
   process.stderr.write('Missing conversation/thread ID (pass --id <uuid> or run inside Antigravity/Codex session).\n');
@@ -58,6 +62,7 @@ if (!convId) {
 }
 
 const state = loadSessionState(convId, process.env, host);
+let shouldSave = opts.cmd === 'save';
 if (!state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
 if (opts.role) {
   const cleanRole = String(opts.role).trim();
@@ -66,14 +71,25 @@ if (opts.role) {
     process.exit(1);
   }
   state.role = cleanRole;
+  shouldSave = true;
 }
-if (opts.board) state.board = path.resolve(opts.board);
-if (opts.goal) state.goal = opts.goal;
+if (opts.board) {
+  state.board = path.resolve(opts.board);
+  shouldSave = true;
+}
+if (opts.goal) {
+  state.goal = opts.goal;
+  shouldSave = true;
+}
 if (opts.keep) {
   state.keep = opts.keep;
   state.keepUpdatedAt = new Date().toISOString();
+  state.lastStaleKeepWarnTokens = 0;
+  shouldSave = true;
 }
-saveSessionState(convId, state, process.env, host);
+if (shouldSave) {
+  saveSessionState(convId, state, process.env, host);
+}
 
 if (opts.cmd === 'restore' || opts.restore) {
   const resident = buildResidentPayload(state, process.env);

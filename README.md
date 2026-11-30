@@ -4,8 +4,8 @@ QQ 交流群：259109974
 
 面向长对话与复杂工程协作的**双端上下文防失忆与自主压缩插件**，同一仓库同时提供：
 
-- **Claude Code 插件**（仓库根目录，当前版本 `0.3.0`）：让主对话里的 Claude 自己发起 `/compact`，把 `keep` 原话一字不改接在摘要后面，并支持将核心目标（`goal`）、进度文档顶部（`board`）或团队角色卡（`role`）常驻在系统提示末尾。
-- **Google Antigravity & Codex 多端插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.2.0`）：同时覆盖 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI / App (`codex`)** 全角色！直读真实上下文 Token 用量、锁存 `keep` 自留原话，通过内嵌 MCP App 卡片或后台 CLI 守护在收尾后**自主触发原地 `/compact` 续跑**（单次票据防重放、`CHECKPOINT` 首拍恢复、`restore: true` 一键原样捞回），或新建同模型干净会话接力。
+- **Claude Code 插件**（仓库根目录，当前版本 `0.3.1`）：让主对话里的 Claude 自己发起 `/compact`，把 `keep` 原话一字不改接在摘要后面，并支持将核心目标（`goal`）、进度文档顶部（`board`）或团队角色卡（`role`）常驻在系统提示末尾。
+- **Google Antigravity & Codex 多端插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.3.0`）：同时覆盖 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI / App (`codex`)** 全角色！直读真实上下文 Token 用量、锁存 `keep` 自留原话，支持 Antigravity 桌面卡片复制 `/compact` 后在聊天框执行、Codex App 和独立 CLI 自动原地压缩，以及显式新建同模型接力会话。Antigravity 的 `PreInvocation` 恢复首轮原样注回留言，Codex 可用 `restore: true` 取回。
 
 **开箱即用，不依赖任何私有工作流或额外 skill。** 只用 `keep`、`goal`、`board` 即可完成防失忆压缩与项目状态常驻；如果你有自己的多角色协作规范，也可以通过可选的 `config.json` 或环境变量接入 `role` 角色常驻。
 
@@ -22,7 +22,7 @@ claude plugin marketplace add XianYuLSya/compact-switch
 claude plugin install compact-switch@compact-switch --scope user
 ```
 
-新开一个 Claude 主对话，说“用压缩开关的 status 看一下插件版本和上下文用量”（若工具启用了延迟加载，Claude 会先用 `ToolSearch` 载入 `mcp__compact-switch__status`）。本版显示 `0.3.0`，并会列出实际加载目录。
+新开一个 Claude 主对话，说“用压缩开关的 status 看一下插件版本和上下文用量”（若工具启用了延迟加载，Claude 会先用 `ToolSearch` 载入 `mcp__compact-switch__status`）。本版显示 `0.3.1`，并会列出实际加载目录。
 
 ### 2. Google Antigravity & Codex 版（`antigravity/` 目录）
 
@@ -45,7 +45,7 @@ node compact-switch/antigravity/install.mjs
 | --- | --- | --- |
 | `keep` | 压缩或换新后必须**一字不改逐字保留**的话（如验收红线、下一步第一件事、关键命令与提交号） | 调 `compact` 时必填 |
 | `goal` | 本会话不可丢失的核心目标（Antigravity 首轮自动捕获用户请求，也可显式覆盖；Claude 侧传入后常驻系统提示） | 可选 |
-| `board` | 任意项目进度/看板 Markdown 文件路径（如 `docs/STATUS.md`、`TODO.md`），自动提取开头至第二个 `# ` 一级标题前的内容（跳过代码块内的 `# `，最多 6,000 字） | 可选 |
+| `board` | 任意项目进度/看板 Markdown 文件路径（如 `docs/STATUS.md`、`TODO.md`），自动提取开头至第二个 `# ` 一级标题前的内容（跳过代码块内的 `# `，最多 1,500 字） | 可选 |
 | `role` | 团队角色标识（如 `lead`、`reviewer`），从角色目录读取入口文档与角色卡全文常驻 | 可选 |
 
 ### Claude Code 端工作流
@@ -81,8 +81,9 @@ node compact-switch/antigravity/install.mjs
 ### Google Antigravity & Codex 端工作流
 
 1. **真实用量直读 + 零操作目标兜底 + 高水位提醒**：Antigravity 首轮自动锁死用户原始目标，普通轮次消耗 **0 额外 Token**，突破预警线（默认 `300,000` tokens）时自动提醒收尾自压；Codex 端自动按 `CODEX_THREAD_ID` 或当前 `cwd` 匹配 `~/.codex/sessions/` 最新 rollout 日志直读真实 `input_tokens` 与模型名（支持 `COMPACT_SWITCH_ROLE` 默认回填角色）。
-2. **全角色自主原地压缩续跑（默认 `mode: "compact"`）**：Agent 调用 `compact_switch_compact({ keep: "...", board: "/path/to/repo/docs/STATUS.md" })` 后直接结束本轮回复：
-   - **Antigravity App / Codex App（内嵌 UI）**：内嵌卡片检测到收尾步落盘后凭单次防重放票据自动代发 `/compact` 并续跑（历史回看绝不重发；仅存留言不立即压缩可传 `mode: "arm"`）。
+2. **原地压缩续跑（默认 `mode: "compact"`）**。Agent 调用 `compact_switch_compact({ keep: "...", board: "/path/to/repo/docs/STATUS.md" })` 锁存护盾后，按当前宿主执行。
+   - **Antigravity App**。点卡片「复制 /compact」，粘贴到聊天输入框后回车。压完首轮 `PreInvocation` 自动注回总目标、`keep`、续跑指令及已配置的角色卡和看板顶。需要新建同模会话接力时使用 `mode: "handover"`。
+   - **Codex App**。结束本轮回复，卡片在收尾后消费单次票据并自动代发 `/compact`。历史回看保留卡片结果。
    - **Antigravity CLI (`agy`)**：后台守护在本轮收尾后自动调用 `agy --conversation <id> -p "/compact ..."` 完成原地压缩续跑，压完首轮 `PreInvocation` 钩子自动把【总目标 + `keep` 原话 + 角色卡/看板顶】原样注回。
    - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑；压缩后调用 `compact_switch_status({ restore: true })` 即可一键 100% 原样捞回磁盘锁存的全部内容。
 3. **主动同模型换新接力（`mode: "handover"`，Antigravity）**：调用 `compact_switch_compact({ keep: "...", mode: "handover" })` 或运行 `compact-switch handover`，自动继承当前真实模型（`HTTP 400` 时兜底 `pro`）并读取原标题生成 `[续] <原标题>`，新建干净会话无缝续跑。

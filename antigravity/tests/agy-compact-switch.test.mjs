@@ -1,17 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import {
   PLUGIN_VERSION,
+  BOARD_LIMIT,
   armPendingCompactTicket,
   buildResidentPayload,
+  boardTop,
   consumePendingCompactTicket,
+  detectHost,
   evaluateHookPayload,
   inspectCodexTranscript,
   inspectTranscript,
@@ -19,10 +24,14 @@ import {
   parseLoopbackLsAddress,
   performProactiveHandover,
   resolveCodexExecutable,
+  resolveDefaultCallerRole,
+  resolveFutureAideTurnSession,
   resolveSafeSubpath,
   resolveTranscriptCandidates,
   saveSessionState,
 } from '../src/core.mjs';
+import * as core from '../src/core.mjs';
+import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 import {
   installAntigravityCompactSwitch,
   refreshAntigravityMcpServer,
@@ -31,6 +40,495 @@ import {
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$)/i.test(key)));
+
+function testDirectory(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('running stdio server reloads core, runtime, and card changes without a restart', { timeout: 12000 }, async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-hot-'));
+  const root = path.join(tmp, 'installed');
+  const files = ['src/core.mjs', 'src/mcp-server.mjs', 'src/mcp-runtime.mjs', 'ui/compact-card.html'];
+  for (const relative of files) {
+    const destination = path.join(root, relative);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, fs.readFileSync(path.join(ROOT, relative)));
+  }
+  const child = spawn(process.execPath, [path.join(root, 'src', 'mcp-server.mjs'), '--host', 'antigravity'], {
+    cwd: tmp, env: { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const exit = once(child, 'exit');
+  const messages = [];
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const lines = readline.createInterface({ input: child.stdout });
+  lines.on('line', line => messages.push(JSON.parse(line)));
+  t.after(async () => {
+    child.stdin.end();
+    child.kill();
+    await exit;
+    lines.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  async function waitFor(predicate) {
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      const found = messages.find(predicate);
+      if (found) return found;
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.fail(`No matching MCP response: ${stderr}`);
+  }
+  let id = 0;
+  function send(method, params, notification = false) {
+    const requestId = notification ? undefined : ++id;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }) + '\n');
+    return notification ? undefined : waitFor(msg => msg.id === requestId);
+  }
+  const initial = await send('initialize');
+  assert.equal(initial.result.serverInfo.version, '1.3.0');
+  send('notifications/initialized', undefined, true);
+  await send('ping');
+
+  const patchFile = (relative, oldText, newText) => {
+    const file = path.join(root, relative);
+    const source = fs.readFileSync(file, 'utf8');
+    assert.ok(source.includes(oldText));
+    fs.writeFileSync(file, source.replace(oldText, newText), 'utf8');
+  };
+  const updateMethods = [
+    'notifications/resources/updated',
+    'notifications/resources/list_changed',
+    'notifications/tools/list_changed',
+  ];
+  const expectChange = async (start, uris) => {
+    for (const method of updateMethods.slice(1)) {
+      await waitFor(msg => messages.indexOf(msg) >= start && msg.method === method);
+    }
+    assert.deepEqual(messages.slice(start).filter(msg => msg.method === updateMethods[0])
+      .map(msg => msg.params.uri), uris);
+  };
+
+  let start = messages.length;
+  patchFile('src/core.mjs', "'1.3.0'", "'1.3.0-test-reload'");
+  await expectChange(start, []); // The idle timer detects updates before any resource subscription.
+  const status = await send('tools/call', { name: 'compact_switch_status' });
+  assert.match(status.result.content[0].text, /1\.3\.0-test-reload/);
+
+  const baseUri = 'ui://compact-switch/compact-card.html';
+  const versionedUri = baseUri + '?v=9';
+  for (const uri of [baseUri, versionedUri, versionedUri, 'ui://other/plugin.html']) {
+    assert.deepEqual((await send('resources/subscribe', { uri })).result, {});
+  }
+  start = messages.length;
+  patchFile('src/mcp-runtime.mjs', 'Compact Switch Card', 'Compact Switch Hot Reload Card');
+  assert.equal((await send('resources/list')).result.resources[0].name, 'Compact Switch Hot Reload Card');
+  await expectChange(start, [baseUri, versionedUri]);
+
+  assert.deepEqual((await send('resources/unsubscribe', { uri: baseUri })).result, {});
+  start = messages.length;
+  patchFile('ui/compact-card.html', '</html>', '<!-- hot reload fixture --></html>');
+  const uri = 'ui://compact-switch/compact-card.html?v=hot';
+  const read = await send('resources/read', { uri });
+  assert.equal(read.result.contents[0].uri, uri);
+  assert.match(read.result.contents[0].text, /hot reload fixture/);
+  await expectChange(start, [versionedUri]);
+
+  assert.deepEqual((await send('resources/unsubscribe', { uri: versionedUri })).result, {});
+  start = messages.length;
+  patchFile('ui/compact-card.html', '</html>', '<!-- unsubscribed --> </html>');
+  await send('resources/read', { uri: versionedUri });
+  await expectChange(start, []);
+  const notifications = messages.filter(msg => updateMethods.includes(msg.method)).length;
+  await send('tools/list');
+  assert.equal(messages.filter(msg => updateMethods.includes(msg.method)).length, notifications);
+  assert.equal(child.exitCode, null);
+});
+
+test('status and restore work in a read-only process and an interleaved status update cannot replay a ticket', async t => {
+  const tmp = testDirectory(t, 'cs-state-race-');
+  const id = 'state-race';
+  const env = { ...fixtureEnv, USERPROFILE: tmp, HOME: tmp, COMPACT_SWITCH_AGY_DIR: tmp, ANTIGRAVITY_CONVERSATION_ID: id };
+  const transcriptPath = path.join(tmp, 'transcript.jsonl');
+  const statePath = core.sessionFilePath(id, env);
+  const state = loadSessionState(id, env);
+  state.keep = 'read-only restore';
+  const pending = armPendingCompactTicket({ state, env });
+  saveSessionState(id, state, env);
+  fs.writeFileSync(
+    transcriptPath,
+    JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 5, status: 'DONE', created_at: new Date().toISOString() }) + '\n'
+  );
+  const childEnv = {
+    ...env,
+    CS_CORE: new URL('../src/core.mjs', import.meta.url).href,
+    CS_RUNTIME: new URL('../src/mcp-runtime.mjs', import.meta.url).href,
+    CS_ARGS: JSON.stringify({ conversationId: id, ticket: pending.ticket, transcriptPath }),
+  };
+  const exec = (source, options = []) => execFileSync(process.execPath,
+    [...options, '--input-type=module', '-e', source], { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000 }).trim();
+  const readOnly = exec(`
+    const core = await import(process.env.CS_CORE);
+    const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
+    const run = createMcpRuntime(core, { argv: [] });
+    const result = await run.handleToolCall('compact_switch_status', { restore: true });
+    console.log(result.content[0].text);
+  `, ['--permission', '--allow-fs-read=*']);
+  assert.match(readOnly, /read-only restore/);
+
+  let firstClaim;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === statePath && !firstClaim) {
+      firstClaim = JSON.parse(exec(`
+        const { consumePendingCompactTicket } = await import(process.env.CS_CORE);
+        console.log(JSON.stringify(consumePendingCompactTicket(JSON.parse(process.env.CS_ARGS))));
+      `));
+    }
+    return rename(from, to);
+  });
+  const runtime = createMcpRuntime(core, { env, argv: [] });
+  await runtime.handleToolCall('compact_switch_status', { goal: 'updated while consuming' });
+  assert.equal(firstClaim.status, 'ready');
+  assert.equal(loadSessionState(id, env).goal, 'updated while consuming');
+  assert.ok(loadSessionState(id, env).pendingCompact.consumedAt);
+  assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: pending.ticket, transcriptPath, env }).status,
+    'already_consumed');
+
+  const stale = loadSessionState(id, env);
+  await runtime.handleToolCall('compact_switch_compact', { keep: 'new keep', mode: 'arm' });
+  stale.board = path.join(tmp, 'board.md');
+  saveSessionState(id, stale, env);
+  assert.equal(loadSessionState(id, env).keep, 'new keep');
+  assert.equal(loadSessionState(id, env).board, stale.board);
+});
+
+test('PreInvocation restores a summary-only desktop turn and waits for an agy CHECKPOINT after /compact', async t => {
+  const dir = testDirectory(t, 'cs-restore-');
+  const env = {
+    USERPROFILE: dir,
+    COMPACT_SWITCH_AGY_DIR: path.join(dir, 'state'),
+    COMPACT_SWITCH_SKILL_DIR: path.join(dir, 'skills'),
+    COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
+  };
+  fs.mkdirSync(env.COMPACT_SWITCH_SKILL_DIR);
+  fs.writeFileSync(path.join(env.COMPACT_SWITCH_SKILL_DIR, 'builder.md'), '角色卡原话');
+  const board = path.join(dir, 'BOARD.md');
+  fs.writeFileSync(board, '# 进度\n第一段\n# 历史\n第二段');
+  const keep = '  自留原话\n换行保留  ';
+  const continuePrompt = '下一步第一件事\n  继续核对原话';
+  const goal = '总目标原话';
+  const makeTranscript = id => {
+    const file = path.join(dir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 10, input_tokens: 200000 }) + '\n');
+    return file;
+  };
+  const assertResident = result => {
+    const text = result.injectSteps[0].systemMessage.systemMessage;
+    for (const part of [goal, keep, '【压缩前预设的压后续跑指令】\n' + continuePrompt, '角色卡原话', '第一段']) {
+      assert.ok(text.includes(part), `Missing recovery text: ${part}`);
+    }
+    assert.doesNotMatch(text, /第二段/);
+  };
+  const runtime = createMcpRuntime(core, { env, argv: [] });
+  const arm = (id, clientSupportsMcpUi) => runtime.handleToolCall('compact_switch_compact',
+    { keep, continuePrompt, goal, board, role: 'builder' },
+    { params: { _meta: { 'antigravity.google/conversation_id': id } } }, { clientSupportsMcpUi });
+
+  const desktop = 'desktop-summary';
+  const desktopLog = makeTranscript(desktop);
+  await arm(desktop, true);
+  const summaryPayload = {
+    conversation_id: desktop, transcript_path: desktopLog, lastUserInput: '',
+    contextSummary: '<CONTEXT_SUMMARY>仅有摘要</CONTEXT_SUMMARY>',
+  };
+  assertResident(evaluateHookPayload(summaryPayload, env));
+  const afterDesktop = loadSessionState(desktop, env);
+  assert.equal(afterDesktop.pendingContinuePrompt, undefined);
+  assert.ok(afterDesktop.lastInjectedSummarySig);
+  assert.deepEqual(evaluateHookPayload(summaryPayload, env), {});
+  fs.appendFileSync(desktopLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 11, input_tokens: 200000 }) + '\n');
+  assert.deepEqual(evaluateHookPayload({ transcript_path: desktopLog, lastUserInput: '' }, env), {});
+  assert.equal(loadSessionState(desktop, env).compactionCount, 1);
+
+  const agy = 'agy-checkpoint';
+  const agyLog = makeTranscript(agy);
+  const managedEnv = { ...env, COMPACT_SWITCH_MANAGED_CLI: '1' };
+  const cliRuntime = createMcpRuntime(core, { env: managedEnv, argv: [] });
+  await cliRuntime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, board, role: 'builder' },
+    { params: { _meta: { 'antigravity.google/conversation_id': agy } } });
+  fs.appendFileSync(agyLog, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 11,
+    content: '<USER_REQUEST> /compact 只是聊天普通文本 </USER_REQUEST>' }) + '\n');
+  assert.equal(inspectTranscript(agy, agyLog, env).hasExplicitCompactStep, false);
+  evaluateHookPayload({ session_id: agy, transcript_path: agyLog, lastUserInput: '/compact before checkpoint' }, managedEnv);
+  const before = loadSessionState(agy, managedEnv);
+  assert.equal(before.peakContextTokens, 200000);
+  assert.equal(before.pendingContinuePrompt, continuePrompt);
+  assert.equal(before.lastInjectedCompactStep, undefined);
+  fs.appendFileSync(agyLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 12, input_tokens: 201000 }) + '\n');
+  assertResident(evaluateHookPayload({ sessionId: agy, transcriptPath: agyLog }, managedEnv));
+  const after = loadSessionState(agy, env);
+  assert.equal(after.lastInjectedCompactStep, 12);
+  assert.equal(after.pendingContinuePrompt, undefined);
+  assert.equal(after.peakContextTokens, 0);
+
+  const heading = 'desktop-heading';
+  const headingLog = makeTranscript(heading);
+  await arm(heading, true);
+  assertResident(evaluateHookPayload({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }, env));
+});
+
+test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summaries and RUNNING checkpoints', t => {
+  const dir = testDirectory(t, 'cs-summary-envelope-');
+  const env = { USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir };
+  const id = 'summary-envelope';
+  const transcript_path = path.join(dir, 'transcript.jsonl');
+  const append = row => fs.appendFileSync(transcript_path, JSON.stringify(row) + '\n');
+  const hook = args => evaluateHookPayload({ conversation_id: id, transcript_path, lastUserInput: '', ...args }, env);
+  const state = loadSessionState(id, env);
+  state.peakContextTokens = 200000;
+  state.pendingContinuePrompt = 'resume after completion';
+  saveSessionState(id, state, env);
+  append({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 200000 });
+  const quoted = '<USER_REQUEST>请检查示例\n<CONTEXT_SUMMARY>quoted</CONTEXT_SUMMARY>\n# Resuming from a compaction\n</USER_REQUEST>';
+  append({ step_index: 11, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: quoted });
+  assert.equal(inspectTranscript(id, transcript_path, env).hasExplicitCompactStep, false);
+  assert.deepEqual(hook({ prompt: quoted }), {});
+
+  append({ step_index: 12, type: 'CHECKPOINT', status: 'RUNNING', input_tokens: 240000 });
+  assert.deepEqual(hook({ summary: '<CONTEXT_SUMMARY>still generating</CONTEXT_SUMMARY>' }), {});
+  assert.equal(inspectTranscript(id, transcript_path, env).latestContextTokens, 200000);
+  assert.equal(loadSessionState(id, env).pendingContinuePrompt, 'resume after completion');
+  assert.equal(loadSessionState(id, env).peakContextTokens, 200000);
+  assert.equal(loadSessionState(id, env).lastInjectedCompactStep, undefined);
+  append({ step_index: 12, type: 'CHECKPOINT', status: 'DONE', input_tokens: 240000 });
+  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /resume after completion/);
+
+  append({ step_index: 13, type: 'PLANNER_RESPONSE', input_tokens: 50000 });
+  append({ step_index: 14, type: 'USER_INPUT', source: 'USER_EXPLICIT',
+    content: '<CONTEXT_SUMMARY>top-level desktop recovery</CONTEXT_SUMMARY>' });
+  assert.ok(hook().injectSteps);
+  assert.equal(loadSessionState(id, env).compactionCount, 2);
+});
+
+test('either summary order restores once and a new normal model step separates independent compactions', t => {
+  const dir = testDirectory(t, 'cs-summary-order-');
+  const env = { USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir };
+  for (const [id, checkpointFirst] of [['checkpoint-first', true], ['summary-first', false]]) {
+    const transcriptPath = path.join(dir, id + '.jsonl');
+    const append = row => fs.appendFileSync(transcriptPath, JSON.stringify(row) + '\n');
+    const hook = summary => evaluateHookPayload({ conversationId: id, transcriptPath, summary }, env);
+    append({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 180000 });
+    const state = loadSessionState(id, env);
+    state.keep = 'restored exactly once';
+    state.pendingContinuePrompt = 'first instruction';
+    saveSessionState(id, state, env);
+    const summary = '<CONTEXT_SUMMARY>first summary</CONTEXT_SUMMARY>';
+    if (checkpointFirst) {
+      append({ step_index: 11, type: 'CHECKPOINT' });
+      assert.match(hook().injectSteps[0].systemMessage.systemMessage, /first instruction/);
+      assert.deepEqual(hook(summary), {});
+      append({ step_index: 12, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: summary });
+      assert.deepEqual(hook(), {});
+    } else {
+      assert.match(hook(summary).injectSteps[0].systemMessage.systemMessage, /first instruction/);
+      append({ step_index: 11, type: 'CHECKPOINT' });
+      assert.deepEqual(hook(), {});
+    }
+    assert.equal(loadSessionState(id, env).compactionCount, 1);
+
+    append({ step_index: 20, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 65000 });
+    assert.deepEqual(hook(), {});
+    assert.equal(loadSessionState(id, env).peakContextTokens, 65000);
+    assert.ok(hook('<CONTEXT_SUMMARY>second summary, no checkpoint</CONTEXT_SUMMARY>').injectSteps);
+    append({ step_index: 30, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 50000 });
+    assert.deepEqual(hook(), {});
+    assert.equal(loadSessionState(id, env).peakContextTokens, 50000);
+    append({ step_index: 31, type: 'CHECKPOINT' });
+    assert.ok(hook().injectSteps);
+    assert.equal(loadSessionState(id, env).compactionCount, 3);
+  }
+});
+
+test('board limit defaults to 1500 and stale keep warnings honor token and time boundaries and cooldown', async t => {
+  const dir = testDirectory(t, 'cs-stale-');
+  const id = 'stale-keep';
+  const env = { USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir, ANTIGRAVITY_CONVERSATION_ID: id,
+    COMPACT_SWITCH_WARN_TOKENS: '1000000' };
+  const transcriptPath = core.resolveTranscriptCandidates(id, undefined, env)[0];
+  fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+  const write = (step_index, input_tokens) => fs.appendFileSync(transcriptPath,
+    JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', step_index, input_tokens }) + '\n');
+  const board = path.join(dir, 'BOARD.md');
+  const content = '字'.repeat(1501);
+  fs.writeFileSync(board, content);
+  assert.equal(BOARD_LIMIT, 1500);
+  assert.equal(boardTop(content).chars, 1500);
+  assert.doesNotMatch(boardTop(content).text, new RegExp(content));
+  const payload = buildResidentPayload({ board }, { ...env, COMPACT_SWITCH_BOARD_LIMIT: '12' });
+  assert.equal(payload.parts[0].chars, 12);
+  assert.match(payload.parts[0].note, /12 字/);
+
+  const runtime = createMcpRuntime(core, { env, argv: [] });
+  const status = async () => (await runtime.handleToolCall('compact_switch_status')).content[0].text;
+  const now = Date.now();
+  const hook = () => evaluateHookPayload({ conversationId: id }, env, now);
+  write(1, 249999);
+  assert.deepEqual(hook(), {});
+  assert.doesNotMatch(await status(), /⚠️ 预警/);
+  write(2, 250000);
+  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+  assert.match(await status(), /⚠️ 预警.*compact_switch_compact/);
+  assert.deepEqual(hook(), {});
+  write(3, 329999);
+  assert.deepEqual(hook(), {});
+  write(4, 330000);
+  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+  await runtime.handleToolCall('compact_switch_compact', { keep: 'fresh', mode: 'arm' });
+  assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
+  assert.doesNotMatch(await status(), /⚠️ 预警/);
+  const state = loadSessionState(id, env);
+  state.keepUpdatedAt = new Date(now - 3600000).toISOString();
+  saveSessionState(id, state, env);
+  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+  assert.match(await status(), /⚠️ 预警/);
+
+  fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'CHECKPOINT', step_index: 5 }) + '\n');
+  assert.ok(hook().injectSteps);
+  assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
+  write(6, 250000);
+  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+});
+
+test('FutureAide resolves only its own turn and writes a compact request without starting the CLI daemon', async t => {
+  const dir = testDirectory(t, 'cs-futureaide-');
+  const workspace = path.join(dir, 'same-project');
+  const codexTurn = path.join(dir, 'codex-turn');
+  const agyTurn = path.join(dir, 'agy-turn');
+  const codexHome = path.join(dir, 'codex-home');
+  const rolloutDir = path.join(codexHome, 'sessions');
+  for (const folder of [workspace, codexTurn, agyTurn, rolloutDir]) fs.mkdirSync(folder, { recursive: true });
+  const write = (folder, name, data) => fs.writeFileSync(path.join(folder, name), JSON.stringify(data) + '\n');
+  const rollout = (id, tokens) => fs.writeFileSync(path.join(rolloutDir, `rollout-2026-11-30T08-10-00-${id}.jsonl`), [
+    { type: 'session_meta', payload: { id, cwd: workspace } },
+    { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: tokens } } } },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  rollout('own-codex', 128000);
+  rollout('foreign', 490000);
+  const codexEnv = {
+    ...fixtureEnv,
+    USERPROFILE: dir, HOME: dir, CODEX_HOME: codexHome, CODEX_THREAD_ID: 'foreign',
+    COMPACT_SWITCH_CODEX_DIR: path.join(dir, 'state-codex'),
+    FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
+    FUTUREAIDE_TURN_DIR: codexTurn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-alpha',
+    FUTUREAIDE_CALLER_ROLE: '后端执行师1', FUTUREAIDE_PARENT_TASK_ID: 'task-1', FUTUREAIDE_RUN_ID: 'run-1',
+  };
+  assert.equal(detectHost({ env: codexEnv }), 'codex');
+  assert.equal(resolveDefaultCallerRole(codexEnv), 'builder');
+  assert.equal(resolveDefaultCallerRole({ ...codexEnv, COMPACT_SWITCH_ROLE: 'custom' }), 'custom');
+  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: '领队 / 主策' }), 'planner-lead');
+  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: '审查官' }), 'reviewer');
+  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: 'Boss' }), 'boss');
+  assert.equal(inspectCodexTranscript({ cwd: workspace, env: codexEnv }).exists, false);
+  assert.equal(inspectCodexTranscript({ threadId: 'missing', cwd: workspace, env: codexEnv }).exists, false);
+  const runtime = createMcpRuntime(core, { env: codexEnv, cwd: workspace, argv: [] });
+  const resultBeforeId = await runtime.handleToolCall('compact_switch_compact', { keep: '首拍原话' });
+  assert.match(resultBeforeId.structuredContent.conversationId, /^fa-agent-alpha-[a-f0-9]+$/);
+  assert.equal(resultBeforeId.structuredContent.cliDaemonSpawned, false);
+  assert.equal(resultBeforeId.structuredContent.managedRequestWritten, true);
+  assert.equal(loadSessionState(resultBeforeId.structuredContent.conversationId, codexEnv, 'codex').keep, '首拍原话');
+
+  write(codexTurn, 'state.json', { threadId: '../unsafe', workspace });
+  write(codexTurn, 'terminal.json', { thread_id: 'own-codex' });
+  write(codexTurn, 'turn.json', { threadId: 'foreign' });
+  assert.deepEqual(resolveFutureAideTurnSession(codexEnv), { sessionId: 'own-codex', workspace });
+  assert.equal(inspectCodexTranscript({ cwd: workspace, env: codexEnv }).latestContextTokens, 128000);
+  const firstRestore = await runtime.handleToolCall('compact_switch_status', { restore: true });
+  assert.match(firstRestore.content[0].text, /首拍原话/);
+  assert.equal(loadSessionState('own-codex', codexEnv, 'codex').keep, '首拍原话');
+  const own = await runtime.handleToolCall('compact_switch_compact',
+    { keep: '专属原话', continuePrompt: '继续核对' }, undefined, { clientSupportsMcpUi: true });
+  assert.equal(own.structuredContent.conversationId, 'own-codex');
+  assert.equal(own.structuredContent.role, 'builder');
+  assert.equal(own.structuredContent.cliDaemonSpawned, false);
+  assert.equal(own.structuredContent.managedRequestWritten, true);
+  const request = JSON.parse(fs.readFileSync(path.join(codexTurn, 'compact-switch-request.json'), 'utf8'));
+  assert.deepEqual(request, {
+    version: 1, host: 'codex', target: 'codex-cli', agentId: 'agent-alpha', taskId: 'task-1', runId: 'run-1',
+    sessionId: 'own-codex', ticket: own.structuredContent.ticket, slashCommand: own.structuredContent.slashCommand,
+    continuePrompt: '继续核对', keepChars: 4, requestedAt: request.requestedAt,
+  });
+  assert.ok(Number.isFinite(Date.parse(request.requestedAt)));
+  assert.equal(loadSessionState('foreign', codexEnv, 'codex').keep, undefined);
+
+  const agyEnv = {
+    ...codexEnv, FUTUREAIDE_MANAGED_TARGET: 'agy-cli', FUTUREAIDE_TURN_DIR: agyTurn,
+    FUTUREAIDE_PARENT_AGENT_ID: 'agent-beta', FUTUREAIDE_CALLER_ROLE: '调查员',
+    COMPACT_SWITCH_AGY_DIR: path.join(dir, 'state-agy'), ANTIGRAVITY_CONVERSATION_ID: 'foreign',
+  };
+  assert.equal(detectHost({ env: agyEnv }), 'antigravity');
+  const stdout = path.join(agyTurn, 'stdout.stream.jsonl');
+  const events = 'not JSON\n'.repeat(29);
+  fs.writeFileSync(stdout, events + '\n' + JSON.stringify({ conversation_id: 'outside-line-limit' }));
+  assert.equal(resolveFutureAideTurnSession(agyEnv).sessionId, undefined);
+  fs.writeFileSync(stdout, events + JSON.stringify({ init: { conversation_id: 'own-agy', workspace } }) + '\n');
+  assert.deepEqual(resolveFutureAideTurnSession(agyEnv), { sessionId: 'own-agy', workspace });
+  const agyRuntime = createMcpRuntime(core, { env: agyEnv, cwd: workspace, argv: [] });
+  const agy = await agyRuntime.handleToolCall('compact_switch_compact', { keep: '隔离的 agy 留言' });
+  assert.equal(agy.structuredContent.conversationId, 'own-agy');
+  assert.equal(agy.structuredContent.role, 'scout');
+  assert.equal(agy.structuredContent.cliDaemonSpawned, false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(agyTurn, 'compact-switch-request.json'), 'utf8')).sessionId, 'own-agy');
+  const cli = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
+    { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000 }));
+  assert.equal(cli.conversationId, 'own-agy');
+  assert.equal(cli.hasKeep, true);
+
+  const unavailableEnv = { ...agyEnv, FUTUREAIDE_TURN_DIR: path.join(dir, 'missing') };
+  const unavailable = createMcpRuntime(core, { env: unavailableEnv, cwd: workspace, argv: [] });
+  const saved = await unavailable.handleToolCall('compact_switch_compact', { keep: '目录不可用也锁盘' });
+  assert.equal(saved.structuredContent.managedRequestWritten, false);
+  assert.match(saved.structuredContent.conversationId, /^fa-agent-beta-[a-f0-9]+$/);
+  assert.equal(loadSessionState(saved.structuredContent.conversationId, unavailableEnv).keep, '目录不可用也锁盘');
+});
+
+test('the same FutureAide agent gets fresh first-turn state for a different run and never opens foreign rollouts', async t => {
+  const tmp = testDirectory(t, 'cs-futureaide-scope-');
+  const env = {
+    USERPROFILE: tmp, CODEX_HOME: tmp, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
+    COMPACT_SWITCH_CODEX_DIR: path.join(tmp, 'state'),
+    FUTUREAIDE_PARENT_AGENT_ID: 'same-agent', FUTUREAIDE_TURN_DIR: tmp, FUTUREAIDE_RUN_ID: 'old-run',
+  };
+  const runtime = createMcpRuntime(core, { env, argv: [], cwd: tmp });
+  const old = await runtime.handleToolCall('compact_switch_compact', { keep: 'OLD KEEP' });
+  const next = { ...env, FUTUREAIDE_RUN_ID: 'new-run' };
+  fs.writeFileSync(path.join(tmp, 'turn.json'), JSON.stringify({ resume: false, workspace: tmp }));
+  const newRuntime = createMcpRuntime(core, { env: next, argv: [], cwd: tmp });
+  const restore = async () => (await newRuntime.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
+  assert.notEqual(core.futureAideSessionKey(next), old.structuredContent.conversationId);
+  assert.doesNotMatch(await restore(), /OLD KEEP/);
+
+  fs.writeFileSync(path.join(tmp, 'state.json'), JSON.stringify({ threadId: 'own-new-thread', workspace: tmp }));
+  const rolloutDir = path.join(tmp, 'sessions');
+  fs.mkdirSync(rolloutDir);
+  const foreign = path.join(rolloutDir, 'rollout-2026-11-30T08-10-00-other-own-new-thread.jsonl');
+  fs.writeFileSync(foreign, JSON.stringify({ type: 'session_meta', payload: { id: 'foreign-thread', cwd: tmp } }) + '\n');
+  let foreignReads = 0;
+  const readFile = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...options) => {
+    if (file === foreign) foreignReads += 1;
+    return readFile(file, ...options);
+  });
+  assert.equal(inspectCodexTranscript({ cwd: tmp, env: next }).exists, false);
+  assert.equal(inspectCodexTranscript({ explicitPath: foreign, cwd: tmp, env: next }).exists, false);
+  assert.doesNotMatch(await restore(), /OLD KEEP/);
+  assert.equal(foreignReads, 0);
+});
 
 test('auto-locks initial user goal on turn 1, pays 0 token on normal turns, and resurrects goal + verbatim keep + role card + board on compaction token drop', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-test-'));
@@ -149,6 +647,7 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
       HOME: tmp,
       COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
       COMPACT_SWITCH_WARN_TOKENS: '300000',
+      COMPACT_SWITCH_STALE_KEEP_TOKENS: '1000000',
     };
 
     const entries = [
@@ -411,7 +910,7 @@ test('isolates directory/broken file reads without losing goal/keep, blocks path
   }
 });
 
-test('single-use ticket idle detection covers planner_done, 6500ms+1800ms fallback, and TTL expiry anti-replay', () => {
+test('ticket timeout never releases an active Antigravity step and a missing CLI trace still has a bounded fallback', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-ticket-'));
   try {
     const convId = 'conv-ticket-unit';
@@ -457,11 +956,15 @@ test('single-use ticket idle detection covers planner_done, 6500ms+1800ms fallba
     });
     assert.equal(w1.status, 'waiting');
 
-    // 2) Fallback: +7000ms since createdAt and +7000ms (>=1800ms) since last log -> ready via timeout_fallback!
+    // 2) Even past the fallback delay, the existing tool call is still running.
+    assert.equal(consumePendingCompactTicket({
+      conversationId: convId, ticket: pending.ticket, transcriptPath, nowMs: t0 + 7000, env,
+    }).status, 'waiting');
+    // An independent CLI can fall back when there is no usable transcript at all.
     const rFallback = consumePendingCompactTicket({
       conversationId: convId,
       ticket: pending.ticket,
-      transcriptPath,
+      transcriptPath: path.join(tmp, 'missing.jsonl'),
       nowMs: t0 + 7000,
       env,
     });
@@ -497,6 +1000,45 @@ test('single-use ticket idle detection covers planner_done, 6500ms+1800ms fallba
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Codex tickets require a new terminal event and the managed daemon leaves tickets untouched', async t => {
+  const tmp = testDirectory(t, 'cs-terminal-');
+  const id = 'codex-terminal';
+  const env = { USERPROFILE: tmp, COMPACT_SWITCH_CODEX_DIR: tmp, COMPACT_SWITCH_TICKET_TTL_MS: '30000' };
+  const trace = path.join(tmp, 'rollout-date-codex-terminal.jsonl');
+  const append = (type, payload) => fs.appendFileSync(trace, JSON.stringify({ type, payload }) + '\n');
+  const start = Date.now();
+  append('event_msg', { type: 'task_started' });
+  const arm = () => {
+    const state = loadSessionState(id, env, 'codex');
+    const pending = armPendingCompactTicket({
+      state, host: 'codex', env, nowMs: start,
+      transcript: inspectCodexTranscript({ threadId: id, explicitPath: trace, env }),
+      cardAction: 'auto_slash_compact',
+    });
+    saveSessionState(id, state, env, 'codex');
+    return pending.ticket;
+  };
+  let ticket = arm();
+  const poll = nowMs => consumePendingCompactTicket({
+    conversationId: id, host: 'codex', ticket, transcriptPath: trace, env, nowMs,
+  });
+  assert.equal(poll(start + 8000).status, 'waiting');
+  append('response_item', { type: 'function_call', name: 'test' });
+  assert.equal(poll(start + 20000).status, 'waiting');
+  append('event_msg', { type: 'task_complete' });
+  for (const managedEnv of [{ FUTUREAIDE_MANAGED_CLI: '1' }, { COMPACT_SWITCH_MANAGED_CLI: 'true' }]) {
+    assert.deepEqual(await runCliAutoCompact({
+      host: 'codex', id, ticket, transcriptPath: trace, env: { ...env, ...managedEnv },
+    }), { ok: false, reason: 'managed_cli' });
+    assert.equal(loadSessionState(id, env, 'codex').pendingCompact.consumedAt, null);
+  }
+  assert.equal(poll(start + 21000).status, 'ready');
+  ticket = arm();
+  append('event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens: 42 } } });
+  assert.equal(poll(start + 29000).status, 'waiting');
+  assert.deepEqual(poll(start + 30000), { status: 'already_consumed', reason: 'expired' });
 });
 
 test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, resources/list+read, and single-use ticket consumption flow', async () => {
@@ -538,7 +1080,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     const child = spawn(process.execPath, [serverPath], {
       cwd: tmp,
       env: {
-        ...process.env,
+        ...fixtureEnv,
         USERPROFILE: tmp,
         HOME: tmp,
         COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
@@ -597,7 +1139,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
       params: { uri: 'ui://compact-switch/compact-card.html' },
     });
     sendLine({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
-    // Call compact_switch_compact omitting `mode` -> must default to `"compact"` and mint a single-use ticket!
+    // The desktop compact card provides a copy action without an automatic ticket.
     sendLine({
       jsonrpc: '2.0',
       id: 5,
@@ -615,7 +1157,9 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     await waitCount(5);
 
     assert.equal(responses[0].result.serverInfo.version, PLUGIN_VERSION);
-    assert.deepEqual(responses[0].result.capabilities, { tools: {}, resources: {} });
+    assert.deepEqual(responses[0].result.capabilities, {
+      tools: { listChanged: true }, resources: { subscribe: true, listChanged: true },
+    });
 
     const listedRes = responses[1].result.resources;
     assert.equal(listedRes.length, 1);
@@ -644,10 +1188,30 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(ticketTool._meta.ui, { visibility: ['app'] });
 
     const compactCallRes = responses[4].result;
-    assert.match(compactCallRes.content[0].text, /模式：compact/);
-    assert.match(compactCallRes.content[0].text, /直接结束本轮回复/);
-    const sc = compactCallRes.structuredContent;
-    assert.equal(sc.mode, 'compact');
+    assert.match(compactCallRes.content[0].text, /聊天输入框输入 \/compact 回车/);
+    assert.equal(compactCallRes._meta.ui.resourceUri, listedRes[0].uri);
+    const manual = compactCallRes.structuredContent;
+    assert.equal(manual.mode, 'compact');
+    assert.equal(manual.cardAction, 'manual_compact_copy');
+    assert.equal(manual.copyText, '/compact');
+    assert.equal(manual.slashCommand, '/compact');
+    assert.equal(manual.ticket, undefined);
+    const stateEnv = { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
+    const armed = loadSessionState(convId, stateEnv);
+    assert.equal(armed.pendingCompact.ticket, undefined);
+    assert.ok(armed.pendingContinuePrompt);
+    sendLine({ jsonrpc: '2.0', id: 50, method: 'tools/call', params: {
+      name: 'compact_switch_consume_ticket',
+      arguments: { action: 'report', ticket: '', reportStatus: 'copied_slash_compact', conversationId: convId },
+    } });
+    sendLine({ jsonrpc: '2.0', id: 51, method: 'tools/call', params: {
+      name: 'compact_switch_compact', arguments: { mode: 'handover', keep: '第一件事：核对测试结果' },
+    } });
+    await waitCount(7);
+    assert.equal(responses[5].result.structuredContent.status, 'recorded');
+    const sc = responses[6].result.structuredContent;
+    assert.equal(sc.mode, 'handover');
+    assert.equal(sc.cardAction, 'auto_handover_new');
     assert.equal(typeof sc.ticket, 'string');
     assert.ok(sc.ticket.length >= 16);
 
@@ -661,8 +1225,12 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
         arguments: { action: 'poll_and_consume', ticket: sc.ticket, conversationId: convId },
       },
     });
-    await waitCount(6);
-    assert.equal(responses[5].result.structuredContent.status, 'waiting');
+    await waitCount(8);
+    assert.equal(responses[7].result.structuredContent.status, 'waiting');
+    assert.equal(consumePendingCompactTicket({
+      conversationId: convId, ticket: sc.ticket, env: { ...stateEnv, USERPROFILE: tmp },
+      nowMs: Date.now() + 7000, force: true,
+    }).status, 'waiting');
 
     // Append final PLANNER_RESPONSE (status: DONE, no tool_calls) to transcript.jsonl!
     fs.appendFileSync(
@@ -691,10 +1259,11 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
         arguments: { action: 'poll_and_consume', ticket: sc.ticket, conversationId: convId },
       },
     });
-    await waitCount(7);
-    assert.equal(responses[6].result.structuredContent.status, 'ready');
-    assert.equal(responses[6].result.structuredContent.idleTrigger, 'planner_done');
-    assert.match(responses[6].result.structuredContent.slashCommand, /^\/compact /);
+    await waitCount(9);
+    assert.equal(responses[8].result.structuredContent.status, 'ready');
+    assert.equal(responses[8].result.structuredContent.idleTrigger, 'planner_done');
+    assert.equal(responses[8].result.structuredContent.cardAction, 'auto_handover_new');
+    assert.match(responses[8].result.structuredContent.handoverPrompt, /第一件事：核对测试结果/);
 
     // Poll 3 (simulating history reopen): Must return `already_consumed`!
     sendLine({
@@ -716,10 +1285,10 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
         arguments: { board: 'nonexistent/relative/STATUS.md' },
       },
     });
-    await waitCount(9);
-    assert.equal(responses[7].result.structuredContent.status, 'already_consumed');
-    assert.equal(responses[8].result.isError, true);
-    assert.match(responses[8].result.content[0].text, /绝对路径/);
+    await waitCount(11);
+    assert.equal(responses[9].result.structuredContent.status, 'already_consumed');
+    assert.equal(responses[10].result.isError, true);
+    assert.match(responses[10].result.content[0].text, /绝对路径/);
 
     const exited = new Promise((resolve) => child.once('exit', resolve));
     child.stdin.end();
@@ -836,6 +1405,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-inst-'));
   const cjkHome = path.join(baseTmp, '中文测试用户目录');
   let refreshReq = null;
+  let refreshStatus = 200;
 
   const lsServer = http.createServer((req, res) => {
     const chunks = [];
@@ -846,7 +1416,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
         headers: req.headers,
         body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'),
       };
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(refreshStatus, { 'content-type': 'application/json' });
       res.end('{}');
     });
   });
@@ -856,7 +1426,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   try {
     const inst = installAntigravityCompactSwitch({ homeDir: cjkHome });
     assert.equal(inst.ok, true);
-    assert.equal(inst.version, '1.2.0');
+    assert.equal(inst.version, '1.3.0');
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'plugin.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'hooks.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'mcp_config.json')), true);
@@ -915,7 +1485,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
       {
         cwd: baseTmp,
         env: {
-          ...process.env,
+          ...fixtureEnv,
           USERPROFILE: cjkHome,
           HOME: cjkHome,
           COMPACT_SWITCH_AGY_DIR: path.join(cjkHome, 'state'),
@@ -937,7 +1507,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
         {
           cwd: baseTmp,
           env: {
-            ...process.env,
+            ...fixtureEnv,
             PATH: `${inst.binDir}${path.delimiter}${process.env.PATH || ''}`,
             USERPROFILE: cjkHome,
             HOME: cjkHome,
@@ -949,7 +1519,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
       );
       const parsedOut = JSON.parse(stdout);
       assert.equal(parsedOut.ok, true);
-      assert.equal(parsedOut.version, '1.2.0');
+      assert.equal(parsedOut.version, '1.3.0');
       assert.equal(parsedOut.conversationId, envConvId);
       assert.equal(parsedOut.model, 'gemini-4-carbon-high');
       assert.equal(parsedOut.contextTokens, 160500);
@@ -967,9 +1537,10 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
     assert.equal(refreshReq.headers['x-codeium-csrf-token'], 'csrf-hot-reload-token');
     assert.equal(refreshReq.headers['x-antigravity-csrf-token'], 'csrf-hot-reload-token');
 
-    // Verify failure does not throw when LS is unreachable
+    // Exercise the server failure with the fixture rather than an unrelated port.
+    refreshStatus = 503;
     const refreshFail = await refreshAntigravityMcpServer({
-      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf-hot-reload-token',
     });
     assert.equal(refreshFail.attempted, true);
@@ -980,11 +1551,11 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   }
 });
 
-test('bundled compact-card.html executes end-to-end MCP App handshake, auto-compacts on ready, blocks history replay, and supports fallback buttons', async () => {
+test('MCP card copies manual /compact, starts explicit handover or Codex compact once, and blocks history replay', async () => {
   const html = fs.readFileSync(path.join(ROOT, 'ui', 'compact-card.html'), 'utf8');
   const scriptCode = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
 
-  function mountSimulatedCard({ onServerTool, onSendMessage }) {
+  function mountSimulatedCard({ onServerTool, onSendMessage, clipboard, execCommand, advanceClock = false }) {
     const winListeners = new Set();
     const sentMessages = [];
 
@@ -1012,7 +1583,12 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
         getBoundingClientRect: () => ({ width: 560, height: 64 }),
         appendChild(child) {
           this.children.push(child);
+          child.parentNode = this;
           return child;
+        },
+        select() {},
+        remove() {
+          this.parentNode.children = this.parentNode.children.filter(child => child !== this);
         },
         replaceChildren(...kids) {
           this.children = [...kids];
@@ -1085,8 +1661,11 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       },
     };
 
+    let simulatedTime = Date.now();
     const unrefTimeout = (fn, ms, ...rest) => {
-      const h = setTimeout(fn, ms, ...rest);
+      const simulated = advanceClock && ms > 0 && ms <= 650;
+      if (simulated) simulatedTime += ms;
+      const h = setTimeout(fn, simulated ? 0 : ms, ...rest);
       h.unref?.();
       return h;
     };
@@ -1111,6 +1690,7 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       head: headEl,
       getElementById: (id) => (id === 'card-root' ? cardRoot : null),
       createElement: (tag) => makeNode(tag),
+      execCommand,
     };
 
     const silentConsole = {
@@ -1126,6 +1706,8 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       self: iframeWindow,
       globalThis: null,
       document: documentMock,
+      navigator: { clipboard },
+      Date: advanceClock ? class extends Date { static now() { return simulatedTime; } } : Date,
       ResizeObserver: class {
         observe() {}
         disconnect() {}
@@ -1163,7 +1745,7 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
     return { cardRoot, sentMessages, deliverToIframe };
   }
 
-  // Scenario A: Active compact flow -> polls waiting -> ready -> auto-sends `/compact ...` once!
+  // An explicit handover polls for the final response and sends target:new once.
   let pollCount = 0;
   const reports = [];
   const cardA = mountSimulatedCard({
@@ -1189,7 +1771,9 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
     params: {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
-        mode: 'compact',
+        mode: 'handover',
+        host: 'antigravity',
+        cardAction: 'auto_handover_new',
         conversationId: 'conv-ui-a',
         ticket: 'ticket-ui-1',
         slashCommand: '/compact 自动续跑指令',
@@ -1209,6 +1793,55 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
   });
   assert.match(cardA.cardRoot.textContent, /已自动开启干净接力会话/);
   assert.equal(reports[0]?.reportStatus, 'handover_auto_sent');
+
+  let slowPolls = 0;
+  const slowCard = mountSimulatedCard({
+    advanceClock: true,
+    onServerTool: async ({ arguments: args }) => {
+      if (args.action === 'report') return { structuredContent: { status: 'recorded' } };
+      slowPolls += 1;
+      return { structuredContent: { status: slowPolls < 32 ? 'waiting' : 'ready' } };
+    },
+  });
+  await new Promise(r => setTimeout(r, 40));
+  slowCard.deliverToIframe({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+    params: { structuredContent: {
+      mode: 'handover', host: 'antigravity', cardAction: 'auto_handover_new', ticket: 'slow-handover',
+      ticketTtlMs: 120000, ticketExpiresAtMs: Date.now() + 119900, handoverPrompt: 'slow handover', keepChars: 4,
+    } },
+  });
+  const slowDeadline = Date.now() + 2500;
+  while (!slowCard.sentMessages.length && Date.now() < slowDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(slowPolls, 32);
+  assert.equal(slowCard.sentMessages.length, 1);
+  assert.equal(slowCard.sentMessages[0]._meta['com.google.antigravity/message'].target, 'new');
+
+  let expiryPolls = 0;
+  const expiredCard = mountSimulatedCard({
+    advanceClock: true,
+    onServerTool: async () => {
+      expiryPolls += 1;
+      return { structuredContent: { status: 'waiting' } };
+    },
+  });
+  await new Promise(r => setTimeout(r, 40));
+  expiredCard.deliverToIframe({
+    jsonrpc: '2.0', method: 'ui/notifications/tool-result',
+    params: { structuredContent: {
+      mode: 'handover', host: 'antigravity', cardAction: 'auto_handover_new', ticket: 'short-lived-handover',
+      ticketTtlMs: 1300, ticketExpiresAtMs: Date.now() + 1200, handoverPrompt: 'expired handover', keepChars: 4,
+    } },
+  });
+  const expireDeadline = Date.now() + 1500;
+  while (!expiredCard.cardRoot.textContent.includes('未能确认') && Date.now() < expireDeadline) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.match(expiredCard.cardRoot.textContent, /未能确认/);
+  assert.ok(expiryPolls >= 1 && expiryPolls <= 3);
+  assert.deepEqual(expiredCard.sentMessages, []);
 
   // Scenario A2: Codex App (`host: 'codex'`) sends `/compact` directly via `ui/message`
   const cardA2 = mountSimulatedCard({
@@ -1231,6 +1864,7 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       structuredContent: {
         mode: 'compact',
         host: 'codex',
+        cardAction: 'auto_slash_compact',
         conversationId: 'conv-ui-codex',
         ticket: 'ticket-ui-codex',
         slashCommand: '/compact 自动续跑指令',
@@ -1260,7 +1894,9 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
     params: {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
-        mode: 'compact',
+        mode: 'handover',
+        host: 'antigravity',
+        cardAction: 'auto_handover_new',
         conversationId: 'conv-ui-b',
         ticket: 'ticket-history-reopen',
         slashCommand: '/compact 绝不能重发',
@@ -1272,21 +1908,16 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
   assert.equal(cardB.sentMessages.length, 0, 'Historical reopen must NEVER replay /compact');
   assert.match(cardB.cardRoot.textContent, /不重复触发/);
 
-  // Scenario C: Host blocks gestureless sendMessage -> shows fallback buttons and `[新建同模接力窗]` sends target:"new"!
-  let firstAutoAttempt = true;
+  // Manual desktop compact never polls or sends a slash message. An explicit click can start handover.
+  const copies = [];
+  const manualCalls = [];
+  let finishCopy;
+  const clipboardWrite = new Promise(resolve => { finishCopy = resolve; });
   const cardC = mountSimulatedCard({
-    onServerTool: async () => ({
-      content: [{ type: 'text', text: '{"status":"ready"}' }],
-      structuredContent: { status: 'ready', slashCommand: '/compact 手动兜底' },
-    }),
-    onSendMessage: async () => {
-      if (firstAutoAttempt) {
-        firstAutoAttempt = false;
-        return { isError: true };
-      }
-      return {
-        _meta: { 'com.google.antigravity/message': { conversationId: 'new-conv-uuid-8888' } },
-      };
+    clipboard: { writeText: value => { copies.push(value); return clipboardWrite; } },
+    onServerTool: async ({ arguments: args }) => {
+      manualCalls.push(args);
+      return { structuredContent: { status: 'recorded' } };
     },
   });
   await new Promise((r) => setTimeout(r, 40));
@@ -1297,9 +1928,10 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
         mode: 'compact',
+        host: 'antigravity',
+        cardAction: 'manual_compact_copy',
         conversationId: 'conv-ui-c',
-        ticket: 'ticket-fallback',
-        slashCommand: '/compact 手动兜底',
+        slashCommand: '/compact',
         handoverPrompt: '【压缩开关 · 主动换新接力会话】测试正文',
         keepChars: 20,
       },
@@ -1307,24 +1939,64 @@ test('bundled compact-card.html executes end-to-end MCP App handshake, auto-comp
   });
   await new Promise((r) => setTimeout(r, 500));
   const buttons = cardC.cardRoot.findButtons();
-  assert.equal(buttons.length, 2, 'Must render 2 fallback buttons when auto-send is blocked');
-  assert.equal(buttons[0].textContent, '立即执行 /compact');
-  assert.equal(buttons[1].textContent, '新建同模接力窗');
+  assert.deepEqual(buttons.map(button => button.textContent), ['复制 /compact', '改建同模新窗接力']);
+  assert.deepEqual(manualCalls, []);
+  assert.deepEqual(cardC.sentMessages, []);
+  buttons[0].click();
+  assert.equal(buttons[0].disabled, true);
+  buttons[0].click();
+  assert.deepEqual(copies, ['/compact']);
+  assert.deepEqual(manualCalls, []);
+  finishCopy();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(copies, ['/compact']);
+  assert.match(cardC.cardRoot.textContent, /已复制 \/compact/);
+  assert.equal(cardC.cardRoot.findButtons()[0].disabled, false);
+  assert.deepEqual(manualCalls.map(call => [call.action, call.reportStatus]), [['report', 'copied_slash_compact']]);
+  assert.deepEqual(cardC.sentMessages, []);
 
-  // Click `[新建同模接力窗]`
-  buttons[1].click();
+  cardC.cardRoot.findButtons()[1].click();
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal(cardC.sentMessages.length, 2);
-  assert.deepEqual(cardC.sentMessages[1], {
+  assert.equal(cardC.sentMessages.length, 1);
+  assert.deepEqual(cardC.sentMessages[0], {
     role: 'user',
     content: [{ type: 'text', text: '【压缩开关 · 主动换新接力会话】测试正文' }],
     _meta: { 'com.google.antigravity/message': { target: 'new' } },
   });
   assert.match(cardC.cardRoot.textContent, /已启动新会话接力/);
+
+  for (const copied of [true, false]) {
+    const fallback = [];
+    const card = mountSimulatedCard({
+      clipboard: { writeText: async () => { throw new Error('clipboard blocked'); } },
+      execCommand: command => { fallback.push(command); return copied; },
+      onServerTool: async () => ({ structuredContent: { status: 'recorded' } }),
+    });
+    await new Promise(r => setTimeout(r, 40));
+    card.deliverToIframe({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+      structuredContent: { mode: 'compact', host: 'antigravity', keepChars: 2 },
+    } });
+    await new Promise(r => setTimeout(r, 20));
+    card.cardRoot.findButtons()[0].click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(fallback, ['copy']);
+    assert.match(card.cardRoot.textContent, copied ? /已复制 \/compact/ : /手敲 \/compact/);
+    assert.deepEqual(card.sentMessages, []);
+  }
+});
+
+test('root README describes the Antigravity copy and explicit handover flows separately from Codex auto-compact', () => {
+  const readme = fs.readFileSync(path.join(ROOT, '..', 'README.md'), 'utf8');
+  const lines = readme.split(/\r?\n/);
+  const antigravity = lines.find(line => line.includes('**Antigravity App**'));
+  const codex = lines.find(line => line.includes('**Codex App**'));
+  assert.match(antigravity, /复制 \/compact.*粘贴.*回车.*PreInvocation.*mode: "handover"/);
+  assert.match(codex, /结束本轮回复.*单次票据.*自动代发 `\/compact`/);
 });
 
 test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token reading (no cached double-count), restore:true, and COMPACT_SWITCH_MANAGED_CLI guard', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-cli-dual-'));
+  const servers = [];
   try {
     const projectCwd = path.join(tmp, 'work', 'repo-alpha');
     fs.mkdirSync(projectCwd, { recursive: true });
@@ -1438,7 +2110,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     const codexMcp = spawn(process.execPath, [serverPath, '--host', 'codex'], {
       cwd: projectCwd,
       env: {
-        ...process.env,
+        ...fixtureEnv,
         USERPROFILE: tmp,
         HOME: tmp,
         LOCALAPPDATA: localAppData,
@@ -1449,6 +2121,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    servers.push(codexMcp);
 
     const codexRes = [];
     let codexBuf = '';
@@ -1612,7 +2285,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     assert.equal(agyArgs[1], agyConvId);
     assert.equal(agyArgs[2], '-p');
     assert.match(agyArgs[3], /^\/compact /);
-    assert.equal(agyArgs[4], '--dangerously-skip-permissions');
+    assert.equal(agyArgs.length, 4);
 
     // Second run with same ticket must immediately return already_consumed
     const agyReplayRes = await runCliAutoCompact({
@@ -1629,13 +2302,14 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     const managedMcp = spawn(process.execPath, [serverPath, '--host', 'codex'], {
       cwd: projectCwd,
       env: {
-        ...process.env,
+        ...fixtureEnv,
         USERPROFILE: tmp,
         HOME: tmp,
         COMPACT_SWITCH_MANAGED_CLI: '1',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    servers.push(managedMcp);
     let managedOut = '';
     managedMcp.stdout.setEncoding('utf8');
     managedMcp.stdout.on('data', (c) => {
@@ -1661,12 +2335,19 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     }
     const managedLines = managedOut.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(managedLines[1].result.structuredContent.cliDaemonSpawned, false);
-    assert.match(managedLines[1].result.content[0].text, /单回合受管 CLI 态/);
+    assert.match(managedLines[1].result.content[0].text, /单回合受管 CLI/);
     const managedExit = new Promise((r) => managedMcp.once('exit', r));
     managedMcp.stdin.end();
     managedMcp.kill();
     await managedExit;
   } finally {
+    for (const server of servers) {
+      if (server.exitCode === null && server.signalCode === null) {
+        const exited = once(server, 'exit');
+        server.kill();
+        await exited;
+      }
+    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -1708,6 +2389,9 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
       '',
     ].join('\r\n');
     fs.writeFileSync(path.join(codexDir, 'config.toml'), initialToml, 'utf8');
+    const sharedSkillDir = path.join(homeDir, '.agents', 'skills', 'compact-switch');
+    fs.mkdirSync(sharedSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'old version');
 
     const inst1 = installAntigravityCompactSwitch({
       homeDir,
@@ -1716,6 +2400,8 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     });
     assert.equal(inst1.agyCmdRepaired, true);
     assert.equal(inst1.codexMounted, true);
+    assert.equal(fs.existsSync(path.join(inst1.targetRoot, 'src', 'mcp-runtime.mjs')), true);
+    assert.match(fs.readFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'utf8'), /v1\.3\.0/);
 
     // Verify agy.cmd is repaired to pure ASCII `%LOCALAPPDATA%\agy\bin\agy.exe`
     const fixedAgyBytes = fs.readFileSync(path.join(binDir, 'agy.cmd'));
@@ -1757,4 +2443,663 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('overlapping cross-process writers serialize via .lock, recover stale locks, preserve NEW-KEEP, and pure status/restore never locks or writes', async (t) => {
+  const tmp = testDirectory(t, 'cs-overlapping-writers-');
+  const id = 'race';
+  const env = {
+    ...fixtureEnv,
+    USERPROFILE: tmp,
+    HOME: tmp,
+    COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state-agy'),
+    ANTIGRAVITY_CONVERSATION_ID: id,
+  };
+  const runtime = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: tmp });
+  await runtime.handleToolCall('compact_switch_compact', { keep: 'OLD-KEEP', mode: 'arm' });
+
+  const dst = core.sessionFilePath(id, env);
+  const lockPath = `${dst}.lock`;
+  const childEnv = {
+    ...env,
+    CS_CORE: new URL('../src/core.mjs', import.meta.url).href,
+    CS_RUNTIME: new URL('../src/mcp-runtime.mjs', import.meta.url).href,
+  };
+
+  // 1) Interleaved writer updates `keep` while parent writer updates `goal`
+  const rename = fs.renameSync;
+  let secondWriter;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === dst && !secondWriter) {
+      secondWriter = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+              const core = await import(process.env.CS_CORE);
+              const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
+              const rt = createMcpRuntime(core, { argv: ['--host', 'antigravity'] });
+              const res = await rt.handleToolCall('compact_switch_compact', { keep: 'NEW-KEEP', mode: 'arm' });
+              console.log(JSON.stringify({ accepted: res.structuredContent.keepChars }));
+            `,
+          ],
+          { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000, windowsHide: true }
+        ).trim()
+      );
+    }
+    return rename(from, to);
+  });
+  await runtime.handleToolCall('compact_switch_status', { goal: 'PARENT-GOAL' });
+  t.mock.restoreAll();
+
+  const merged = loadSessionState(id, env);
+  assert.deepEqual(secondWriter, { accepted: 8 });
+  assert.equal(merged.goal, 'PARENT-GOAL');
+  assert.equal(merged.keep, 'NEW-KEEP');
+  assert.equal(fs.existsSync(lockPath), false, 'Lock file must be released in finally');
+  assert.equal(fs.existsSync(`${lockPath}.handoff`), false, 'Temporary handoff must be cleaned immediately');
+
+  // 2) Short active lock waits and merges; stale abandoned lock is reclaimed cleanly
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAtMs: Date.now(), token: 'short-holder' }) + '\n', 'utf8');
+  setTimeout(() => fs.rmSync(lockPath, { force: true }), 60).unref();
+  const waiter = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+        const core = await import(process.env.CS_CORE);
+        const st = core.loadSessionState('race');
+        st.role = 'reviewer';
+        core.saveSessionState('race', st);
+      `,
+    ],
+    { env: childEnv, cwd: tmp, stdio: 'ignore', windowsHide: true }
+  );
+  const [waiterCode] = await once(waiter, 'exit');
+  assert.equal(waiterCode, 0);
+  assert.equal(loadSessionState(id, env).role, 'reviewer');
+  assert.equal(loadSessionState(id, env).keep, 'NEW-KEEP');
+
+  fs.writeFileSync(lockPath, 'abandoned-stale-lock', 'utf8');
+  const stalePast = new Date(Date.now() - 10_000);
+  fs.utimesSync(lockPath, stalePast, stalePast);
+  await runtime.handleToolCall('compact_switch_status', { paused: true });
+  assert.equal(loadSessionState(id, env).paused, true);
+  assert.equal(loadSessionState(id, env).keep, 'NEW-KEEP');
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // 3) Read-only `status` and `restore` neither acquire `.lock` nor touch disk mtime
+  const fixedTime = new Date(Date.now() - 5000);
+  fs.utimesSync(dst, fixedTime, fixedTime);
+  const beforeMtime = fs.statSync(dst).mtimeMs;
+  let lockTouches = 0;
+  const origOpenSync = fs.openSync;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (String(target).endsWith('.lock')) lockTouches += 1;
+    return origOpenSync(target, ...rest);
+  });
+  await runtime.handleToolCall('compact_switch_status', {});
+  const resText = (await runtime.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
+  t.mock.restoreAll();
+  assert.match(resText, /NEW-KEEP/);
+  assert.equal(lockTouches, 0, 'Pure read status/restore must not acquire state write lock');
+  assert.equal(fs.statSync(dst).mtimeMs, beforeMtime, 'Pure read status/restore must not rewrite session file');
+});
+
+test('tickets invalidate immediately on abort, failure, user message, or foreign turn, and reject pre-arm terminal steps when armed before trace exists', async (t) => {
+  const tmp = testDirectory(t, 'cs-ticket-turn-guard-');
+  const emit = (file, obj) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
+  };
+
+  function makeCodexFixture(name) {
+    const sub = path.join(tmp, name);
+    const id = `thread-${name}`;
+    const env = {
+      ...fixtureEnv,
+      USERPROFILE: sub,
+      HOME: sub,
+      CODEX_HOME: path.join(sub, 'codex'),
+      COMPACT_SWITCH_CODEX_DIR: path.join(sub, 'state-codex'),
+      CODEX_THREAD_ID: id,
+    };
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: sub });
+    const log = path.join(env.CODEX_HOME, 'sessions', `rollout-2026-11-30T08-00-00-${id}.jsonl`);
+    const stamp = Date.now();
+    const event = (type, turn, offset, extra = {}) =>
+      emit(log, { timestamp: new Date(stamp + offset).toISOString(), type: 'event_msg', payload: { type, turn_id: turn, ...extra } });
+    const arm = async () =>
+      (await rt.handleToolCall('compact_switch_compact', { keep: 'review keep' }, undefined, { clientSupportsMcpUi: true }))
+        .structuredContent.ticket;
+    const poll = async (ticket) =>
+      (await rt.handleToolCall('compact_switch_consume_ticket', { conversationId: id, ticket, action: 'poll_and_consume' }))
+        .structuredContent.status;
+    return { env, id, log, stamp, event, arm, poll };
+  }
+
+  // 1) Codex `foreignTurn`: abort on turn A invalidates ticket permanently; turn B completion cannot release it
+  {
+    const f = makeCodexFixture('other-turn');
+    f.event('task_started', 'A', -10);
+    const ticket = await f.arm();
+    f.event('turn_aborted', 'A', 1);
+    assert.equal(await f.poll(ticket), 'already_consumed');
+    f.event('task_started', 'B', 2);
+    assert.equal(await f.poll(ticket), 'already_consumed');
+    f.event('task_complete', 'B', 3);
+    assert.equal(await f.poll(ticket), 'already_consumed');
+  }
+
+  // 2) Codex user_message / UserMessage after arm invalidates ticket immediately
+  for (const [tag, rowFn] of [
+    ['codex-user-msg', (ts) => ({ timestamp: ts, type: 'event_msg', payload: { type: 'user_message', message: 'next prompt' } })],
+    [
+      'codex-item-user',
+      (ts) => ({
+        timestamp: ts,
+        type: 'event_msg',
+        payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: 'next prompt' }] } },
+      }),
+    ],
+  ]) {
+    const f = makeCodexFixture(tag);
+    f.event('task_started', 'A', -10);
+    const ticket = await f.arm();
+    emit(f.log, rowFn(new Date(f.stamp + 5).toISOString()));
+    assert.equal(await f.poll(ticket), 'already_consumed');
+  }
+
+  // 3) Codex `lateOldTerminal`: trace missing at arm (`armedAtStepIndex < 0`), 60s-old terminal arrives later -> stays `waiting`
+  {
+    const f = makeCodexFixture('late-trace');
+    const ticket = await f.arm();
+    f.event('task_started', 'OLD', -120_000);
+    f.event('task_complete', 'OLD', -60_000);
+    assert.equal(await f.poll(ticket), 'waiting');
+    // Once a real post-arm terminal arrives, it transitions to `ready`
+    f.event('task_started', 'CURRENT', 10);
+    f.event('task_complete', 'CURRENT', 20);
+    assert.equal(await f.poll(ticket), 'ready');
+  }
+
+  // 4) Antigravity USER_INPUT, CANCELLED/CANCELED/FAILED/ABORTED steps, and pre-arm terminal timestamp guard
+  for (const terminalFailure of ['USER_INPUT', 'CANCELLED', 'CANCELED', 'FAILED', 'ABORTED']) {
+    const sub = path.join(tmp, `agy-${terminalFailure}`);
+    const id = `conv-${terminalFailure}`;
+    const env = { ...fixtureEnv, USERPROFILE: sub, HOME: sub, COMPACT_SWITCH_AGY_DIR: sub, ANTIGRAVITY_CONVERSATION_ID: id };
+    const log = core.resolveTranscriptCandidates(id, undefined, env)[0];
+    const t0 = Date.now();
+    emit(log, {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 - 10).toISOString(),
+      tool_calls: [{ name: 'compact_switch_compact' }],
+    });
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: sub });
+    const armed = await rt.handleToolCall(
+      'compact_switch_compact',
+      { keep: 'handover keep', mode: 'handover' },
+      undefined,
+      { clientSupportsMcpUi: true }
+    );
+    if (terminalFailure === 'USER_INPUT') {
+      emit(log, {
+        step_index: 2,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        created_at: new Date(t0 + 5).toISOString(),
+        content: '<USER_REQUEST>stop and do something else</USER_REQUEST>',
+      });
+    } else {
+      emit(log, {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: terminalFailure,
+        created_at: new Date(t0 + 5).toISOString(),
+      });
+    }
+    const polled = consumePendingCompactTicket({ conversationId: id, ticket: armed.structuredContent.ticket, env });
+    assert.equal(polled.status, 'already_consumed');
+  }
+
+  {
+    const sub = path.join(tmp, 'agy-late-old');
+    const id = 'conv-late-old';
+    const env = { ...fixtureEnv, USERPROFILE: sub, HOME: sub, COMPACT_SWITCH_AGY_DIR: sub, ANTIGRAVITY_CONVERSATION_ID: id };
+    const log = core.resolveTranscriptCandidates(id, undefined, env)[0];
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: sub });
+    const t0 = Date.now();
+    const armed = await rt.handleToolCall(
+      'compact_switch_compact',
+      { keep: 'handover keep', mode: 'handover' },
+      undefined,
+      { clientSupportsMcpUi: true }
+    );
+    emit(log, {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 - 60_000).toISOString(),
+      content: 'stale previous turn',
+    });
+    assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: armed.structuredContent.ticket, env }).status, 'waiting');
+    emit(log, {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 + 50).toISOString(),
+      content: 'current turn finished',
+    });
+    assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: armed.structuredContent.ticket, env }).status, 'ready');
+  }
+});
+
+test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced or prose summary quotes', async (t) => {
+  const tmp = testDirectory(t, 'cs-checkpoint-envelope-');
+  const hookRunner = path.join(ROOT, 'hooks', 'hook-runner.mjs');
+  const emit = (file, obj) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
+  };
+
+  function makeHookCase(id) {
+    const sub = path.join(tmp, id);
+    const env = {
+      ...fixtureEnv,
+      USERPROFILE: sub,
+      HOME: sub,
+      COMPACT_SWITCH_AGY_DIR: path.join(sub, 'state'),
+      ANTIGRAVITY_CONVERSATION_ID: id,
+    };
+    const log = core.resolveTranscriptCandidates(id, undefined, env)[0];
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: sub });
+    const runHook = (extras = {}) => {
+      const raw = execFileSync(process.execPath, [hookRunner], {
+        encoding: 'utf8',
+        timeout: 5000,
+        input: JSON.stringify({ conversation_id: id, transcript_path: log, last_user_input: '', ...extras }),
+        env,
+        windowsHide: true,
+      });
+      return Boolean(JSON.parse(raw).injectSteps);
+    };
+    return {
+      env,
+      log,
+      planner: (ix, tokens) => emit(log, { step_index: ix, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: tokens }),
+      row: (ix, type, extras = {}) => emit(log, { step_index: ix, type, ...extras }),
+      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' }, undefined, { clientSupportsMcpUi: true }),
+      hook: runHook,
+      state: () => loadSessionState(id, env),
+    };
+  }
+
+  for (const status of ['RUNNING', 'PENDING', 'IN_PROGRESS', 'CANCELLED', 'CANCELED', 'FAILED', 'ERROR', 'ABORTED']) {
+    const f = makeHookCase(`chk-${status}`);
+    f.planner(10, 180_000);
+    await f.arm();
+    f.row(11, 'CHECKPOINT', { status, input_tokens: 210_000 });
+    assert.equal(f.hook(), false, `Checkpoint with status=${status} must not inject`);
+    assert.equal(f.state().compactionCount, 0);
+    assert.equal(f.state().pendingContinuePrompt, 'NEXT-STEP');
+  }
+
+  for (const okStatus of [undefined, 'DONE', 'COMPLETED', 'SUCCESS', 'OK']) {
+    const label = okStatus ?? 'UNSET';
+    const f = makeHookCase(`chk-ok-${label}`);
+    f.planner(10, 180_000);
+    await f.arm();
+    f.row(11, 'CHECKPOINT', okStatus ? { status: okStatus } : {});
+    assert.equal(f.hook(), true, `Checkpoint with status=${label} must inject`);
+    assert.equal(f.state().compactionCount, 1);
+    assert.equal(f.state().pendingContinuePrompt, undefined);
+  }
+
+  // Ordinary user messages containing fenced code blocks or prose references (even without <USER_REQUEST>)
+  const fence = '```';
+  const ordinarySamples = [
+    ['Please explain this sample:', `${fence}xml`, '<CONTEXT_SUMMARY>documentation example</CONTEXT_SUMMARY>', fence].join('\n'),
+    ['Why did the log print:', `${fence}md`, '# Resuming from a compaction', fence].join('\n'),
+    '> <CONTEXT_SUMMARY>quoted block</CONTEXT_SUMMARY>',
+    '<USER_REQUEST><CONTEXT_SUMMARY>wrapped user text</CONTEXT_SUMMARY></USER_REQUEST>',
+  ];
+  for (const [idx, content] of ordinarySamples.entries()) {
+    const f = makeHookCase(`ordinary-quote-${idx}`);
+    f.planner(10, 180_000);
+    await f.arm();
+    f.row(11, 'USER_INPUT', { source: 'USER_EXPLICIT', content });
+    assert.equal(f.hook({ last_user_input: content }), false);
+    assert.equal(f.state().compactionCount, 0);
+    assert.equal(f.state().pendingContinuePrompt, 'NEXT-STEP');
+  }
+});
+
+test('delayed smaller-index CHECKPOINT never double-injects, and any completed normal PLANNER_RESPONSE unlocks the next compaction even with identical summary', async (t) => {
+  const tmp = testDirectory(t, 'cs-cycle-dedup-');
+  const hookRunner = path.join(ROOT, 'hooks', 'hook-runner.mjs');
+  const envelope = (body) => `<CONTEXT_SUMMARY>${body}</CONTEXT_SUMMARY>`;
+  const emit = (file, obj) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
+  };
+
+  function makeCycleFixture(id) {
+    const sub = path.join(tmp, id);
+    const env = {
+      ...fixtureEnv,
+      USERPROFILE: sub,
+      HOME: sub,
+      COMPACT_SWITCH_AGY_DIR: path.join(sub, 'state'),
+      ANTIGRAVITY_CONVERSATION_ID: id,
+    };
+    const log = core.resolveTranscriptCandidates(id, undefined, env)[0];
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: sub });
+    const hook = (extras = {}) => {
+      const raw = execFileSync(process.execPath, [hookRunner], {
+        encoding: 'utf8',
+        timeout: 5000,
+        input: JSON.stringify({ conversation_id: id, transcript_path: log, last_user_input: '', ...extras }),
+        env,
+        windowsHide: true,
+      });
+      return Boolean(JSON.parse(raw).injectSteps);
+    };
+    return {
+      env,
+      log,
+      planner: (ix, tokens) => emit(log, { step_index: ix, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Work complete', ...(tokens !== undefined ? { input_tokens: tokens } : {}) }),
+      row: (ix, type, extras = {}) => emit(log, { step_index: ix, type, ...extras }),
+      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' }, undefined, { clientSupportsMcpUi: true }),
+      hook,
+      state: () => loadSessionState(id, env),
+    };
+  }
+
+  // 1) `oneCycleDelayedCheckpoint`: summary restores first, step 12 completes, late step 11 CHECKPOINT must NOT re-inject
+  {
+    const f = makeCycleFixture('delayed-checkpoint');
+    f.planner(10, 180_000);
+    await f.arm();
+    assert.equal(f.hook({ summary: envelope('same cycle') }), true);
+    f.planner(12, 65_000);
+    assert.equal(f.hook(), false);
+    f.row(11, 'CHECKPOINT', { status: 'DONE' });
+    assert.equal(f.hook(), false);
+    assert.equal(f.state().compactionCount, 1);
+    assert.equal(inspectTranscript('delayed-checkpoint', f.log, f.env).latestContextTokens, 65_000);
+  }
+
+  // 2) `twoCycles_unmetered`: completed PLANNER_RESPONSE without input_tokens still unlocks second independent compaction
+  {
+    const f = makeCycleFixture('two-cycles-unmetered');
+    f.planner(10, 180_000);
+    await f.arm();
+    assert.equal(f.hook({ summary: envelope('first') }), true);
+    f.planner(12, undefined);
+    assert.equal(f.hook(), false);
+    assert.equal(f.hook({ summary: envelope('different') }), true);
+    assert.equal(f.state().compactionCount, 2);
+  }
+
+  // 3) `twoCycles_same-summary`: identical summary text in next cycle (with or without intermediate empty hook) injects again
+  for (const runIntermediateHook of [true, false]) {
+    const f = makeCycleFixture(`two-cycles-same-${runIntermediateHook}`);
+    f.planner(10, 180_000);
+    await f.arm();
+    assert.equal(f.hook({ summary: envelope('first') }), true);
+    f.planner(12, 65_000);
+    if (runIntermediateHook) assert.equal(f.hook(), false);
+    assert.equal(f.hook({ summary: envelope('first') }), true);
+    assert.equal(f.state().compactionCount, 2);
+  }
+});
+
+test('FutureAide managed sessions persist upgraded native IDs across resumed runs, migrate matching legacy fa-<agentId> keys, and survive read-only sandboxes', async (t) => {
+  const tmp = testDirectory(t, 'cs-fa-durable-upgrade-');
+  const emit = (file, obj) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(obj) + '\n', 'utf8');
+  };
+  const makeEnv = (root, run, agentId = 'reviewer', turnSubdir = run) => {
+    const turnDir = path.join(root, turnSubdir);
+    fs.mkdirSync(turnDir, { recursive: true });
+    return {
+      ...fixtureEnv,
+      USERPROFILE: root,
+      HOME: root,
+      CODEX_HOME: path.join(root, 'codex'),
+      COMPACT_SWITCH_CODEX_DIR: path.join(root, 'state-codex'),
+      FUTUREAIDE_MANAGED_CLI: '1',
+      FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
+      FUTUREAIDE_TURN_DIR: turnDir,
+      FUTUREAIDE_PARENT_AGENT_ID: agentId,
+      FUTUREAIDE_RUN_ID: run,
+    };
+  };
+  const restoreHas = async (env, needle) => {
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: env.USERPROFILE });
+    const res = await rt.handleToolCall('compact_switch_status', { restore: true });
+    return res.content[0].text.includes(needle);
+  };
+
+  // 1) `migration`: first turn writes to temporary key -> native ID arrives -> persisted to `${id}.json` -> survives next run resume
+  {
+    const sub = path.join(tmp, 'migration');
+    const env1 = makeEnv(sub, 'first');
+    const threadId = 'resumed-thread';
+    const rt1 = createMcpRuntime(core, { env: env1, argv: ['--host', 'codex'], cwd: sub });
+    await rt1.handleToolCall('compact_switch_compact', { keep: 'SURVIVE-RESUME', mode: 'arm' });
+    emit(path.join(env1.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId });
+
+    assert.equal(await restoreHas(env1, 'SURVIVE-RESUME'), true);
+    assert.equal(fs.existsSync(core.sessionFilePath(threadId, env1, 'codex')), true);
+
+    const env2 = makeEnv(sub, 'next');
+    emit(path.join(env2.FUTUREAIDE_TURN_DIR, 'turn.json'), { threadId, resume: true });
+    assert.equal(await restoreHas(env2, 'SURVIVE-RESUME'), true);
+  }
+
+  // 2) `upgradeInSameTurn`: legacy `fa-${agentId}.json` with matching `futureAideTurnDir` migrates before & after native ID
+  {
+    const sub = path.join(tmp, 'upgrade');
+    const env = makeEnv(sub, 'identical', 'upgrade', 'turn');
+    const legacyFile = core.sessionFilePath('fa-upgrade', env, 'codex');
+    fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
+    fs.writeFileSync(
+      legacyFile,
+      JSON.stringify({
+        conversationId: 'fa-upgrade',
+        host: 'codex',
+        keep: 'KEEP-AT-UPGRADE',
+        keepUpdatedAt: new Date().toISOString(),
+        futureAideTurnDir: env.FUTUREAIDE_TURN_DIR,
+      }) + '\n',
+      'utf8'
+    );
+
+    // Before native threadId appears (using new scoped temporary key)
+    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), true);
+    // After native threadId appears in state.json
+    emit(path.join(env.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId: 'upgrade-thread' });
+    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), true);
+    assert.equal(fs.existsSync(core.sessionFilePath('upgrade-thread', env, 'codex')), true);
+
+    // Unrelated turnDir must NOT inherit legacy `fa-other.json`
+    const foreignLegacyEnv = makeEnv(sub, 'other-run', 'isolated', 'turn-b');
+    const wrongTurnLegacy = core.sessionFilePath('fa-isolated', foreignLegacyEnv, 'codex');
+    fs.writeFileSync(
+      wrongTurnLegacy,
+      JSON.stringify({
+        conversationId: 'fa-isolated',
+        host: 'codex',
+        keep: 'WRONG-TURN-KEEP',
+        futureAideTurnDir: path.join(sub, 'turn-a'),
+      }) + '\n',
+      'utf8'
+    );
+    assert.equal(await restoreHas(foreignLegacyEnv, 'WRONG-TURN-KEEP'), false);
+  }
+
+  // 3) Read-only sandbox upgrade still returns merged state in-memory without throwing
+  {
+    const sub = path.join(tmp, 'ro-upgrade');
+    const env = makeEnv(sub, 'ro-run', 'ro-agent', 'ro-turn');
+    const rt = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: sub });
+    await rt.handleToolCall('compact_switch_compact', { keep: 'RO-UPGRADE-KEEP', mode: 'arm' });
+    emit(path.join(env.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId: 'ro-native-id' });
+
+    const roOut = execFileSync(
+      process.execPath,
+      [
+        '--permission',
+        '--allow-fs-read=*',
+        '--input-type=module',
+        '-e',
+        `
+          const core = await import(${JSON.stringify(new URL('../src/core.mjs', import.meta.url).href)});
+          const { createMcpRuntime } = await import(${JSON.stringify(new URL('../src/mcp-runtime.mjs', import.meta.url).href)});
+          const rt = createMcpRuntime(core, { argv: ['--host', 'codex'] });
+          const res = await rt.handleToolCall('compact_switch_status', { restore: true });
+          console.log(res.content[0].text);
+        `,
+      ],
+      { env, cwd: sub, encoding: 'utf8', timeout: 5000, windowsHide: true }
+    );
+    assert.match(roOut, /RO-UPGRADE-KEEP/);
+    assert.equal(fs.existsSync(core.sessionFilePath('ro-native-id', env, 'codex')), false);
+  }
+});
+
+test('writable entrypoints prune expired .consumed ticket receipts across sessions without waiting for another consumption on the same session', async (t) => {
+  const tmp = testDirectory(t, 'cs-receipt-prune-');
+  const env = {
+    ...fixtureEnv,
+    USERPROFILE: tmp,
+    HOME: tmp,
+    COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
+    COMPACT_SWITCH_TICKET_TTL_MS: '60',
+  };
+  const t0 = Date.now();
+  const transcriptPath = path.join(tmp, 'transcript.jsonl');
+  fs.writeFileSync(
+    transcriptPath,
+    JSON.stringify({
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 + 5).toISOString(),
+    }) + '\n',
+    'utf8'
+  );
+
+  // Session A arms & consumes a 60ms TTL ticket
+  const stA = loadSessionState('conv-a', env);
+  stA.keep = 'keep A';
+  const ticketA = armPendingCompactTicket({ state: stA, nowMs: t0, env });
+  saveSessionState('conv-a', stA, env, 'antigravity', t0);
+  assert.equal(
+    consumePendingCompactTicket({ conversationId: 'conv-a', ticket: ticketA.ticket, transcriptPath, nowMs: t0 + 10, env }).status,
+    'ready'
+  );
+  const receiptsDirA = `${core.sessionFilePath('conv-a', env)}.tickets`;
+  assert.equal(fs.existsSync(receiptsDirA), true);
+  assert.equal(fs.readdirSync(receiptsDirA).filter((n) => n.endsWith('.consumed')).length, 1);
+
+  // Session C arms & consumes a long-lived ticket (must NOT be pruned early)
+  const longEnv = { ...env, COMPACT_SWITCH_TICKET_TTL_MS: '120000' };
+  const stC = loadSessionState('conv-c', longEnv);
+  stC.keep = 'keep C';
+  const ticketC = armPendingCompactTicket({ state: stC, nowMs: t0, env: longEnv });
+  saveSessionState('conv-c', stC, longEnv, 'antigravity', t0);
+  assert.equal(
+    consumePendingCompactTicket({ conversationId: 'conv-c', ticket: ticketC.ticket, transcriptPath, nowMs: t0 + 10, env: longEnv })
+      .status,
+    'ready'
+  );
+  const receiptsDirC = `${core.sessionFilePath('conv-c', longEnv)}.tickets`;
+  assert.equal(fs.readdirSync(receiptsDirC).filter((n) => n.endsWith('.consumed')).length, 1);
+
+  // Past expiry of Session A (+70ms): an unrelated writable action on Session B prunes Session A's expired receipt!
+  const stB = loadSessionState('conv-b', env);
+  stB.keep = 'keep B';
+  saveSessionState('conv-b', stB, env, 'antigravity', t0 + 70);
+
+  assert.equal(fs.existsSync(receiptsDirA), false, 'Expired .consumed receipt and empty .tickets dir must be pruned cross-session');
+  assert.equal(
+    consumePendingCompactTicket({ conversationId: 'conv-a', ticket: ticketA.ticket, transcriptPath, nowMs: t0 + 70, env }).status,
+    'already_consumed'
+  );
+  assert.equal(fs.readdirSync(receiptsDirC).filter((n) => n.endsWith('.consumed')).length, 1, 'Unexpired receipt must remain intact');
+
+  // Also verify direct post-expiry poll on a session prunes its own expired receipt immediately
+  const stD = loadSessionState('conv-d', env);
+  stD.keep = 'keep D';
+  const ticketD = armPendingCompactTicket({ state: stD, nowMs: t0, env });
+  saveSessionState('conv-d', stD, env, 'antigravity', t0);
+  assert.equal(
+    consumePendingCompactTicket({ conversationId: 'conv-d', ticket: ticketD.ticket, transcriptPath, nowMs: t0 + 10, env }).status,
+    'ready'
+  );
+  const receiptsDirD = `${core.sessionFilePath('conv-d', env)}.tickets`;
+  assert.equal(fs.existsSync(receiptsDirD), true);
+  assert.equal(
+    consumePendingCompactTicket({ conversationId: 'conv-d', ticket: ticketD.ticket, transcriptPath, nowMs: t0 + 70, env }).status,
+    'already_consumed'
+  );
+  assert.equal(fs.existsSync(receiptsDirD), false);
+});
+
+test('SessionStart never steals one-shot post-CHECKPOINT recovery or pendingContinuePrompt before PreInvocation runs', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-sessionstart-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const convId = 'conv-sessionstart-guard';
+  const transcriptPath = path.join(tmp, 'transcript.jsonl');
+  const env = {
+    ...fixtureEnv,
+    USERPROFILE: tmp,
+    HOME: tmp,
+    COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
+  };
+
+  const st = loadSessionState(convId, env);
+  st.goal = '不可丢失总目标';
+  st.keep = 'KEEP-VERBATIM-9527';
+  st.pendingContinuePrompt = '压后第一拍报出暗号';
+  saveSessionState(convId, st, env);
+
+  const rows = [
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n初始任务\n</USER_REQUEST>' },
+    { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 15000, cache_read_tokens: 0, content: 'ACK' },
+    { step_index: 7, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', input_tokens: 3000, cache_read_tokens: 15000, content: '# Resuming from a compaction\nSummary...' },
+    { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 12000, cache_read_tokens: 0, content: 'Summary done' },
+  ];
+  fs.writeFileSync(transcriptPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+  // 1) SessionStart runs first when resuming conversation -> MUST return {} and preserve pending recovery!
+  const onStart = evaluateHookPayload(
+    { hookEventName: 'SessionStart', conversationId: convId, transcriptPath },
+    env
+  );
+  assert.deepEqual(onStart, {});
+  const afterStart = loadSessionState(convId, env);
+  assert.equal(afterStart.compactionCount, 0);
+  assert.equal(afterStart.pendingContinuePrompt, '压后第一拍报出暗号');
+
+  // 2) PreInvocation runs 100ms later -> MUST inject verbatim goal + keep + pendingContinuePrompt!
+  const onPre = evaluateHookPayload(
+    { hookEventName: 'PreInvocation', conversationId: convId, transcriptPath, lastUserInput: '继续' },
+    env
+  );
+  assert.equal(onPre.injectSteps?.length, 1);
+  assert.equal('metadata' in onPre.injectSteps[0].systemMessage, false, 'Must omit systemMessage.metadata to avoid Antigravity protojson rejection');
+  const injected = onPre.injectSteps[0].systemMessage.systemMessage;
+  assert.match(injected, /KEEP-VERBATIM-9527/);
+  assert.match(injected, /压后第一拍报出暗号/);
+  assert.equal(loadSessionState(convId, env).compactionCount, 1);
 });

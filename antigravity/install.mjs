@@ -207,6 +207,7 @@ export function installAntigravityCompactSwitch({
     'assets/logo.svg',
     'src/core.mjs',
     'src/mcp-server.mjs',
+    'src/mcp-runtime.mjs',
     'hooks/hook-runner.mjs',
     'bin/compact-cli.mjs',
     'bin/cli-auto-compact.mjs',
@@ -226,8 +227,8 @@ export function installAntigravityCompactSwitch({
   const hookCmd = `"${nodeExec}" hooks/hook-runner.mjs`;
   const hooksJson = {
     'compact-switch-guard': {
-      SessionStart: [{ type: 'command', command: hookCmd, timeout: 5 }],
-      PreInvocation: [{ type: 'command', command: hookCmd, timeout: 5 }],
+      SessionStart: [{ type: 'command', command: `${hookCmd} --event SessionStart`, timeout: 5 }],
+      PreInvocation: [{ type: 'command', command: `${hookCmd} --event PreInvocation`, timeout: 5 }],
     },
   };
   fs.writeFileSync(path.join(targetRoot, 'hooks.json'), JSON.stringify(hooksJson, null, 2) + '\n', 'utf8');
@@ -254,6 +255,11 @@ export function installAntigravityCompactSwitch({
 
   // Repair garbled ~/.local/bin/agy.cmd (`C:\Users\??\AppData\Local\agy\bin\agy.exe`) if present
   const agyCmdRepaired = repairBrokenAgyCmd({ binDir, localAppData });
+
+  const sharedSkillDir = path.join(homeDir, '.agents', 'skills', 'compact-switch');
+  if (fs.statSync(sharedSkillDir, { throwIfNoEntry: false })?.isDirectory()) {
+    fs.copyFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'), path.join(sharedSkillDir, 'SKILL.md'));
+  }
 
   // Mount in ~/.codex/config.toml + sync ~/.codex/skills/compact-switch ONLY when ~/.codex exists
   // (NEVER touch ~/.agents/mcp.json to avoid duplicate mounting in Antigravity / Claude!)
