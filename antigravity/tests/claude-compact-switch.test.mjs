@@ -10,7 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 import { runClaudeHook } from '../hooks/claude-hook.mjs';
-import { installClaudeCompactSwitch } from '../install.mjs';
+import { installAntigravityAppPlugin, installClaudeCompactSwitch } from '../install.mjs';
 import * as core from '../src/core.mjs';
 import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
@@ -35,7 +35,7 @@ function sandbox(t) {
   } };
 }
 
-function session(box, id = randomUUID()) {
+function session(box, id = randomUUID(), { delayedInput = false } = {}) {
   const { cwd, home, env } = box;
   const host = 'claude';
   const transcriptPath = core.resolveClaudeTranscriptPath({ id, cwd, env, home });
@@ -61,7 +61,7 @@ function session(box, id = randomUUID()) {
   };
   hook('SessionStart', { source: 'startup' });
   hook('UserPromptSubmit', { prompt: 'seed' });
-  append({ type: 'user', message: { content: 'seed' } });
+  if (!delayedInput) append({ type: 'user', message: { content: 'seed' } });
   return { args, id, hook, append, load, arm };
 }
 
@@ -112,6 +112,33 @@ test('Claude-only install preserves foreign config, unlinks skill junction, and 
   assert.equal(readJson(path.join(install.backupPath, 'legacy-cache', 'plugin.json')).version, '0.2.0');
   assert.ok(core.sameClaudePath(readJson(path.join(install.backupPath, 'restore.json')).skillLink.target, linked));
   assert.equal(fs.existsSync(path.join(home, '.gemini')), false);
+  assert.equal(install.sharedRuntime, false);
+  assert.equal(installClaudeCompactSwitch({ homeDir: home }).changed, false);
+});
+
+test('Claude-only reuses the installed App runtime and safely retires an earlier standalone copy', t => {
+  const { home } = sandbox(t);
+  const standalone = installClaudeCompactSwitch({ homeDir: home });
+  const unrelated = path.join(standalone.targetRoot, 'unrelated.txt');
+  const previousServer = fs.readFileSync(standalone.mcpServerPath);
+  fs.writeFileSync(unrelated, 'keep');
+  const app = installAntigravityAppPlugin({ homeDir: home });
+  const hookPath = path.join(app.targetRoot, 'hooks', 'claude-hook.mjs');
+  const appHook = fs.readFileSync(hookPath);
+  const config = installClaudeCompactSwitch({ homeDir: home });
+  assert.equal(config.sharedRuntime, true);
+  assert.equal(config.targetRoot, app.targetRoot);
+  assert.equal(config.mcpServerPath, app.mcpServerPath);
+  assert.deepEqual(readJson(config.configPath).mcpServers['compact-switch'].args, [app.mcpServerPath, '--host', 'claude']);
+  for (const groups of Object.values(readJson(config.settingsPath).hooks)) {
+    assert.deepEqual(groups.flatMap(group => group.hooks.map(hook => hook.args)), [[hookPath]]);
+  }
+  assert.deepEqual(fs.readFileSync(hookPath), appHook);
+  assert.equal(fs.existsSync(standalone.mcpServerPath), false);
+  assert.deepEqual(fs.readFileSync(path.join(config.backupPath, 'files', path.relative(home, standalone.mcpServerPath))),
+    previousServer);
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
+  assert.deepEqual(fs.readFileSync(config.skillPath), fs.readFileSync(path.join(app.targetRoot, 'skills', 'compact-switch', 'SKILL.md')));
   assert.equal(installClaudeCompactSwitch({ homeDir: home }).changed, false);
 });
 
@@ -132,7 +159,7 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.match(a.hook('PreCompact', { trigger: 'manual' }), /compaction summary/);
   a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
   const first = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
-  assert.ok(first.additionalContext.includes(goal.trim()));
+  assert.ok(first.additionalContext.includes(goal));
   assert.ok(first.additionalContext.includes(keep));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
@@ -224,6 +251,20 @@ test('Claude tickets require both the bound Stop and a later turn end, and a new
   const stale = b.arm();
   b.hook('UserPromptSubmit', { prompt: 'new source turn' });
   assert.equal(core.consumePendingCompactTicket({ ...b.args, ticket: stale }).reason, 'invalidated');
+});
+
+test('Claude print mode releases a ticket armed before its bound input reaches the transcript', t => {
+  const box = sandbox(t);
+  const sentAt = new Date(Date.now() - 50).toISOString();
+  const a = session(box, randomUUID(), { delayedInput: true });
+  const ticket = a.arm();
+  assert.equal(a.load().pendingCompact.armedAtStepIndex, -1);
+  a.append({ type: 'user', message: { content: 'seed' }, timestamp: sentAt });
+  a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+  a.hook('Stop');
+  assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).status, 'waiting');
+  a.hook('SessionEnd', { reason: 'other' });
+  assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).idleTrigger, 'claude_turn_done');
 });
 
 for (const native of [true, false]) {

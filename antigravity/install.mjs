@@ -22,6 +22,12 @@ const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CLAUDE_EVENTS = ['SessionStart', 'PreCompact', 'UserPromptSubmit', 'Stop', 'SessionEnd'];
 const LEGACY_CLAUDE_PLUGIN = 'compact-switch@work-workflow';
 const LEGACY_CLAUDE_VERSION = '0.2.0';
+const CLAUDE_HOOK = 'hooks/claude-hook.mjs';
+const SKILL_FILE = 'skills/compact-switch/SKILL.md';
+const CLAUDE_RUNTIME_FILES = [
+  'src/core.mjs', 'src/app-handover.mjs', 'src/mcp-server.mjs', 'src/mcp-runtime.mjs',
+  CLAUDE_HOOK, 'bin/cli-auto-compact.mjs', 'ui/compact-card.html',
+];
 
 function isPureAscii(str) {
   return typeof str === 'string' && str.length > 0 && /^[\x20-\x7E]+$/.test(str);
@@ -217,12 +223,13 @@ export function installAntigravityAppPlugin({
     'src/mcp-server.mjs',
     'src/mcp-runtime.mjs',
     'hooks/hook-runner.mjs',
+    CLAUDE_HOOK,
     'bin/compact-cli.mjs',
     'bin/cli-auto-compact.mjs',
     'bin/app-auto-compact.mjs',
     'bin/handover-reconciler.mjs',
     'ui/compact-card.html',
-    'skills/compact-switch/SKILL.md',
+    SKILL_FILE,
   ];
 
   fs.mkdirSync(targetRoot, { recursive: true });
@@ -282,15 +289,14 @@ export function installClaudeCompactSwitch({
   nodeExec = safeRealpath(nodeExec);
   const home = path.resolve(homeDir);
   const claude = path.join(home, '.claude');
-  const targetRoot = path.join(claude, 'compact-switch');
+  const standaloneRoot = path.join(claude, 'compact-switch');
+  const appRoot = path.join(home, '.gemini', 'config', 'plugins', 'compact-switch');
   const configPath = path.join(home, '.claude.json');
   const settingsPath = path.join(claude, 'settings.json');
   const registryPath = path.join(claude, 'plugins', 'installed_plugins.json');
   const legacyCache = path.join(claude, 'plugins', 'cache', 'work-workflow', 'compact-switch', LEGACY_CLAUDE_VERSION);
   const skillDir = path.join(claude, 'skills', 'compact-switch');
   const skillPath = path.join(skillDir, 'SKILL.md');
-  const hookPath = path.join(targetRoot, 'hooks', 'claude-hook.mjs');
-  const mcpServerPath = path.join(targetRoot, 'src', 'mcp-server.mjs');
   const edits = [];
 
   function checkParents(file) {
@@ -323,6 +329,16 @@ export function installClaudeCompactSwitch({
     if (!isDeepStrictEqual(before, after)) planFile(file, Buffer.from(JSON.stringify(after, null, 2) + '\n'), previous);
   }
 
+  const bundled = CLAUDE_RUNTIME_FILES.map(rel => [rel, fs.readFileSync(path.join(SRC_ROOT, rel))]);
+  const skillSource = fs.readFileSync(path.join(SRC_ROOT, SKILL_FILE));
+  const sharedRuntime = fs.existsSync(appCompactManifestPath(appRoot)) &&
+    readExisting(path.join(appRoot, SKILL_FILE))?.equals(skillSource) &&
+    bundled.every(([rel, contents]) => readExisting(path.join(appRoot, rel))?.equals(contents));
+  const targetRoot = sharedRuntime ? appRoot : standaloneRoot;
+  const hookPath = path.join(targetRoot, CLAUDE_HOOK);
+  const mcpServerPath = path.join(targetRoot, 'src', 'mcp-server.mjs');
+  const ownHookPaths = [hookPath, path.join(standaloneRoot, CLAUDE_HOOK), path.join(appRoot, CLAUDE_HOOK)];
+
   checkParents(legacyCache);
   const cache = fs.lstatSync(legacyCache, { throwIfNoEntry: false });
   let legacy = Boolean(cache);
@@ -350,7 +366,7 @@ export function installClaudeCompactSwitch({
     for (const event of CLAUDE_EVENTS) {
       const groups = (settings.hooks[event] ?? []).map(group => ({
         ...group,
-        hooks: group.hooks.filter(hook => hook.type !== 'command' || hook.args?.[0] !== hookPath),
+        hooks: group.hooks.filter(hook => hook.type !== 'command' || !ownHookPaths.includes(hook.args?.[0])),
       })).filter(group => group.hooks.length > 0);
       const registration = { hooks: [{ type: 'command', command: nodeExec, args: [hookPath], timeout: 5 }] };
       if (event === 'SessionStart') registration.matcher = 'startup|resume|clear|compact|fork';
@@ -358,16 +374,21 @@ export function installClaudeCompactSwitch({
     }
   });
 
-  for (const rel of ['src/core.mjs', 'src/app-handover.mjs', 'src/mcp-server.mjs',
-    'src/mcp-runtime.mjs', 'hooks/claude-hook.mjs', 'bin/cli-auto-compact.mjs', 'ui/compact-card.html']) {
-    planFile(path.join(targetRoot, rel), fs.readFileSync(path.join(SRC_ROOT, rel)));
+  if (!sharedRuntime) {
+    for (const [rel, contents] of bundled) planFile(path.join(targetRoot, rel), contents);
+  } else if (fs.lstatSync(standaloneRoot, { throwIfNoEntry: false })?.isDirectory()) {
+    // Retire the standalone files after both registrations point to the App release.
+    for (const [rel] of bundled) {
+      const file = path.join(standaloneRoot, rel);
+      const previous = readExisting(file);
+      if (previous !== undefined) edits.push({ file, previous });
+    }
   }
   checkParents(skillDir);
   const skill = fs.lstatSync(skillDir, { throwIfNoEntry: false });
   const skillLink = skill?.isSymbolicLink() ? fs.readlinkSync(skillDir) : undefined;
-  const skillContents = fs.readFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'));
-  if (skillLink !== undefined) edits.push({ file: skillPath, contents: skillContents });
-  else planFile(skillPath, skillContents);
+  if (skillLink !== undefined) edits.push({ file: skillPath, contents: skillSource });
+  else planFile(skillPath, skillSource);
 
   let backupPath = null;
   if (cache || skillLink !== undefined || edits.some(edit => edit.previous !== undefined)) {
@@ -398,6 +419,10 @@ export function installClaudeCompactSwitch({
   }
 
   for (const { file, contents } of edits) {
+    if (contents === undefined) {
+      fs.unlinkSync(file);
+      continue;
+    }
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const temp = `${file}.${randomUUID()}.install`;
     try {
@@ -408,7 +433,7 @@ export function installClaudeCompactSwitch({
     }
   }
   return { ok: true, version: PLUGIN_VERSION, targetRoot, nodeExec, mcpServerPath, configPath, settingsPath,
-    skillPath, backupPath, legacyRemoved: legacy, changed: edits.length > 0 || Boolean(cache) };
+    skillPath, backupPath, sharedRuntime, legacyRemoved: legacy, changed: edits.length > 0 || Boolean(cache) };
 }
 
 export function installAntigravityCompactSwitch({
@@ -451,7 +476,7 @@ export function installAntigravityCompactSwitch({
 
       codexSkillPath = path.join(codexDir, 'skills', 'compact-switch', 'SKILL.md');
       fs.mkdirSync(path.dirname(codexSkillPath), { recursive: true });
-      fs.copyFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'), codexSkillPath);
+      fs.copyFileSync(path.join(targetRoot, SKILL_FILE), codexSkillPath);
       codexMounted = true;
     }
   } catch {
