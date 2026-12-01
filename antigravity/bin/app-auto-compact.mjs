@@ -19,7 +19,8 @@ const unauthorized = error => [401, 403].includes(error?.statusCode);
 const minute = 60000;
 const timings = {
   nowMs: Date.now,
-  pollMs: 30000,
+  pollMs: 2000,
+  resumeCheckMs: 1500,
   quietMs: 2 * minute,
   observationGapMs: minute,
   retryMs: [2 * minute, 4 * minute],
@@ -261,7 +262,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     });
   }
 
-  function wait(key, reason, { abnormal = false, resetQuiet = abnormal, fields = {}, unowned = false } = {}) {
+  function wait(key, reason, {
+    abnormal = false, resetQuiet = abnormal, fields = {}, unowned = false, pollMs = timing.pollMs,
+  } = {}) {
     const now = nowMs();
     const update = job => {
       const progress = sourceProgress(job, now, reason, abnormal);
@@ -290,7 +293,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       progress ? progress.startedAtMs + timing.phaseDeadlineMs : Infinity,
       progress?.abnormalSinceMs != null ? now + timing.anomalyBudgetMs - progress.abnormalMs : Infinity,
     );
-    return Math.max(0, Math.min(timing.pollMs, deadline - now));
+    return Math.max(0, Math.min(pollMs, deadline - now));
   }
 
   function advance(key, phase, fields = {}) {
@@ -430,8 +433,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     const delay = wait(key, reason ?? (kind === 'compactAttempt' ? 'waiting_for_checkpoint' : 'waiting_for_resume_input'), {
       abnormal: Boolean(reason),
       fields: { [kind]: { ...journal, outcome, attempts: [...journal.attempts.slice(0, -1), { ...record, outcome }] } },
+      pollMs: kind !== 'compactAttempt' && outcome === 'submitted' ? timing.resumeCheckMs : timing.pollMs,
     });
-    return delay !== undefined && outcome === 'submitted' ? 0 : delay;
+    return delay === undefined ? undefined : { delay, ticket: key.ticket };
   }
 
   function sourceRetry(key, job, kind, source) {
@@ -620,7 +624,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     return wait(key, 'waiting_for_host', { abnormal: true });
   }
 
-  function wake(conversationId) {
+  function wake(conversationId, ticket) {
     if (closed) return;
     let entry = jobs.get(conversationId);
     if (!entry) {
@@ -628,24 +632,31 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       jobs.set(conversationId, entry);
     }
     if (entry.running) {
-      entry.wake = true;
+      entry.wakeTicket = ticket;
       return;
     }
+    if (entry.delayedTicket === ticket) return;
+    entry.delayedTicket = undefined;
     const schedule = delay => {
       clearTimeout(entry.timer);
       entry.timer = setTimeout(run, delay);
     };
     const run = () => {
       if (closed) return;
+      entry.delayedTicket = undefined;
       entry.running = true;
       const task = step(conversationId).catch(() => timing.pollMs)
-        .then(delay => {
+        .then(next => {
           entry.running = false;
           if (closed) return;
-          if (entry.wake) {
-            entry.wake = false;
+          const wakeTicket = entry.wakeTicket;
+          entry.wakeTicket = undefined;
+          const delay = typeof next === 'number' ? next : next?.delay;
+          // A send settles with a protected delay for its own ticket. A new ticket can wake immediately.
+          if (wakeTicket && wakeTicket !== next?.ticket) {
             schedule(0);
           } else if (delay !== undefined) {
+            entry.delayedTicket = next?.ticket;
             schedule(delay);
           } else {
             jobs.delete(conversationId);
@@ -663,7 +674,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     try {
       const job = core.readAppCompactJob({ conversationId: id, env });
       if (job && (job.finishedAtMs === undefined || (job.targetCheckRequestedAtMs &&
-        !job.targetExecutionSettledAtMs && targetChecks.get(id) !== job.targetCheckRequestedAtMs))) wake(id);
+        !job.targetExecutionSettledAtMs && targetChecks.get(id) !== job.targetCheckRequestedAtMs))) wake(id, job.ticket);
     } catch {
       // Invalid pointers do not schedule work.
     }

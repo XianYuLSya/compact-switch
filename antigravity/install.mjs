@@ -290,11 +290,6 @@ export function installAntigravityCompactSwitch({
   // Repair garbled ~/.local/bin/agy.cmd (`C:\Users\??\AppData\Local\agy\bin\agy.exe`) if present
   const agyCmdRepaired = repairBrokenAgyCmd({ binDir, localAppData });
 
-  const sharedSkillDir = path.join(homeDir, '.agents', 'skills', 'compact-switch');
-  if (fs.statSync(sharedSkillDir, { throwIfNoEntry: false })?.isDirectory()) {
-    fs.copyFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'), path.join(sharedSkillDir, 'SKILL.md'));
-  }
-
   // Mount in ~/.codex/config.toml + sync ~/.codex/skills/compact-switch ONLY when ~/.codex exists
   // (NEVER touch ~/.agents/mcp.json to avoid duplicate mounting in Antigravity / Claude!)
   const codexDir = path.join(homeDir, '.codex');

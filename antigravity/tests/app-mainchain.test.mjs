@@ -22,7 +22,7 @@ const keep = '  第一行 😀\r\n\t第二行  ';
 const continuePrompt = '  继续\n  检查 😀  ';
 const goal = '  总目标  ';
 const timing = {
-  pollMs: 8, quietMs: 55, observationGapMs: 100, retryMs: [110, 180],
+  pollMs: 8, resumeCheckMs: 8, quietMs: 55, observationGapMs: 100, retryMs: [110, 180],
   phaseDeadlineMs: 4000, anomalyBudgetMs: 1100, receiptDeadlineMs: 2500, pickupDeadlineMs: 1000,
 };
 const rpc = (statusCode) => Object.assign(new Error('fake RPC failure'), { statusCode });
@@ -180,6 +180,44 @@ test('App-only installation and static card preserve the exact gate and legacy c
   assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]));
   const card = html.slice(html.indexOf('card.ontoolresult ='), html.indexOf('card.ontoolcancelled ='));
   assert.match(card, /app_auto_compact[\s\S]*已排队，请结束本轮回复。[\s\S]*先别结束本轮，继续干活，稍后再调[\s\S]*manual_compact_copy/);
+});
+
+test('installed MCP refreshes changed tools and card on the next request after idle', async t => {
+  const f = await fixture(t);
+  const mcp = spawn(process.execPath, [f.installed.mcpServerPath], {
+    cwd: f.homeDir, env: { ...process.env, ...f.env, COMPACT_SWITCH_CARD_HTML: '' },
+    stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+  });
+  const exited = once(mcp, 'exit');
+  f.closers.push(async () => { mcp.stdin.end(); await exited; });
+  const lines = createInterface({ input: mcp.stdout });
+  const messages = [];
+  lines.on('line', line => messages.push(JSON.parse(line)));
+  const send = (method, id, params) => mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, id, params })}\n`);
+  const reply = id => until(() => messages.find(message => message.id === id));
+
+  send('initialize', 1);
+  await reply(1);
+  send('notifications/initialized');
+  const uri = 'ui://compact-switch/compact-card.html';
+  send('resources/subscribe', 2, { uri });
+  await reply(2);
+  const runtimeFile = path.join(f.installed.targetRoot, 'src', 'mcp-runtime.mjs');
+  const cardFile = path.join(f.installed.targetRoot, 'ui', 'compact-card.html');
+  const runtime = fs.readFileSync(runtimeFile, 'utf8');
+  fs.writeFileSync(runtimeFile, runtime.replace("name: 'compact_switch_status'", "name: 'fixture_refreshed_status'"));
+  fs.appendFileSync(cardFile, '\n<!-- fixture refresh -->\n');
+  await sleep(700);
+  assert.deepEqual(messages.map(message => message.id), [1, 2]);
+
+  send('tools/list', 3);
+  assert.equal((await reply(3)).result.tools[0].name, 'fixture_refreshed_status');
+  assert.deepEqual(messages.slice(2, -1).map(message => message.method), [
+    'notifications/resources/updated', 'notifications/resources/list_changed', 'notifications/tools/list_changed',
+  ]);
+  assert.equal(messages[2].params.uri, uri);
+  send('resources/read', 4, { uri });
+  assert.match((await reply(4)).result.contents[0].text, /<!-- fixture refresh -->/);
 });
 
 test('cold requests coalesce one manifest revision; disabled and auth denial refuse hot reload', async t => {
@@ -365,6 +403,55 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   assert.deepEqual(resumeCalls, [owned]);
   assert.equal(f.job().checkpointStepIndex, realCheckpoint);
   assert.equal(f.job(other).finishedAtMs, undefined);
+});
+
+test('default worker cadence survives pointer wakes during and after a native send', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const reads = [];
+  const compact = {};
+  const resume = {};
+  let runState = running;
+  const notify = () => worker.watcher.emit('change', 'rename', `${owned}.current.json`);
+  const worker = f.start({
+    timing: {},
+    getConversation: async () => {
+      reads.push(performance.now());
+      return { id: owned, state: { runState } };
+    },
+    sendCompact: async () => {
+      compact.readIndex = reads.length;
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+      notify();
+      compact.sentAt = performance.now();
+      return { status: 'ok' };
+    },
+    sendResume: async ({ purpose, attemptNo }) => {
+      resume.readIndex = reads.length;
+      f.user(owned, resumeText(f.job(), purpose, attemptNo));
+      f.model(owned);
+      notify();
+      resume.sentAt = performance.now();
+      return { status: 'ok' };
+    },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await until(() => f.job().reason === 'waiting_for_idle' && f.job().workStartedAtMs !== undefined);
+  const waitingIndex = reads.length;
+  f.model(owned);
+  runState = idle;
+  await until(() => f.job().compactAttempt?.outcome === 'submitted');
+  assert.ok(reads[waitingIndex] - reads[waitingIndex - 1] >= 1900);
+  notify();
+
+  await until(() => f.job().resumeAttempt?.outcome === 'submitted');
+  assert.ok(reads[compact.readIndex] - compact.sentAt >= 1900);
+  notify();
+
+  await until(() => f.job().phase === 'completed');
+  assert.ok(reads[resume.readIndex] - resume.sentAt >= 1400);
+  assert.equal(f.job().reason, 'resumed_in_place');
 });
 
 test('late resume receipt after a lost response never sends twice, and user intervention cancels a replacement ticket', async t => {
