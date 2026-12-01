@@ -79,11 +79,22 @@ const TOOLS = [
         },
         title: {
           type: 'string',
-          description: 'mode="handover" 时新接力会话的标题（可选，省略则自动读取原标题生成 `[续] <原标题>`）',
+          description: 'mode="handover" 时新接力会话的标题（可选，省略则自动读取原标题按 `<基础名字> <数字>` 递增命名，如 `Foo Bar 2`）',
         },
         model: {
           type: 'string',
           description: 'mode="handover" 时新会话模型（可选，省略则自动继承当前会话真实模型，400 时回退 pro）',
+        },
+        cleanupOld: {
+          type: 'string',
+          enum: ['archive', 'delete', 'keep'],
+          description:
+            'mode="handover" 时新会话确认存活后对上一棒旧会话的静默处理方式：archive（默认，自动归档隐藏）、delete（直接物理删除）、keep（保留不归档）',
+        },
+        maxArchived: {
+          type: 'number',
+          description:
+            'mode="handover" 时同项目同基础名下最多保留最近创建的几个已归档前任会话（默认 3，超出自动物理删除释放磁盘）',
         },
       },
       required: ['keep'],
@@ -148,6 +159,7 @@ export function createMcpRuntime(core, { argv = process.argv.slice(2), env = pro
     isManagedSingleTurnCli,
     isSafeConversationId,
     loadSessionState,
+    normalizeHandoverCleanupOptions,
     performProactiveHandover,
     resolveFutureAideTurnSession,
     safeReadTextFile,
@@ -385,12 +397,19 @@ export function createMcpRuntime(core, { argv = process.argv.slice(2), env = pro
 
     const keep = typeof args.keep === 'string' ? args.keep : '';
     if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
+    const mode = args.mode || 'compact';
+    const handoverCleanup =
+      mode === 'handover'
+        ? normalizeHandoverCleanupOptions({ cleanupOld: args.cleanupOld, maxArchived: args.maxArchived })
+        : undefined;
     const now = new Date().toISOString();
     state.keep = keep;
     state.keepUpdatedAt = now;
     state.lastStaleKeepWarnTokens = 0;
+    if (handoverCleanup) {
+      state.pendingHandoverOptions = handoverCleanup;
+    }
 
-    const mode = args.mode || 'compact';
     const keepChars = [...keep].length;
     const app = clientSupportsMcpUi && !isManagedSingleTurnCli(env);
     const desktop = app && host === 'antigravity';
@@ -455,6 +474,8 @@ export function createMcpRuntime(core, { argv = process.argv.slice(2), env = pro
 
     if (mode === 'handover') {
       result.newConversationId = null;
+      result.cleanupOld = handoverCleanup.cleanupOld;
+      result.maxArchived = handoverCleanup.maxArchived;
       if (host === 'codex') {
         return reply(saved, 'Codex 会话可用默认 mode: "compact" 原地压缩，压完调 compact_switch_status({ restore: true })。');
       }
@@ -464,7 +485,14 @@ export function createMcpRuntime(core, { argv = process.argv.slice(2), env = pro
       if (hasLs) {
         try {
           const res = await performProactiveHandover({
-            conversationId: convId, state, transcript, title: args.title, model: args.model, env,
+            conversationId: convId,
+            state,
+            transcript,
+            title: args.title,
+            model: args.model,
+            cleanupOld: handoverCleanup.cleanupOld,
+            maxArchived: handoverCleanup.maxArchived,
+            env,
           });
           result.newConversationId = res.newConversationId || null;
           result.model = res.model || null;

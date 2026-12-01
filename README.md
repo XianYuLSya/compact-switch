@@ -4,8 +4,8 @@ QQ 交流群：259109974
 
 面向长对话与复杂工程协作的**双端上下文防失忆与自主压缩插件**，同一仓库同时提供：
 
-- **Claude Code 插件**（仓库根目录，当前版本 `0.3.1`）：让主对话里的 Claude 自己发起 `/compact`，把 `keep` 原话一字不改接在摘要后面，并支持将核心目标（`goal`）、进度文档顶部（`board`）或团队角色卡（`role`）常驻在系统提示末尾。
-- **Google Antigravity & Codex 多端插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.3.0`）：同时覆盖 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI / App (`codex`)** 全角色！直读真实上下文 Token 用量、锁存 `keep` 自留原话，支持 Antigravity 桌面卡片复制 `/compact` 后在聊天框执行、Codex App 和独立 CLI 自动原地压缩，以及显式新建同模型接力会话。Antigravity 的 `PreInvocation` 恢复首轮原样注回留言，Codex 可用 `restore: true` 取回。
+- **Claude Code 插件**（仓库根目录，当前版本 `0.3.2`）：让主对话里的 Claude 自己发起 `/compact`，把 `keep` 原话一字不改接在摘要后面，并支持将核心目标（`goal`）、进度文档顶部（`board`）或团队角色卡（`role`）常驻在系统提示末尾。
+- **Google Antigravity & Codex 多端插件**（[`antigravity/`](antigravity/README.md) 目录，当前版本 `1.4.0`）：同时覆盖 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI / App (`codex`)** 全角色！直读真实上下文 Token 用量、锁存 `keep` 自留原话，支持 Antigravity 桌面卡片复制 `/compact` 后在聊天框执行、Codex App 和独立 CLI 自动原地压缩，以及显式新建同模型接力会话。Antigravity 的 `PreInvocation` 恢复首轮原样注回留言，Codex 可用 `restore: true` 取回。
 
 **开箱即用，不依赖任何私有工作流或额外 skill。** 只用 `keep`、`goal`、`board` 即可完成防失忆压缩与项目状态常驻；如果你有自己的多角色协作规范，也可以通过可选的 `config.json` 或环境变量接入 `role` 角色常驻。
 
@@ -22,7 +22,7 @@ claude plugin marketplace add XianYuLSya/compact-switch
 claude plugin install compact-switch@compact-switch --scope user
 ```
 
-新开一个 Claude 主对话，说“用压缩开关的 status 看一下插件版本和上下文用量”（若工具启用了延迟加载，Claude 会先用 `ToolSearch` 载入 `mcp__compact-switch__status`）。本版显示 `0.3.1`，并会列出实际加载目录。
+新开一个 Claude 主对话，说“用压缩开关的 status 看一下插件版本和上下文用量”（若工具启用了延迟加载，Claude 会先用 `ToolSearch` 载入 `mcp__compact-switch__status`）。本版显示 `0.3.2`，并会列出实际加载目录。
 
 ### 2. Google Antigravity & Codex 版（`antigravity/` 目录）
 
@@ -86,7 +86,7 @@ node compact-switch/antigravity/install.mjs
    - **Codex App**。结束本轮回复，卡片在收尾后消费单次票据并自动代发 `/compact`。历史回看保留卡片结果。
    - **Antigravity CLI (`agy`)**：后台守护在本轮收尾后自动调用 `agy --conversation <id> -p "/compact ..."` 完成原地压缩续跑，压完首轮 `PreInvocation` 钩子自动把【总目标 + `keep` 原话 + 角色卡/看板顶】原样注回。
    - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑；压缩后调用 `compact_switch_status({ restore: true })` 即可一键 100% 原样捞回磁盘锁存的全部内容。
-3. **主动同模型换新接力（`mode: "handover"`，Antigravity）**：调用 `compact_switch_compact({ keep: "...", mode: "handover" })` 或运行 `compact-switch handover`，自动继承当前真实模型（`HTTP 400` 时兜底 `pro`）并读取原标题生成 `[续] <原标题>`，新建干净会话无缝续跑。
+3. **主动同模型换新接力（`mode: "handover"`，Antigravity）**：调用 `compact_switch_compact({ keep: "...", mode: "handover" })` 或运行 `compact-switch handover`，自动继承当前真实模型（`HTTP 400` 时兜底 `pro`）并按 `<基础名字> <数字>`（如 `Foo Bar` → `Foo Bar 2` → `Foo Bar 3`）创建干净接力会话，自动附带原会话 FutureAide `owner-<32hex>` 团队过户指引；在具备桌面 LS 环境时，后台守护等新会话存活后静默归档旧会话，并在同项目同基础名下仅保留最近创建的 3 个已归档会话（支持 `cleanupOld` 与 `maxArchived`）。
 
 ---
 

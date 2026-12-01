@@ -90,7 +90,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
     return notification ? undefined : waitFor(msg => msg.id === requestId);
   }
   const initial = await send('initialize');
-  assert.equal(initial.result.serverInfo.version, '1.3.0');
+  assert.equal(initial.result.serverInfo.version, '1.4.0');
   send('notifications/initialized', undefined, true);
   await send('ping');
 
@@ -114,10 +114,10 @@ test('running stdio server reloads core, runtime, and card changes without a res
   };
 
   let start = messages.length;
-  patchFile('src/core.mjs', "'1.3.0'", "'1.3.0-test-reload'");
+  patchFile('src/core.mjs', "'1.4.0'", "'1.4.0-test-reload'");
   await expectChange(start, []); // The idle timer detects updates before any resource subscription.
   const status = await send('tools/call', { name: 'compact_switch_status' });
-  assert.match(status.result.content[0].text, /1\.3\.0-test-reload/);
+  assert.match(status.result.content[0].text, /1\.4\.0-test-reload/);
 
   const baseUri = 'ui://compact-switch/compact-card.html';
   const versionedUri = baseUri + '?v=9';
@@ -1299,7 +1299,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
   }
 });
 
-test('performProactiveHandover inherits transcript.model, derives [续] title from GetConversation, and falls back to pro on HTTP 400', async () => {
+test('performProactiveHandover inherits transcript.model, derives <baseName> <seq> title from GetConversation, and falls back to pro on HTTP 400', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-handover-'));
   const requests = [];
   let rejectInternalModel = true;
@@ -1346,6 +1346,7 @@ test('performProactiveHandover inherits transcript.model, derives [续] title fr
       USERPROFILE: tmp,
       HOME: tmp,
       COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
+      COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON: '1',
       ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
       ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-123',
       ANTIGRAVITY_PROJECT_ID: 'proj-abc',
@@ -1368,14 +1369,14 @@ test('performProactiveHandover inherits transcript.model, derives [续] title fr
       env,
     });
     assert.equal(res1.model, 'pro');
-    assert.equal(res1.title, '[续] 反重力自主压缩改造');
+    assert.equal(res1.title, '反重力自主压缩改造 2');
     assert.match(res1.newConversationId, /^relay-/);
 
     const createCalls1 = requests.filter((r) => r.url.endsWith('/CreateConversation'));
     assert.equal(createCalls1.length, 2);
     assert.equal(createCalls1[0].body.model, 'gemini-4-carbon-high');
     assert.equal(createCalls1[1].body.model, 'pro');
-    assert.equal(createCalls1[1].body.title, '[续] 反重力自主压缩改造');
+    assert.equal(createCalls1[1].body.title, '反重力自主压缩改造 2');
     assert.equal(createCalls1[1].body.projectId, 'proj-abc');
 
     const inheritedState = loadSessionState(res1.newConversationId, env);
@@ -1426,10 +1427,11 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   try {
     const inst = installAntigravityCompactSwitch({ homeDir: cjkHome });
     assert.equal(inst.ok, true);
-    assert.equal(inst.version, '1.3.0');
+    assert.equal(inst.version, '1.4.0');
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'plugin.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'hooks.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'mcp_config.json')), true);
+    assert.equal(fs.existsSync(path.join(inst.targetRoot, 'bin', 'handover-reconciler.mjs')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'ui', 'compact-card.html')), true);
     assert.equal(fs.existsSync(inst.cmdShimPath), true);
     assert.equal(fs.existsSync(inst.ps1ShimPath), true);
@@ -1519,7 +1521,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
       );
       const parsedOut = JSON.parse(stdout);
       assert.equal(parsedOut.ok, true);
-      assert.equal(parsedOut.version, '1.3.0');
+      assert.equal(parsedOut.version, '1.4.0');
       assert.equal(parsedOut.conversationId, envConvId);
       assert.equal(parsedOut.model, 'gemini-4-carbon-high');
       assert.equal(parsedOut.contextTokens, 160500);
@@ -2401,7 +2403,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     assert.equal(inst1.agyCmdRepaired, true);
     assert.equal(inst1.codexMounted, true);
     assert.equal(fs.existsSync(path.join(inst1.targetRoot, 'src', 'mcp-runtime.mjs')), true);
-    assert.match(fs.readFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'utf8'), /v1\.3\.0/);
+    assert.match(fs.readFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'utf8'), /v1\.4\.0/);
 
     // Verify agy.cmd is repaired to pure ASCII `%LOCALAPPDATA%\agy\bin\agy.exe`
     const fixedAgyBytes = fs.readFileSync(path.join(binDir, 'agy.cmd'));
@@ -3102,4 +3104,304 @@ test('SessionStart never steals one-shot post-CHECKPOINT recovery or pendingCont
   assert.match(injected, /KEEP-VERBATIM-9527/);
   assert.match(injected, /压后第一拍报出暗号/);
   assert.equal(loadSessionState(convId, env).compactionCount, 1);
+});
+
+test('handover owner-<32hex> matches FutureAide calling-context, titles increment as <baseName> <seq> without [续], and buildHandoverPrompt never asks model to run shell cleanup', async () => {
+  const sampleId = '9B540E17-2CD7-4210-B5FE-FA769041CFD2';
+  const cryptoMod = await import('node:crypto');
+  const expectedOwner =
+    'owner-' +
+    cryptoMod.default.createHash('sha256').update(`antigravity:local:${sampleId.toLowerCase()}`).digest('hex').slice(0, 32);
+  assert.equal(core.antigravityOwnerIdFor(sampleId), expectedOwner);
+
+  const faCallingCtxPath = path.resolve(ROOT, '..', '..', 'futureaide-control', 'src', 'calling-context.mjs');
+  if (fs.existsSync(faCallingCtxPath)) {
+    const faSrc = fs.readFileSync(faCallingCtxPath, 'utf8');
+    assert.match(
+      faSrc,
+      /return\s+'owner-'\s*\+\s*createHash\('sha256'\)\.update\(`antigravity:local:\$\{key\.toLowerCase\(\)\}`\)\.digest\('hex'\)\.slice\(0,\s*32\);/
+    );
+  }
+
+  const prompt = core.buildHandoverPrompt({
+    conversationId: sampleId,
+    state: { goal: '总目标不丢', keep: '下一步：核验团队过户' },
+    env: fixtureEnv,
+  });
+  assert.match(prompt, new RegExp(`futureaide_team\\(\\{\\s*action:\\s*"adopt",\\s*target:\\s*"${expectedOwner}"\\s*\\}\\)`));
+  assert.equal(/finish-handover|reconcile-handover|run_command/.test(prompt), false, 'buildHandoverPrompt must NEVER ask model to run CLI cleanup');
+
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar'), { baseName: 'Foo Bar', seq: 1 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar 2'), { baseName: 'Foo Bar', seq: 2 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('[续] [续] [续] Foo Bar'), { baseName: 'Foo Bar', seq: 1 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('📬 [续] Foo Bar 4'), { baseName: 'Foo Bar', seq: 4 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('2026'), { baseName: '2026', seq: 1 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('2026 3'), { baseName: '2026', seq: 3 });
+
+  let title = 'Foo Bar';
+  const chainTitles = [title];
+  for (let i = 0; i < 4; i += 1) {
+    title = core.nextConversationTitle(title);
+    chainTitles.push(title);
+  }
+  assert.deepEqual(chainTitles, ['Foo Bar', 'Foo Bar 2', 'Foo Bar 3', 'Foo Bar 4', 'Foo Bar 5']);
+  assert.equal(core.nextConversationTitle('[续] [续] 历史遗留标题'), '历史遗留标题 2');
+});
+
+test('5-generation handover chain C1->C2->C3->C4->C5 silently archives predecessors, retains newest 3 archived by createTime, deletes C1 + local state, and never touches unrelated or cross-project chats', async (t) => {
+  const tmp = testDirectory(t, 'cs-5gen-handover-');
+  const convStore = new Map();
+  const deletedLog = [];
+  let seqClock = 0;
+
+  const mkTime = () => {
+    seqClock += 1;
+    // Deliberately share the same millisecond across consecutive items to exercise nanosecond sorting!
+    return `2026-12-01T06:30:00.500${String(seqClock).padStart(6, '0')}Z`;
+  };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const reply = (code, payload) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        const id = body._testId || `conv-${convStore.size + 1}`;
+        const rec = {
+          id,
+          metadata: {
+            createTime: mkTime(),
+            projectId: body.projectId || 'outside-of-project',
+            rootConversationId: id,
+          },
+          annotations: {
+            ...(body.title ? { title: body.title } : {}),
+          },
+          state: { runState: 'RUN_STATE_IDLE' },
+        };
+        convStore.set(id, rec);
+        reply(200, { conversation: structuredClone(rec) });
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) {
+          reply(404, { code: 'not_found', message: `conversation ${body.conversationId} not found` });
+          return;
+        }
+        reply(200, structuredClone(rec));
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/UpdateConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) {
+          reply(404, { code: 'not_found', message: `conversation ${body.conversationId} not found` });
+          return;
+        }
+        rec.annotations = { ...(rec.annotations || {}), ...(body.annotations || {}) };
+        reply(200, structuredClone(rec));
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        // Intentionally return ALL projects to prove client-side projectId isolation even on naive servers!
+        const all = [...convStore.values()].filter((c) => body.includeArchived || !c.annotations?.archived);
+        reply(200, { conversations: structuredClone(all) });
+        return;
+      }
+
+      if (req.url === '/product.v1.ConversationService/DeleteConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) {
+          reply(404, { code: 'not_found', message: `conversation ${body.conversationId} not found` });
+          return;
+        }
+        convStore.delete(body.conversationId);
+        deletedLog.push(body.conversationId);
+        reply(200, {});
+        return;
+      }
+
+      reply(404, {});
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const env = {
+    ...fixtureEnv,
+    USERPROFILE: tmp,
+    HOME: tmp,
+    COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
+    COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON: '1',
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'csrf-5gen',
+    ANTIGRAVITY_PROJECT_ID: 'proj-main',
+  };
+
+  // Seed unrelated archived conversation in SAME project (`U_OTHER`),
+  // same-named archived conversations in OTHER project (`P_OTHER_1..4`),
+  // and a RUNNING conversation in SAME project (`R_RUNNING`)
+  convStore.set('U_OTHER', {
+    id: 'U_OTHER',
+    metadata: { createTime: '2026-11-01T00:00:00.000000001Z', projectId: 'proj-main' },
+    annotations: { title: '其他无关归档会话', archived: true },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  for (let i = 1; i <= 4; i += 1) {
+    convStore.set(`P_OTHER_${i}`, {
+      id: `P_OTHER_${i}`,
+      metadata: { createTime: `2026-11-01T00:00:0${i}.000000000Z`, projectId: 'proj-other' },
+      annotations: { title: i === 1 ? '接力主线任务' : `接力主线任务 ${i}`, archived: true },
+      state: { runState: 'RUN_STATE_IDLE' },
+    });
+  }
+  convStore.set('R_RUNNING', {
+    id: 'R_RUNNING',
+    metadata: { createTime: '2026-11-02T00:00:00.000000000Z', projectId: 'proj-main' },
+    annotations: { title: '接力主线任务 99' },
+    state: { runState: 'RUN_STATE_RUNNING' },
+  });
+
+  // Create C1 + local session state & ticket directory
+  convStore.set('C1', {
+    id: 'C1',
+    metadata: { createTime: mkTime(), projectId: 'proj-main' },
+    annotations: { title: '[续] [续] 接力主线任务' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  const stC1 = loadSessionState('C1', env);
+  stC1.goal = '五代接力总目标零丢失';
+  stC1.role = 'lead';
+  stC1.keep = '第 1 棒交接内容';
+  saveSessionState('C1', stC1, env);
+  const c1TicketDir = `${core.sessionFilePath('C1', env)}.tickets`;
+  fs.mkdirSync(c1TicketDir, { recursive: true });
+  fs.writeFileSync(path.join(c1TicketDir, '0123456789abcdef01234567.consumed'), '9999999999999', 'utf8');
+
+  const ids = ['C1'];
+  for (let gen = 2; gen <= 5; gen += 1) {
+    const prevId = ids[ids.length - 1];
+    const prevState = loadSessionState(prevId, env);
+    prevState.keep = `第 ${gen - 1} 棒交接给第 ${gen} 棒`;
+    saveSessionState(prevId, prevState, env);
+
+    const ho = await performProactiveHandover({
+      conversationId: prevId,
+      state: prevState,
+      transcript: { model: 'gemini-4-carbon-high' },
+      maxArchived: 3,
+      env,
+    });
+    ids.push(ho.newConversationId);
+    assert.equal(ho.title, `接力主线任务 ${gen}`);
+
+    const rec = await core.reconcileHandoverConversations({
+      fromConversationId: prevId,
+      toConversationId: ho.newConversationId,
+      cleanupOld: 'archive',
+      maxArchived: 3,
+      env,
+    });
+    assert.equal(rec.ok, true);
+  }
+
+  const [c1, c2, c3, c4, c5] = ids;
+  assert.equal(convStore.has(c1), false, 'C1 (4th oldest archived) must be deleted via DeleteConversation');
+  assert.equal(fs.existsSync(core.sessionFilePath(c1, env)), false, 'C1 local session JSON must be deleted');
+  assert.equal(fs.existsSync(c1TicketDir), false, 'C1 local .tickets directory must be deleted');
+
+  for (const keptId of [c2, c3, c4]) {
+    assert.equal(convStore.get(keptId)?.annotations?.archived, true, `${keptId} must remain archived`);
+  }
+  assert.equal(Boolean(convStore.get(c5)?.annotations?.archived), false, 'C5 must remain active (unarchived)');
+  assert.equal(loadSessionState(c5, env).goal, '五代接力总目标零丢失');
+  assert.equal(loadSessionState(c5, env).keep, '第 4 棒交接给第 5 棒');
+
+  // Unrelated archived chat, cross-project same-title chats, and RUNNING chat MUST be 100% untouched!
+  assert.equal(convStore.get('U_OTHER')?.annotations?.archived, true);
+  for (let i = 1; i <= 4; i += 1) {
+    assert.equal(convStore.has(`P_OTHER_${i}`), true, `Cross-project P_OTHER_${i} must never be deleted`);
+  }
+  assert.equal(Boolean(convStore.get('R_RUNNING')?.annotations?.archived), false, 'RUN_STATE_RUNNING chat must never be archived or deleted');
+
+  // Idempotency: repeating reconciliation on C4 -> C5 is a no-op with 0 errors
+  const repeat = await core.finishHandoverCleanup({
+    fromConversationId: c4,
+    toConversationId: c5,
+    cleanupOld: 'archive',
+    maxArchived: 3,
+    env,
+  });
+  assert.equal(repeat.ok, true);
+  assert.deepEqual(repeat.deletedIds, []);
+
+  // Guard: if successor does not exist yet (404), predecessor is NOT archived/deleted prematurely
+  const premature = await core.reconcileHandoverConversations({
+    fromConversationId: c5,
+    toConversationId: 'nonexistent-successor-id',
+    cleanupOld: 'delete',
+    env,
+  });
+  assert.equal(premature.ok, false);
+  assert.equal(convStore.has(c5), true, 'C5 must not be deleted when successor is not alive');
+
+  // cleanupOld: "delete" + target: "new" untitled successor auto-inheritance & background daemon E2E
+  convStore.set('NEW_UNTITLED', {
+    id: 'NEW_UNTITLED',
+    metadata: { createTime: mkTime(), projectId: 'proj-main' },
+    annotations: {},
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  const handoverInput = core.buildHandoverPrompt({ conversationId: c5, state: loadSessionState(c5, env), env });
+  const daemonEnv = {
+    ...env,
+    COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON: '0',
+    COMPACT_SWITCH_HANDOVER_SETTLE_MS: '20',
+    COMPACT_SWITCH_HANDOVER_WAIT_MS: '2000',
+  };
+  const c5State = loadSessionState(c5, daemonEnv);
+  c5State.pendingHandoverOptions = { cleanupOld: 'delete', maxArchived: 3 };
+  saveSessionState(c5, c5State, daemonEnv);
+
+  evaluateHookPayload(
+    { hookEventName: 'PreInvocation', conversationId: 'NEW_UNTITLED', lastUserInput: handoverInput },
+    daemonEnv
+  );
+  const inheritedUntitled = loadSessionState('NEW_UNTITLED', daemonEnv);
+  assert.equal(inheritedUntitled.goal, '五代接力总目标零丢失');
+  assert.equal(inheritedUntitled.keep, '第 4 棒交接给第 5 棒');
+
+  // Wait briefly for detached background handover-reconciler.mjs to rename NEW_UNTITLED, delete C5, and clear pendingHandoverCleanup
+  const waitDeadline = Date.now() + 4000;
+  while (
+    (convStore.has(c5) ||
+      convStore.get('NEW_UNTITLED')?.annotations?.title !== '接力主线任务 6' ||
+      Boolean(loadSessionState('NEW_UNTITLED', daemonEnv).pendingHandoverCleanup)) &&
+    Date.now() < waitDeadline
+  ) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(convStore.has(c5), false, 'Detached reconciler with cleanupOld=delete must delete C5');
+  assert.equal(fs.existsSync(core.sessionFilePath(c5, daemonEnv)), false, 'C5 local state must be deleted');
+  assert.equal(convStore.get('NEW_UNTITLED')?.annotations?.title, '接力主线任务 6', 'Untitled target:new session must be renamed to <baseName> <nextSeq>');
+  assert.equal(loadSessionState('NEW_UNTITLED', daemonEnv).pendingHandoverCleanup, undefined);
+
+  // Repeated delete reconciliation on already-deleted C5 is idempotent
+  const repeatDel = await core.finishHandoverCleanup({
+    fromConversationId: c5,
+    toConversationId: 'NEW_UNTITLED',
+    cleanupOld: 'delete',
+    env: daemonEnv,
+  });
+  assert.equal(repeatDel.ok, true);
 });

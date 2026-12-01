@@ -3,7 +3,7 @@ name: compact-switch
 description: 防压缩失忆与全角色自主压缩留言工具（适配 Antigravity App/CLI 与 Codex CLI/App）。长对话或团队协作时，用它直读真实上下文 Token 用量、锁定总目标与进度看板（可选绑定团队角色卡）、写下压缩后必须一字不改原样保留的留言（keep），并在上下文过重时由各角色自主触发原地 /compact 续跑或一键恢复。
 ---
 
-# 压缩开关（Antigravity & Codex 通用版 v1.3.0）
+# 压缩开关（Antigravity & Codex 通用版 v1.4.0）
 
 解决长对话自动压缩或手动 `/compact` 把总目标、验收红线和交接细节压丢的问题，让 **Antigravity App、Antigravity CLI (`agy`)、Codex CLI (`codex`)** 上的每个角色都能自己按需压缩并 100% 找回原话：
 
@@ -18,4 +18,4 @@ description: 防压缩失忆与全角色自主压缩留言工具（适配 Antigr
      - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑，压完首步调 `compact_switch_status({ restore: true })` 一键捞回全部原话。
      - **FutureAide 受管 CLI**：状态按子代理独立锁盘，工具尝试写入托管压缩请求。正常汇报，压后可用 `restore: true` 恢复。
    - **仅锁存护盾（`mode: "arm"`）**：只把 `keep` 原话与常驻项锁盘，不主动代发 `/compact`。
-   - **主动同模型换新会话（`mode: "handover"` 或 `compact-switch handover`，Antigravity）**：自动继承当前真实模型（`400` 时兜底 `pro`）并读取原标题生成 `[续] <原标题>`。MCP 进程缺少桌面 LS 凭据时，由卡片凭单次票据待本轮回复完成后创建新会话。
+   - **主动同模型换新会话（`mode: "handover"` 或 `compact-switch handover`，Antigravity）**：自动继承当前真实模型（`400` 时兜底 `pro`），按 `<基础名字> <数字>` 递增命名（如 `Foo Bar` → `Foo Bar 2` → `Foo Bar 3`，不再叠加 `[续]`）；首轮提示自动附带原会话精确 FutureAide `owner-<32hex>` 供按需 `futureaide_team({ action: "adopt", target })` 一键收编在途团队；在具备桌面 LS 凭据（如运行 `compact-switch handover`）时，后台守护等新会话确认存活后自动静默归档上一棒旧会话，并在同项目同 `<基础名字>` 下仅保留最近创建的 3 个已归档前任（支持 `cleanupOld: "archive" | "delete" | "keep"` 与 `maxArchived: 3`），全程无需新会话模型手动跑命令。MCP 进程缺少桌面 LS 凭据时，由卡片凭单次票据待本轮回复完成后创建新会话。

@@ -211,6 +211,7 @@ export function installAntigravityCompactSwitch({
     'hooks/hook-runner.mjs',
     'bin/compact-cli.mjs',
     'bin/cli-auto-compact.mjs',
+    'bin/handover-reconciler.mjs',
     'ui/compact-card.html',
     'skills/compact-switch/SKILL.md',
   ];

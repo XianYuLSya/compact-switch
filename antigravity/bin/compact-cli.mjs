@@ -3,6 +3,7 @@
 // Supports status, save, restore, and proactive same-model session handover!
 import path from 'node:path';
 import {
+  DEFAULT_MAX_ARCHIVED_HANDOVERS,
   PLUGIN_VERSION,
   buildResidentPayload,
   detectHost,
@@ -10,9 +11,12 @@ import {
   inspectHostTranscript,
   isFutureAideManagedCli,
   loadSessionState,
+  normalizeHandoverCleanupOptions,
   performProactiveHandover,
+  reconcileHandoverConversations,
   resolveFutureAideTurnSession,
   saveSessionState,
+  spawnDetachedHandoverReconciler,
 } from '../src/core.mjs';
 
 function parseArgs(argv) {
@@ -22,13 +26,19 @@ function parseArgs(argv) {
     const a = rest[i];
     if (a === '--host') opts.host = rest[++i];
     else if (a === '--id') opts.id = rest[++i];
+    else if (a === '--from') opts.from = rest[++i];
+    else if (a === '--to') opts.to = rest[++i];
     else if (a === '--role') opts.role = rest[++i];
     else if (a === '--board') opts.board = rest[++i];
     else if (a === '--goal') opts.goal = rest[++i];
     else if (a === '--keep') opts.keep = rest[++i];
     else if (a === '--title') opts.title = rest[++i];
     else if (a === '--model') opts.model = rest[++i];
+    else if (a === '--cleanup-old') opts.cleanupOld = rest[++i];
     else if (a === '--archive-current') opts.archiveCurrent = true;
+    else if (a === '--delete' || a === '--delete-current') opts.cleanupOld = 'delete';
+    else if (a === '--keep-current') opts.cleanupOld = 'keep';
+    else if (a === '--keep-archived' || a === '--max-archived') opts.maxArchived = rest[++i];
     else if (a === '--restore') opts.restore = true;
   }
   return opts;
@@ -55,6 +65,22 @@ const transcript = inspectHostTranscript({
 });
 
 const convId = initialId || transcript.threadId || (managed ? futureAideSessionKey() : undefined);
+
+if (opts.cmd === 'finish-handover' || opts.cmd === 'reconcile-handover') {
+  const cleanOpts = normalizeHandoverCleanupOptions({
+    cleanupOld: opts.cleanupOld,
+    maxArchived: opts.maxArchived ?? DEFAULT_MAX_ARCHIVED_HANDOVERS,
+  });
+  const res = await reconcileHandoverConversations({
+    fromConversationId: opts.from,
+    toConversationId: opts.to || convId,
+    cleanupOld: cleanOpts.cleanupOld,
+    maxArchived: cleanOpts.maxArchived,
+    env: process.env,
+  });
+  process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+  process.exit(res.ok === false ? 1 : 0);
+}
 
 if (!convId) {
   process.stderr.write('Missing conversation/thread ID (pass --id <uuid> or run inside Antigravity/Codex session).\n');
@@ -91,6 +117,23 @@ if (shouldSave) {
   saveSessionState(convId, state, process.env, host);
 }
 
+if (
+  host === 'antigravity' &&
+  state.pendingHandoverCleanup &&
+  process.env.ANTIGRAVITY_LS_ADDRESS?.trim() &&
+  process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+) {
+  spawnDetachedHandoverReconciler({
+    fromConversationId: state.pendingHandoverCleanup.fromConversationId,
+    toConversationId: convId,
+    cleanupOld: state.pendingHandoverCleanup.cleanupOld,
+    maxArchived: state.pendingHandoverCleanup.maxArchived,
+    projectId: state.pendingHandoverCleanup.projectId,
+    baseTitle: state.pendingHandoverCleanup.baseTitle,
+    env: process.env,
+  });
+}
+
 if (opts.cmd === 'restore' || opts.restore) {
   const resident = buildResidentPayload(state, process.env);
   process.stdout.write(`${resident.text || '（无已锁存恢复内容）'}\n`);
@@ -118,6 +161,10 @@ if (opts.cmd === 'restore' || opts.restore) {
     )}\n`
   );
 } else if (opts.cmd === 'handover') {
+  const cleanOpts = normalizeHandoverCleanupOptions({
+    cleanupOld: opts.cleanupOld ?? (opts.archiveCurrent ? 'archive' : undefined),
+    maxArchived: opts.maxArchived ?? DEFAULT_MAX_ARCHIVED_HANDOVERS,
+  });
   const res = await performProactiveHandover({
     conversationId: convId,
     state,
@@ -125,6 +172,8 @@ if (opts.cmd === 'restore' || opts.restore) {
     title: opts.title,
     model: opts.model,
     archiveCurrent: Boolean(opts.archiveCurrent),
+    cleanupOld: cleanOpts.cleanupOld,
+    maxArchived: cleanOpts.maxArchived,
     env: process.env,
   });
   process.stdout.write(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);

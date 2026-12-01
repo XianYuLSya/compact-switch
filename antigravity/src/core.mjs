@@ -2,6 +2,7 @@
 // Protects Antigravity App/CLI and Codex CLI/App conversations against goal-dropping / amnesia during compaction,
 // reads real context tokens from Antigravity `transcript.jsonl` or Codex `rollout-*.jsonl`,
 // manages single-use anti-replay auto-compact tickets, and supports same-model proactive handover.
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -10,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-export const PLUGIN_VERSION = '1.3.0';
+export const PLUGIN_VERSION = '1.4.0';
 export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
 export const BOARD_LIMIT = 1500;
@@ -20,6 +21,63 @@ export const DEFAULT_STALE_KEEP_TOKENS = 250000;
 export const STALE_KEEP_MAX_AGE_MS = 3600000;
 export const WARN_STEP_DELTA_TOKENS = 80000;
 export const DEFAULT_TICKET_TTL_MS = 120000;
+export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
+
+const HANDOVER_PROMPT_HEADER_RE = /^【压缩开关\s*·\s*主动换新接力会话】/;
+const LEGACY_TITLE_PREFIX_RE = /^(?:(?:📬\s*)|(?:\[续\]\s*))+/u;
+
+/**
+  * Exact Antigravity FutureAide ownerId (`owner-<32hex>`) matching `futureaide-control/src/calling-context.mjs:46`.
+  */
+export function antigravityOwnerIdFor(conversationId) {
+  const clean = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (!isSafeConversationId(clean) || clean === 'default-session' || clean === 'codex-default') {
+    return undefined;
+  }
+  return (
+    'owner-' +
+    crypto.createHash('sha256').update(`antigravity:local:${clean.toLowerCase()}`).digest('hex').slice(0, 32)
+  );
+}
+
+/**
+  * Parse `<baseName>` and 1-based handover sequence number from a raw conversation title:
+  * - Strips legacy `📬` and repeated `[续]` prefixes
+  * - Recognizes trailing `<space><positiveInt>`: `Foo Bar` -> `{ baseName: 'Foo Bar', seq: 1 }`,
+  *   `Foo Bar 2` -> `{ baseName: 'Foo Bar', seq: 2 }`
+  */
+export function parseConversationBaseNameAndSeq(rawTitle) {
+  if (typeof rawTitle !== 'string') return { baseName: '', seq: 1 };
+  const trimmed = rawTitle.trim();
+  if (!trimmed || HANDOVER_PROMPT_HEADER_RE.test(trimmed)) {
+    return { baseName: '', seq: 1 };
+  }
+  const stripped = trimmed.replace(LEGACY_TITLE_PREFIX_RE, '').trim();
+  if (!stripped || HANDOVER_PROMPT_HEADER_RE.test(stripped)) {
+    return { baseName: '', seq: 1 };
+  }
+  const m = /^(.*\S)\s+([1-9]\d*)$/.exec(stripped);
+  if (m) {
+    const seqNum = Number.parseInt(m[2], 10);
+    if (Number.isSafeInteger(seqNum) && seqNum >= 1) {
+      return { baseName: m[1].trim(), seq: seqNum };
+    }
+  }
+  return { baseName: stripped, seq: 1 };
+}
+
+export function nextConversationTitle(rawTitle, minSeq = 2) {
+  const { baseName, seq } = parseConversationBaseNameAndSeq(rawTitle);
+  if (!baseName) return '';
+  const floor = Number.isSafeInteger(minSeq) && minSeq >= 2 ? minSeq : 2;
+  return `${baseName} ${Math.max(floor, seq + 1)}`;
+}
+
+export function extractHandoverSourceId(rawText) {
+  if (typeof rawText !== 'string') return undefined;
+  const m = rawText.match(/【压缩开关\s*·\s*主动换新接力会话】（接棒自原会话\s*`([A-Za-z0-9._-]+)`）/);
+  return m && isSafeConversationId(m[1]) ? m[1] : undefined;
+}
 
 export function resolveHomeDir(env = process.env) {
   return env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir();
@@ -807,6 +865,12 @@ export function extractCleanUserRequest(rawText) {
   const body = (m ? m[1] : rawText).trim();
   if (!body || /^\/compact\b/i.test(body) || (!m && recoverySummary(body))) return '';
   if (body.startsWith('<environment_context>') || body.startsWith('<permissions instructions>')) return '';
+  if (HANDOVER_PROMPT_HEADER_RE.test(body)) {
+    const goalMatch = body.match(/【本会话不可丢失的总目标】\s*\r?\n([\s\S]*?)(?:\r?\n\r?\n(?:【|―――)|$)/);
+    const extracted = goalMatch ? goalMatch[1].trim() : '';
+    if (!extracted || extracted === '（未记录）') return '';
+    return [...extracted].slice(0, 1500).join('');
+  }
   return [...body].slice(0, 1500).join('');
 }
 
@@ -1575,10 +1639,15 @@ export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt 
 
 export function buildHandoverPrompt({ conversationId, state, env = process.env }) {
   const resident = buildResidentPayload(state, env);
+  const ownerId = antigravityOwnerIdFor(conversationId);
+  const adoptHint = ownerId
+    ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 将原会话名下的运行中/空闲成员、worktree 与团队黑板整包过户到本会话（若未派团队或返回 \`agent-not-found\` 则忽略）。`
+    : '';
   return [
     `【压缩开关 · 主动换新接力会话】（接棒自原会话 \`${conversationId}\`）`,
     resident.text ||
       `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
+    ...(adoptHint ? [adoptHint] : []),
     '请直接从上方【压缩前要求原样保留的话】中的“下一步第一件事”无缝继续推进，无需重复寒暄。',
   ].join('\n\n');
 }
@@ -1839,6 +1908,50 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 
   // Auto-lock the initial user goal so even unexpected auto-compaction never drops the goal!
   const lastInput = payload.lastUserInput ?? payload.last_user_input;
+  const handoverSourceId = state.handoverFrom || extractHandoverSourceId(lastInput);
+  if (
+    handoverSourceId &&
+    handoverSourceId !== conversationId &&
+    isSafeConversationId(handoverSourceId) &&
+    !state.handoverInheritedAt
+  ) {
+    if (isRegularFile(sessionFilePath(handoverSourceId, env, 'antigravity'))) {
+      const sourceState = readRawSessionState(handoverSourceId, env, 'antigravity');
+      if (!state.goal && (sourceState.goal || sourceState.autoGoal)) {
+        state.goal = sourceState.goal || sourceState.autoGoal;
+      }
+      if (!state.autoGoal && (sourceState.autoGoal || sourceState.goal)) {
+        state.autoGoal = sourceState.autoGoal || sourceState.goal;
+      }
+      if (!state.role && sourceState.role) state.role = sourceState.role;
+      if (!state.board && sourceState.board) state.board = sourceState.board;
+      if (!state.keep && sourceState.keep) {
+        state.keep = sourceState.keep;
+        state.keepUpdatedAt = sourceState.keepUpdatedAt || new Date(nowMs).toISOString();
+      }
+      if (!state.pendingHandoverCleanup) {
+        const opts = sourceState.pendingHandoverOptions || {};
+        state.pendingHandoverCleanup = {
+          fromConversationId: handoverSourceId,
+          cleanupOld: opts.cleanupOld === 'delete' || opts.cleanupOld === 'keep' ? opts.cleanupOld : 'archive',
+          maxArchived:
+            Number.isInteger(opts.maxArchived) && opts.maxArchived >= 0
+              ? opts.maxArchived
+              : DEFAULT_MAX_ARCHIVED_HANDOVERS,
+        };
+      }
+    } else if (!state.pendingHandoverCleanup) {
+      state.pendingHandoverCleanup = {
+        fromConversationId: handoverSourceId,
+        cleanupOld: 'archive',
+        maxArchived: DEFAULT_MAX_ARCHIVED_HANDOVERS,
+      };
+    }
+    state.handoverFrom = handoverSourceId;
+    state.handoverInheritedAt = new Date(nowMs).toISOString();
+    dirty = true;
+  }
+
   const candidateGoal = transcript.firstUserRequest || extractCleanUserRequest(lastInput);
   if (!state.autoGoal && candidateGoal) {
     state.autoGoal = candidateGoal;
@@ -1852,6 +1965,27 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   if (rawHookEvent && !/^pre[_-]?invocation$/i.test(rawHookEvent)) {
     if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
     return {};
+  }
+
+  if (
+    state.pendingHandoverCleanup &&
+    env.ANTIGRAVITY_LS_ADDRESS?.trim() &&
+    env.ANTIGRAVITY_CSRF_TOKEN?.trim() &&
+    (!state.lastReconcilerSpawnAtMs || nowMs - state.lastReconcilerSpawnAtMs >= 10000)
+  ) {
+    const spawned = spawnDetachedHandoverReconciler({
+      fromConversationId: state.pendingHandoverCleanup.fromConversationId,
+      toConversationId: conversationId,
+      cleanupOld: state.pendingHandoverCleanup.cleanupOld,
+      maxArchived: state.pendingHandoverCleanup.maxArchived,
+      projectId: state.pendingHandoverCleanup.projectId,
+      baseTitle: state.pendingHandoverCleanup.baseTitle,
+      env,
+    });
+    if (spawned.spawned) {
+      state.lastReconcilerSpawnAtMs = nowMs;
+      dirty = true;
+    }
   }
 
   let compactionReason = null;
@@ -2134,6 +2268,393 @@ export function postConversationService(method, body, env = process.env) {
   });
 }
 
+export function normalizeHandoverCleanupOptions({ cleanupOld, maxArchived } = {}) {
+  let mode = 'archive';
+  if (cleanupOld !== undefined && cleanupOld !== null && String(cleanupOld).trim() !== '') {
+    const v = String(cleanupOld).trim().toLowerCase();
+    if (v !== 'archive' && v !== 'delete' && v !== 'keep') {
+      throw new Error(`cleanupOld 须为 "archive" | "delete" | "keep"，收到：${cleanupOld}`);
+    }
+    mode = v;
+  }
+  let keepLimit = DEFAULT_MAX_ARCHIVED_HANDOVERS;
+  if (maxArchived !== undefined && maxArchived !== null && String(maxArchived).trim() !== '') {
+    const n = Number(maxArchived);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new Error(`maxArchived 须为非负整数（默认 ${DEFAULT_MAX_ARCHIVED_HANDOVERS}），收到：${maxArchived}`);
+    }
+    keepLimit = n;
+  }
+  return { cleanupOld: mode, maxArchived: keepLimit };
+}
+
+export function deleteLocalSessionArtifacts(conversationId, env = process.env, host = 'antigravity') {
+  if (!isSafeConversationId(conversationId)) return false;
+  const file = sessionFilePath(conversationId, env, host);
+  let removed = false;
+  for (const target of [file, `${file}.lock`, `${file}.lock.handoff`, `${file}.tickets`]) {
+    try {
+      if (fs.existsSync(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+        removed = true;
+      }
+    } catch {
+      // best-effort local state cleanup
+    }
+  }
+  return removed;
+}
+
+function convRawTitle(conv) {
+  if (!conv || typeof conv !== 'object') return '';
+  const actual = conv.conversation || conv;
+  return String(actual?.annotations?.title || actual?.state?.summary || '').trim();
+}
+
+function isNotFoundConversationError(err) {
+  const msg = String(err?.message || '');
+  return /\bHTTP\s+404\b/i.test(msg) || /\bnot_found\b/i.test(msg);
+}
+
+/**
+  * Sort conversations from newest `metadata.createTime` to oldest, preserving sub-millisecond
+  * nanosecond ordering (`2026-12-01T06:12:11.529506500Z`) and falling back to sequence number descending.
+  */
+export function compareConversationCreateTimeDesc(a, b) {
+  const tA = String(a?.metadata?.createTime || '');
+  const tB = String(b?.metadata?.createTime || '');
+  const msA = tA ? Date.parse(tA) : Number.NaN;
+  const msB = tB ? Date.parse(tB) : Number.NaN;
+  const finA = Number.isFinite(msA);
+  const finB = Number.isFinite(msB);
+  if (finA && finB) {
+    if (msB !== msA) return msB - msA;
+    const fracA = (tA.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0');
+    const fracB = (tB.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0');
+    if (fracB !== fracA) return fracB.localeCompare(fracA);
+  } else if (finB !== finA) {
+    return finB ? 1 : -1;
+  }
+  const seqA = parseConversationBaseNameAndSeq(convRawTitle(a)).seq;
+  const seqB = parseConversationBaseNameAndSeq(convRawTitle(b)).seq;
+  return seqB - seqA;
+}
+
+function sleepAsync(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function spawnDetachedHandoverReconciler({
+  fromConversationId,
+  toConversationId,
+  cleanupOld = 'archive',
+  maxArchived = DEFAULT_MAX_ARCHIVED_HANDOVERS,
+  projectId,
+  baseTitle,
+  env = process.env,
+} = {}) {
+  if (env.COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON === '1') {
+    return { spawned: false, reason: 'disabled_by_env' };
+  }
+  if (!env.ANTIGRAVITY_LS_ADDRESS?.trim() || !env.ANTIGRAVITY_CSRF_TOKEN?.trim()) {
+    return { spawned: false, reason: 'missing_ls_env' };
+  }
+  if (cleanupOld === 'keep') {
+    return { spawned: false, reason: 'cleanup_keep' };
+  }
+  try {
+    const scriptPath = path.resolve(import.meta.dirname, '..', 'bin', 'handover-reconciler.mjs');
+    const args = [
+      scriptPath,
+      ...(isSafeConversationId(fromConversationId) ? ['--from', fromConversationId] : []),
+      ...(isSafeConversationId(toConversationId) ? ['--to', toConversationId] : []),
+      '--cleanup-old',
+      String(cleanupOld || 'archive'),
+      '--max-archived',
+      String(maxArchived ?? DEFAULT_MAX_ARCHIVED_HANDOVERS),
+      ...(projectId ? ['--project-id', String(projectId)] : []),
+      ...(baseTitle ? ['--base-title', String(baseTitle)] : []),
+    ];
+    const child = spawn(process.execPath, args, {
+      cwd: path.dirname(scriptPath),
+      env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+    return { spawned: true, pid: child.pid };
+  } catch (err) {
+    return { spawned: false, error: err?.message || 'spawn_failed' };
+  }
+}
+
+/**
+  * Silent, idempotent post-handover conversation reconciliation:
+  * 1) Confirms successor `toConversationId` (when given) is alive before touching predecessors.
+  * 2) Assigns `<baseName> <nextSeq>` title to `toConversationId` if it was created untitled via `target: "new"`.
+  * 3) Archives (default) or deletes (`cleanupOld === "delete"`) the predecessor session(s) in the same `projectId`
+  *    and same `<baseName>`, strictly excluding `toConversationId` and any unrelated `RUN_STATE_RUNNING` session.
+  * 4) Within the same `projectId`, retains the newest `maxArchived` (default 3) archived conversations sharing `<baseName>`
+  *    (sorted by `metadata.createTime` descending) and deletes older archived ones + their local session files.
+  */
+export async function reconcileHandoverConversations({
+  fromConversationId,
+  toConversationId,
+  cleanupOld = 'archive',
+  maxArchived = DEFAULT_MAX_ARCHIVED_HANDOVERS,
+  projectId,
+  baseTitle,
+  waitForTargetAliveMs = 0,
+  pollIntervalMs = 250,
+  env = process.env,
+} = {}) {
+  const { cleanupOld: mode, maxArchived: keepLimit } = normalizeHandoverCleanupOptions({
+    cleanupOld,
+    maxArchived,
+  });
+  const cleanFrom = isSafeConversationId(fromConversationId) ? fromConversationId : '';
+  const cleanTo = isSafeConversationId(toConversationId) ? toConversationId : '';
+  if (cleanFrom && cleanTo && cleanFrom === cleanTo) {
+    return { ok: false, reason: 'same_conversation_id', archivedIds: [], deletedIds: [], keptArchivedIds: [] };
+  }
+
+  const clearPendingFlag = () => {
+    if (!cleanTo) return;
+    try {
+      const stPath = sessionFilePath(cleanTo, env, 'antigravity');
+      if (isRegularFile(stPath)) {
+        const st = loadSessionState(cleanTo, env, 'antigravity');
+        if (st.pendingHandoverCleanup) {
+          delete st.pendingHandoverCleanup;
+          st.lastHandoverReconciledAt = new Date().toISOString();
+          saveSessionState(cleanTo, st, env, 'antigravity');
+        }
+      }
+    } catch {
+      // best effort
+    }
+  };
+
+  if (mode === 'keep') {
+    clearPendingFlag();
+    return { ok: true, cleanupOld: 'keep', archivedIds: [], deletedIds: [], keptArchivedIds: [] };
+  }
+
+  let toConv = null;
+  if (cleanTo) {
+    const deadline = Date.now() + Math.max(0, Number(waitForTargetAliveMs) || 0);
+    for (;;) {
+      try {
+        const res = await postConversationService('GetConversation', { conversationId: cleanTo }, env);
+        toConv = res?.conversation || res;
+        if (toConv?.id) break;
+      } catch (err) {
+        if (!isNotFoundConversationError(err) && Date.now() >= deadline) {
+          throw err;
+        }
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, reason: 'target_not_found', archivedIds: [], deletedIds: [], keptArchivedIds: [] };
+      }
+      await sleepAsync(Math.max(20, pollIntervalMs));
+    }
+  }
+
+  let fromConv = null;
+  if (cleanFrom) {
+    const fromDeadline =
+      waitForTargetAliveMs > 0 ? Date.now() + Math.min(Number(waitForTargetAliveMs) || 0, 6000) : 0;
+    for (;;) {
+      try {
+        const res = await postConversationService('GetConversation', { conversationId: cleanFrom }, env);
+        fromConv = res?.conversation || res;
+      } catch (err) {
+        if (isNotFoundConversationError(err)) {
+          fromConv = null;
+          break;
+        }
+        throw err;
+      }
+      if (!fromConv || fromConv?.state?.runState !== 'RUN_STATE_RUNNING' || Date.now() >= fromDeadline) {
+        break;
+      }
+      await sleepAsync(Math.max(20, pollIntervalMs));
+    }
+  }
+
+  const effectiveProjectId = String(
+    toConv?.metadata?.projectId ||
+      fromConv?.metadata?.projectId ||
+      projectId ||
+      env.ANTIGRAVITY_PROJECT_ID ||
+      ''
+  ).trim();
+
+  const rawFromTitle = convRawTitle(fromConv);
+  const rawToTitle = convRawTitle(toConv);
+  const parsedFrom = parseConversationBaseNameAndSeq(rawFromTitle);
+  const parsedTo = parseConversationBaseNameAndSeq(rawToTitle);
+  const parsedHint = parseConversationBaseNameAndSeq(baseTitle || '');
+  const baseName = parsedFrom.baseName || parsedTo.baseName || parsedHint.baseName || '';
+
+  const byId = new Map();
+  if (effectiveProjectId) {
+    let pageToken = '';
+    for (let page = 0; page < 5; page += 1) {
+      const resp = await postConversationService(
+        'ListConversations',
+        {
+          includeArchived: true,
+          pageSize: 100,
+          projectId: effectiveProjectId,
+          ...(pageToken ? { pageToken } : {}),
+        },
+        env
+      );
+      const list = Array.isArray(resp?.conversations) ? resp.conversations : [];
+      for (const item of list) {
+        const c = item?.conversation || item;
+        if (!isSafeConversationId(c?.id)) continue;
+        if (String(c?.metadata?.projectId || '').trim() !== effectiveProjectId) continue;
+        byId.set(c.id, c);
+      }
+      const nextToken = typeof resp?.nextPageToken === 'string' ? resp.nextPageToken.trim() : '';
+      if (!nextToken || nextToken === pageToken || list.length === 0) break;
+      pageToken = nextToken;
+    }
+    if (fromConv?.id && String(fromConv?.metadata?.projectId || effectiveProjectId).trim() === effectiveProjectId) {
+      if (!byId.has(fromConv.id)) byId.set(fromConv.id, fromConv);
+    }
+    if (toConv?.id && String(toConv?.metadata?.projectId || effectiveProjectId).trim() === effectiveProjectId) {
+      if (!byId.has(toConv.id)) byId.set(toConv.id, toConv);
+    }
+  }
+
+  // Rename successor if it was created without a custom title (e.g. MCP App `target: "new"`)
+  let renamedTo = null;
+  const customToTitle = String(toConv?.annotations?.title || '').trim();
+  if (toConv?.id && baseName && (!customToTitle || HANDOVER_PROMPT_HEADER_RE.test(customToTitle))) {
+    let nextSeq;
+    if (fromConv && parsedFrom.baseName === baseName) {
+      nextSeq = Math.max(2, parsedFrom.seq + 1);
+    } else {
+      let highestSeq = 1;
+      for (const c of byId.values()) {
+        if (c.id === cleanTo || c?.state?.runState === 'RUN_STATE_RUNNING') continue;
+        const p = parseConversationBaseNameAndSeq(convRawTitle(c));
+        if (p.baseName === baseName && p.seq > highestSeq) {
+          highestSeq = p.seq;
+        }
+      }
+      nextSeq = Math.max(2, highestSeq + 1);
+    }
+    renamedTo = `${baseName} ${nextSeq}`;
+    await postConversationService(
+      'UpdateConversation',
+      { conversationId: cleanTo, annotations: { title: renamedTo } },
+      env
+    );
+  }
+
+  const archivedIds = [];
+  const deletedIds = [];
+
+  if (mode === 'delete') {
+    if (cleanFrom) {
+      try {
+        await postConversationService('DeleteConversation', { conversationId: cleanFrom }, env);
+      } catch (err) {
+        if (!isNotFoundConversationError(err)) throw err;
+      }
+      deleteLocalSessionArtifacts(cleanFrom, env, 'antigravity');
+      byId.delete(cleanFrom);
+      deletedIds.push(cleanFrom);
+    }
+  } else {
+    if (cleanFrom && fromConv) {
+      if (fromConv?.annotations?.archived !== true) {
+        await postConversationService(
+          'UpdateConversation',
+          { conversationId: cleanFrom, annotations: { archived: true } },
+          env
+        );
+        archivedIds.push(cleanFrom);
+      }
+      const tracked = byId.get(cleanFrom) || fromConv;
+      byId.set(cleanFrom, {
+        ...tracked,
+        annotations: { ...(tracked.annotations || {}), archived: true },
+      });
+    }
+
+    if (effectiveProjectId && baseName) {
+      for (const [id, c] of byId.entries()) {
+        if (id === cleanTo || id === cleanFrom) continue;
+        if (c?.annotations?.archived === true) continue;
+        if (c?.state?.runState === 'RUN_STATE_RUNNING') continue;
+        if (parseConversationBaseNameAndSeq(convRawTitle(c)).baseName !== baseName) continue;
+        if (
+          toConv?.metadata?.createTime &&
+          c?.metadata?.createTime &&
+          compareConversationCreateTimeDesc(toConv, c) > 0
+        ) {
+          continue;
+        }
+        await postConversationService(
+          'UpdateConversation',
+          { conversationId: id, annotations: { archived: true } },
+          env
+        );
+        byId.set(id, {
+          ...c,
+          annotations: { ...(c.annotations || {}), archived: true },
+        });
+        archivedIds.push(id);
+      }
+    }
+  }
+
+  let keptArchivedIds = [];
+  if (effectiveProjectId && baseName) {
+    const archivedSameBase = [...byId.values()].filter(
+      (c) =>
+        c.id !== cleanTo &&
+        c?.annotations?.archived === true &&
+        c?.state?.runState !== 'RUN_STATE_RUNNING' &&
+        parseConversationBaseNameAndSeq(convRawTitle(c)).baseName === baseName
+    );
+    archivedSameBase.sort(compareConversationCreateTimeDesc);
+    const kept = archivedSameBase.slice(0, keepLimit);
+    const excess = archivedSameBase.slice(keepLimit);
+    keptArchivedIds = kept.map((c) => c.id);
+    for (const stale of excess) {
+      try {
+        await postConversationService('DeleteConversation', { conversationId: stale.id }, env);
+      } catch (err) {
+        if (!isNotFoundConversationError(err)) throw err;
+      }
+      deleteLocalSessionArtifacts(stale.id, env, 'antigravity');
+      deletedIds.push(stale.id);
+    }
+  }
+
+  clearPendingFlag();
+  return {
+    ok: true,
+    cleanupOld: mode,
+    maxArchived: keepLimit,
+    projectId: effectiveProjectId || null,
+    baseName: baseName || null,
+    renamedTo,
+    archivedIds,
+    keptArchivedIds,
+    deletedIds,
+  };
+}
+
+export const finishHandoverCleanup = reconcileHandoverConversations;
+
 export async function performProactiveHandover({
   conversationId,
   state,
@@ -2141,8 +2662,12 @@ export async function performProactiveHandover({
   title,
   model,
   archiveCurrent = false,
+  cleanupOld = 'archive',
+  maxArchived = DEFAULT_MAX_ARCHIVED_HANDOVERS,
+  spawnReconciler,
   env = process.env,
 }) {
+  const normalizedCleanup = normalizeHandoverCleanupOptions({ cleanupOld, maxArchived });
   if (state.pendingCompact && !state.pendingCompact.consumedAt) {
     state.pendingCompact.consumedAt = new Date().toISOString();
     state.pendingCompact.idleTrigger = 'cli_handover';
@@ -2151,14 +2676,23 @@ export async function performProactiveHandover({
   const tx = transcript || inspectTranscript(conversationId, undefined, env);
   const promptText = buildHandoverPrompt({ conversationId, state, env });
 
-  let effectiveTitle = typeof title === 'string' && title.trim() ? title.trim() : '';
-  if (!effectiveTitle && conversationId) {
+  const cleanExplicitTitle =
+    typeof title === 'string' && title.trim() ? title.trim().replace(LEGACY_TITLE_PREFIX_RE, '').trim() : '';
+  let effectiveTitle = cleanExplicitTitle;
+  let sourceProjectId = env.ANTIGRAVITY_PROJECT_ID?.trim() || '';
+
+  if (conversationId && (!effectiveTitle || !sourceProjectId)) {
     try {
       const currentConv = await postConversationService('GetConversation', { conversationId }, env);
       const convObj = currentConv?.conversation || currentConv;
-      const rawTitle = String(convObj?.annotations?.title || convObj?.state?.summary || '').trim();
-      if (rawTitle) {
-        effectiveTitle = rawTitle.startsWith('[续]') ? rawTitle : `[续] ${rawTitle}`;
+      if (!sourceProjectId && convObj?.metadata?.projectId) {
+        sourceProjectId = String(convObj.metadata.projectId).trim();
+      }
+      if (!effectiveTitle) {
+        const rawTitle = convRawTitle(convObj);
+        if (rawTitle) {
+          effectiveTitle = nextConversationTitle(rawTitle);
+        }
       }
     } catch {
       // Non-fatal if GetConversation fails
@@ -2170,7 +2704,7 @@ export async function performProactiveHandover({
   let usedModel = explicitModel || transcriptModel || 'pro';
 
   const baseReqBody = {
-    ...(env.ANTIGRAVITY_PROJECT_ID ? { projectId: env.ANTIGRAVITY_PROJECT_ID } : {}),
+    ...(sourceProjectId ? { projectId: sourceProjectId } : {}),
     ...(effectiveTitle ? { title: effectiveTitle } : {}),
     tags: ['compact-switch-handover'],
     prompt: [{ text: promptText }],
@@ -2193,7 +2727,10 @@ export async function performProactiveHandover({
     }
   }
 
-  const newId = created?.conversation?.id;
+  const newId = created?.conversation?.id || created?.id;
+  const resolvedProjectId =
+    String(created?.conversation?.metadata?.projectId || created?.metadata?.projectId || sourceProjectId || '').trim();
+
   if (newId) {
     saveSessionState(
       newId,
@@ -2209,22 +2746,55 @@ export async function performProactiveHandover({
         peakContextTokens: 0,
         lastHighWaterWarnTokens: 0,
         compactionCount: 0,
+        ...(conversationId ? { handoverFrom: conversationId } : {}),
+        ...(normalizedCleanup.cleanupOld !== 'keep' && conversationId
+          ? {
+              pendingHandoverCleanup: {
+                fromConversationId: conversationId,
+                cleanupOld: normalizedCleanup.cleanupOld,
+                maxArchived: normalizedCleanup.maxArchived,
+                ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+                ...(effectiveTitle ? { baseTitle: effectiveTitle } : {}),
+              },
+            }
+          : {}),
       },
       env,
       'antigravity'
     );
   }
-  if (archiveCurrent && conversationId) {
+  if (archiveCurrent && conversationId && normalizedCleanup.cleanupOld === 'archive') {
     await postConversationService(
       'UpdateConversation',
       { conversationId, annotations: { archived: true } },
       env
     ).catch(() => {});
   }
+
+  let reconciler = { spawned: false };
+  const shouldSpawn =
+    spawnReconciler !== undefined
+      ? Boolean(spawnReconciler)
+      : env.COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON !== '1';
+  if (shouldSpawn && newId && conversationId && normalizedCleanup.cleanupOld !== 'keep') {
+    reconciler = spawnDetachedHandoverReconciler({
+      fromConversationId: conversationId,
+      toConversationId: newId,
+      cleanupOld: normalizedCleanup.cleanupOld,
+      maxArchived: normalizedCleanup.maxArchived,
+      projectId: resolvedProjectId || undefined,
+      baseTitle: effectiveTitle || undefined,
+      env,
+    });
+  }
+
   return {
     newConversationId: newId,
     model: usedModel,
     title: effectiveTitle || undefined,
+    cleanupOld: normalizedCleanup.cleanupOld,
+    maxArchived: normalizedCleanup.maxArchived,
+    reconcilerSpawned: Boolean(reconciler.spawned),
     created,
   };
 }
