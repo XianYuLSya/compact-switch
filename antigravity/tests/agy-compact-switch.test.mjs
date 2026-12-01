@@ -226,7 +226,7 @@ test('status and restore work in a read-only process and an interleaved status u
 test('PreInvocation restores a summary-only desktop turn and waits for an agy CHECKPOINT after /compact', async t => {
   const dir = testDirectory(t, 'cs-restore-');
   const env = {
-    USERPROFILE: dir,
+    ...fixtureEnv, USERPROFILE: dir, HOME: dir,
     COMPACT_SWITCH_AGY_DIR: path.join(dir, 'state'),
     COMPACT_SWITCH_SKILL_DIR: path.join(dir, 'skills'),
     COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
@@ -235,18 +235,23 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   fs.writeFileSync(path.join(env.COMPACT_SWITCH_SKILL_DIR, 'builder.md'), '角色卡原话');
   const board = path.join(dir, 'BOARD.md');
   fs.writeFileSync(board, '# 进度\n第一段\n# 历史\n第二段');
-  const keep = '  自留原话\n换行保留  ';
+  const keep = '  自留原话 😀\r\n\t换行保留  ';
   const continuePrompt = '下一步第一件事\n  继续核对原话';
   const goal = '总目标原话';
-  const makeTranscript = id => {
+  const makeTranscript = (id, input_tokens = 200000) => {
     const file = path.join(dir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 10, input_tokens: 200000 }) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 10, input_tokens }) + '\n');
     return file;
   };
-  const assertResident = result => {
+  const hookRunner = path.join(ROOT, 'hooks', 'hook-runner.mjs');
+  const runHook = (payload, hookEnv = env) => JSON.parse(execFileSync(process.execPath,
+    [hookRunner, '--event', 'PreInvocation'], {
+      input: JSON.stringify(payload), env: hookEnv, encoding: 'utf8', timeout: 5000, windowsHide: true,
+    }));
+  const assertResident = (result, usage = '压前 200,000 tokens 已压缩') => {
     const text = result.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(text.split('\n')[0], '上下文：压前 200,000 tokens');
+    assert.equal(text.split('\n')[0], `【压缩恢复｜${usage}｜keep 17 字已原样注回】`);
     for (const part of [goal, keep, '【压缩前预设的压后续跑指令】\n' + continuePrompt, '角色卡原话', '第一段']) {
       assert.ok(text.includes(part), `Missing recovery text: ${part}`);
     }
@@ -264,19 +269,22 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
     conversation_id: desktop, transcript_path: desktopLog, lastUserInput: '',
     contextSummary: '<CONTEXT_SUMMARY>仅有摘要</CONTEXT_SUMMARY>',
   };
-  assertResident(evaluateHookPayload(summaryPayload, env));
+  assertResident(runHook(summaryPayload));
   const afterDesktop = loadSessionState(desktop, env);
   assert.equal(afterDesktop.pendingContinuePrompt, undefined);
   assert.ok(afterDesktop.lastInjectedSummarySig);
   const restoreSummary = () => runtime.handleToolCall('compact_switch_status', { restore: true },
     { params: { _meta: { 'antigravity.google/conversation_id': desktop } } }).then(res => res.content[0].text);
-  assert.equal((await restoreSummary()).split('\n')[0], '上下文：压前 200,000 tokens');
-  assert.deepEqual(evaluateHookPayload(summaryPayload, env), {});
+  assert.equal((await restoreSummary()).split('\n')[0], '【压缩恢复｜压前 200,000 tokens 已压缩｜keep 17 字已原样注回】');
+  assert.deepEqual(runHook(summaryPayload), {});
   fs.appendFileSync(desktopLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 11, input_tokens: 200000 }) + '\n');
-  assert.deepEqual(evaluateHookPayload({ transcript_path: desktopLog, lastUserInput: '' }, env), {});
+  assert.deepEqual(runHook({ transcript_path: desktopLog, lastUserInput: '' }), {});
   assert.equal(loadSessionState(desktop, env).compactionCount, 1);
   fs.appendFileSync(desktopLog, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 12, input_tokens: 17000 }) + '\n');
-  assert.equal((await restoreSummary()).split('\n')[0], '上下文：压前 200,000 → 当前 17,000 tokens');
+  assert.equal((await restoreSummary()).split('\n')[0], '【压缩恢复｜压前 200,000 tokens → 当前 17,000 tokens｜keep 17 字已原样注回】');
+  const handover = core.buildHandoverPrompt({ conversationId: desktop, state: loadSessionState(desktop, env), env });
+  assert.equal(handover.split('\n')[2], '【常驻内容｜keep 17 字】');
+  assert.doesNotMatch(handover, /已压缩|已原样注回/);
 
   const agy = 'agy-checkpoint';
   const agyLog = makeTranscript(agy);
@@ -287,22 +295,23 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   fs.appendFileSync(agyLog, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 11,
     content: '<USER_REQUEST> /compact 只是聊天普通文本 </USER_REQUEST>' }) + '\n');
   assert.equal(inspectTranscript(agy, agyLog, env).hasExplicitCompactStep, false);
-  evaluateHookPayload({ session_id: agy, transcript_path: agyLog, lastUserInput: '/compact before checkpoint' }, managedEnv);
+  runHook({ session_id: agy, transcript_path: agyLog, lastUserInput: '/compact before checkpoint' }, managedEnv);
   const before = loadSessionState(agy, managedEnv);
   assert.equal(before.peakContextTokens, 200000);
   assert.equal(before.pendingContinuePrompt, continuePrompt);
   assert.equal(before.lastInjectedCompactStep, undefined);
   fs.appendFileSync(agyLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 12, input_tokens: 201000 }) + '\n');
-  assertResident(evaluateHookPayload({ sessionId: agy, transcriptPath: agyLog }, managedEnv));
+  assertResident(runHook({ sessionId: agy, transcriptPath: agyLog }, managedEnv));
   const after = loadSessionState(agy, env);
   assert.equal(after.lastInjectedCompactStep, 12);
   assert.equal(after.pendingContinuePrompt, undefined);
   assert.equal(after.peakContextTokens, 0);
 
   const heading = 'desktop-heading';
-  const headingLog = makeTranscript(heading);
+  const headingLog = makeTranscript(heading, 0);
   await arm(heading, true);
-  assertResident(evaluateHookPayload({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }, env));
+  assertResident(runHook({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }),
+    '压前用量未知｜暂无压后读数');
 });
 
 test('bare compaction can reuse the first request without turning a legacy handover into an explicit goal', async t => {
@@ -320,7 +329,7 @@ test('bare compaction can reuse the first request without turning a legacy hando
   assert.doesNotMatch(await status({ restore: true }), /仅供裸压缩/);
   append({ type: 'CHECKPOINT', step_index: 2 });
   const recovered = evaluateHookPayload({ conversationId: id, transcriptPath }, env).injectSteps[0].systemMessage.systemMessage;
-  assert.equal(recovered.split('\n')[0], '上下文：压前 100,000 tokens');
+  assert.equal(recovered.split('\n')[0], '【压缩恢复｜压前 100,000 tokens 已压缩｜keep 0 字已原样注回】');
   assert.ok(recovered.includes(original));
   assert.ok((await status({ restore: true })).includes(original));
   assert.equal(loadSessionState(id, env).goal, undefined);
@@ -372,21 +381,36 @@ test('Codex restore uses the last metered input before and after a real rollout 
   const tokens = input_tokens => append({
     type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens, cached_input_tokens: 5000 } } },
   });
-  append({ type: 'session_meta', payload: { id, cwd: home } });
+  const meta = { type: 'session_meta', payload: { id, cwd: home } };
+  append(meta);
   append({ type: 'event_msg', payload: { type: 'user_message', message: 'PLAIN-INITIAL-REQUEST' } });
   tokens(173000);
   const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
   const keep = '  Keep exact 🤝\r\n\tTrailing spaces  ';
   await runtime.handleToolCall('compact_switch_compact', { keep, mode: 'arm' });
-  append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
-  append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
   const restore = () => runtime.handleToolCall('compact_switch_status', { restore: true }).then(res => res.content[0].text);
-  const before = await restore();
-  assert.equal(before.split('\n')[0], '上下文：压前 173,000 tokens');
-  assert.ok(before.includes(`${core.KEEP_MARK}\n${keep}\n\n`));
-  assert.doesNotMatch(before, /PLAIN-INITIAL-REQUEST/);
+  const cliRestore = () => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'restore', '--host', 'codex'],
+    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const assertRestored = async firstLine => {
+    for (const body of [await restore(), cliRestore()]) {
+      assert.equal(body.split('\n')[0], firstLine);
+      assert.ok(body.includes(`${core.KEEP_MARK}\n${keep}\n`));
+      assert.doesNotMatch(body, /PLAIN-INITIAL-REQUEST/);
+    }
+  };
+  await assertRestored('【常驻内容｜当前 173,000 tokens｜keep 34 字】');
+  append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
+  await assertRestored('【常驻内容｜keep 34 字】');
+  append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
+  await assertRestored('【压缩恢复｜压前 173,000 tokens 已压缩｜keep 34 字已原样注回】');
   tokens(19000);
-  assert.equal((await restore()).split('\n')[0], '上下文：压前 173,000 → 当前 19,000 tokens');
+  await assertRestored('【压缩恢复｜压前 173,000 tokens → 当前 19,000 tokens｜keep 34 字已原样注回】');
+
+  fs.writeFileSync(file, JSON.stringify(meta) + '\n');
+  append({ type: 'event_msg', payload: { type: 'context_compacted' } });
+  await assertRestored('【压缩恢复｜压前用量未知｜暂无压后读数｜keep 34 字已原样注回】');
+  tokens(19000);
+  await assertRestored('【压缩恢复｜压前用量未知｜当前 19,000 tokens｜keep 34 字已原样注回】');
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {
@@ -764,7 +788,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
     const r3 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续推进' }, env);
     assert.ok(Array.isArray(r3.injectSteps) && r3.injectSteps.length === 1, 'Must inject recovery message on compaction drop');
     const injected = r3.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(injected.split('\n')[0], '上下文：压前 180,000 → 当前 22,000 tokens');
+    assert.equal(injected.split('\n')[0], '【压缩恢复｜压前 180,000 tokens → 当前 22,000 tokens｜keep 40 字已原样注回】');
     assert.doesNotMatch(injected, /完成 V2 改造，绝不能删掉三处保护文件/);
     assert.match(injected, /当前担任 lead，正在收尾模块④/);
     assert.match(injected, /# Lead 角色卡/);
@@ -907,7 +931,7 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     );
     assert.equal(recovery1.injectSteps?.length, 1);
     const recoveryText = recovery1.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(recoveryText.split('\n')[0], '上下文：压前 395,000 tokens');
+    assert.equal(recoveryText.split('\n')[0], '【压缩恢复｜压前 395,000 tokens 已压缩｜keep 17 字已原样注回】');
     assert.doesNotMatch(recoveryText, /实现反重力自主压缩开关/);
     assert.match(recovery1.injectSteps[0].systemMessage.systemMessage, /压完第一件事：直接跑双端回归测试/);
 

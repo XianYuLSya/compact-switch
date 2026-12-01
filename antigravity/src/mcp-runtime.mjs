@@ -787,7 +787,7 @@ export function createMcpRuntime(core, {
     if (name === 'compact_switch_status') {
       if (changed) saveSessionState(convId, state, env, host);
       const resident = buildResidentPayload(state, env, {
-        allowAutoGoal: args.restore === true && (transcript.hasExplicitCompactStep || state.compactionCount > 0),
+        restore: args.restore === true,
         transcript,
       });
       const status = formatStatusReport(host, convId, state, transcript, resident) +
@@ -834,7 +834,7 @@ export function createMcpRuntime(core, {
     }
 
     saveSessionState(convId, state, env, host);
-    const resident = buildResidentPayload(state, env, { allowAutoGoal: false, transcript });
+    const resident = buildResidentPayload(state, env, { transcript });
     const result = {
       mode,
       host,

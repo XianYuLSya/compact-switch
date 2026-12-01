@@ -1796,6 +1796,7 @@ function inspectAntigravityTranscript(candidates, native) {
       maxContextTokensSeen: 0,
       firstUserRequest: '',
       hasExplicitCompactStep: false,
+      hasCompletedCompaction: false,
       lastCompactStepIndex: -1,
       lastModelStepIndex: -1,
       lastCompactModelStepIndex: -1,
@@ -2013,6 +2014,7 @@ function inspectAntigravityTranscript(candidates, native) {
     maxContextTokensSeen,
     firstUserRequest,
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
+    hasCompletedCompaction: lastCompactStepIndex >= 0 && !compactionRunning,
     lastCompactStepIndex,
     lastCompactModelStepIndex,
     lastCompactSummarySig,
@@ -2197,6 +2199,7 @@ export function inspectCodexTranscript({
       maxContextTokensSeen: 0,
       firstUserRequest: '',
       hasExplicitCompactStep: false,
+      hasCompletedCompaction: false,
       lastCompactStepIndex: -1,
       model: undefined,
       cwd: undefined,
@@ -2221,6 +2224,7 @@ export function inspectCodexTranscript({
   let maxContextTokensSeen = 0;
   let firstUserRequest = '';
   let lastCompactStepIndex = -1;
+  let hasCompletedCompaction = false;
   let model;
   let lastStepType;
   let lastStepStatus;
@@ -2231,10 +2235,11 @@ export function inspectCodexTranscript({
   let activeTurnId;
   let terminalTurnId;
   const lifecycleEvents = [];
-  function markCompaction(stepIndex) {
+  function markCompaction(stepIndex, completed = false) {
     if (stepIndex < lastCompactStepIndex) return;
     preCompactContextTokens = latestContextTokens || preCompactContextTokens;
     lastCompactStepIndex = stepIndex;
+    hasCompletedCompaction = completed;
     latestContextTokens = 0;
   }
 
@@ -2334,10 +2339,10 @@ export function inspectCodexTranscript({
         terminalTurnId = eventTurnId || activeTurnId;
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'terminal', turnId: terminalTurnId, timestampMs: stepTs });
       } else if (subType === 'context_compacted' || subType === 'compacted') {
-        markCompaction(stepIdx);
+        markCompaction(stepIdx, true);
       }
     } else if (topType === 'compacted') {
-      markCompaction(stepIdx);
+      markCompaction(stepIdx, true);
     } else if (topType === 'response_item') {
       if (subType === 'function_call' || subType === 'custom_tool_call') {
         lastStepType = 'TOOL_CALL';
@@ -2370,6 +2375,7 @@ export function inspectCodexTranscript({
     maxContextTokensSeen,
     firstUserRequest,
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
+    hasCompletedCompaction,
     lastCompactStepIndex,
     model,
     lastStepType,
@@ -2493,21 +2499,24 @@ export function boardTop(text, limit = BOARD_LIMIT) {
 
 export function buildResidentPayload(state, env = process.env, {
   includeContinuePrompt = true,
-  allowAutoGoal = state.compactionCount > 0,
+  restore = false,
   transcript,
 } = {}) {
   const blocks = [];
   const parts = [];
+  const recorded = state.lastRecoveryTokenUsage;
+  const compactionRecovery = restore && (recorded || state.compactionCount > 0 || transcript?.hasCompletedCompaction);
+  const keepChars = state.keep ? [...state.keep].length : 0;
 
-  const effectiveGoal = state.goal || (allowAutoGoal && !state.keep ? state.autoGoal : undefined);
+  const effectiveGoal = state.goal || (compactionRecovery && !keepChars ? state.autoGoal : undefined);
   if (effectiveGoal) {
     blocks.push(`${GOAL_MARK}\n${effectiveGoal}`);
     parts.push({ label: '总目标', chars: [...effectiveGoal].length, ok: true });
   }
 
-  if (state.keep) {
+  if (keepChars) {
     blocks.push(`${KEEP_MARK}\n${state.keep}`);
-    parts.push({ label: '自留原话(keep)', chars: [...state.keep].length, ok: true });
+    parts.push({ label: '自留原话(keep)', chars: keepChars, ok: true });
   }
 
   if (includeContinuePrompt && state.pendingContinuePrompt) {
@@ -2560,18 +2569,24 @@ export function buildResidentPayload(state, env = process.env, {
     }
   }
 
-  const recorded = state.lastRecoveryTokenUsage;
   const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
   const before = recovery?.before ?? transcript?.preCompactContextTokens;
   const current = recovery?.afterTokenStepIndex !== undefined &&
     !(transcript?.lastTokenStepIndex > recovery.afterTokenStepIndex)
     ? 0
     : transcript?.latestContextTokens ?? state.lastContextTokens;
-  const numbers = [
-    Number.isFinite(before) && before > 0 && `压前 ${before.toLocaleString('en-US')}`,
-    Number.isFinite(current) && current > 0 && `当前 ${current.toLocaleString('en-US')}`,
-  ].filter(Boolean);
-  const header = numbers.length ? `上下文：${numbers.join(' → ')} tokens` : '上下文：暂无 token 读数';
+  const beforeLabel = Number.isFinite(before) && before > 0 ? `压前 ${before.toLocaleString('en-US')} tokens` : '';
+  const currentLabel = Number.isFinite(current) && current > 0 ? `当前 ${current.toLocaleString('en-US')} tokens` : '';
+  let header;
+  if (compactionRecovery) {
+    const usage = beforeLabel
+      ? `${beforeLabel}${currentLabel ? ` → ${currentLabel}` : ' 已压缩'}`
+      : `压前用量未知｜${currentLabel || '暂无压后读数'}`;
+    header = `【压缩恢复｜${usage}｜keep ${keepChars} 字已原样注回】`;
+  } else {
+    const fields = ['常驻内容', transcript && currentLabel, keepChars && `keep ${keepChars} 字`].filter(Boolean);
+    header = `【${fields.join('｜')}】`;
+  }
   const fullText = blocks.length || before ? [header, ...blocks].join('\n\n') : '';
   return { text: fullText, parts, totalChars: [...fullText].length, currentContextTokens: current ?? 0 };
 }
@@ -2593,7 +2608,7 @@ export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt 
 }
 
 export function buildHandoverPrompt({ conversationId, state, env = process.env }) {
-  const resident = buildResidentPayload(state, env, { allowAutoGoal: false });
+  const resident = buildResidentPayload(state, env);
   const ownerId = antigravityOwnerIdFor(conversationId);
   const adoptHint = ownerId
     ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 将原会话名下的运行中/空闲成员、worktree 与团队黑板整包过户到本会话（若未派团队或返回 \`agent-not-found\` 则忽略）。`
@@ -3266,7 +3281,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
           : unmeteredSummary ? transcript.lastStepIndex : (transcript.lastTokenStepIndex ?? -1) - 1,
       };
     }
-    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction, allowAutoGoal: actualCompaction, transcript });
+    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction, restore: actualCompaction, transcript });
     state.armImmediateInject = false;
     if (actualCompaction) {
       state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
