@@ -198,52 +198,83 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     return wait(key, timing.pollMs, null, { [kind]: { ...attempt, outcome } });
   }
 
-  function quietEnough(key, job, transcript, label) {
+  function quietEnough(key, job, transcript, label, reason = null) {
     const now = Date.now();
     const last = job.quiet;
     if (last?.instanceId === owner.instanceId && last.stepIndex === transcript.lastStepIndex && last.label === label) {
       return now - last.atMs >= timing.quietMs;
     }
-    wait(key, timing.quietMs, null, {
+    wait(key, timing.quietMs, reason, {
       quiet: { stepIndex: transcript.lastStepIndex, atMs: now, label, instanceId: owner.instanceId },
     });
     return false;
   }
 
+  function reconcileResumeAttempt(attempt, turns) {
+    const currentTurns = turns.filter(turn => turn.input.stepIndex > attempt.watermark);
+    // Older journals might have retried an ambiguous write. The latest RPC
+    // outcome cannot clear those writes or substitute for their native turns.
+    const unaccounted = attempt.deliveryPolicy !== 2 && attempt.count > 1 && turns.length !== attempt.count;
+    if (unaccounted || turns.some(turn => !turn.rejected)) return { currentTurns };
+    if (currentTurns.length === 1) return { currentTurns, failure: 'turn_failed' };
+    const notDelivered = attempt.outcome === 'not_sent' ||
+      (attempt.deliveryPolicy === 2 && attempt.outcome === 'rejected');
+    if (currentTurns.length === 0 && notDelivered) return { currentTurns, failure: 'not_delivered' };
+    return { currentTurns };
+  }
+
   function retryOrReconcile(key, job, kind, turns, transcript, idleDelay) {
     const wake = kind === 'sourceWakeAttempt';
     const purpose = wake ? 'source_model_unavailable' : 'resume';
-    const attempt = job[kind];
-    if (!attempt && !(wake && job.createIntent?.wake)) {
-      return send(key, job, kind, transcript.lastStepIndex, purpose);
-    }
-    // A pre-upgrade retry may have followed an ambiguous write. A later
-    // connection refusal by itself says nothing about those earlier writes.
-    const unaccounted = attempt?.count > 1 && attempt.deliveryPolicy !== 1 && turns.length < attempt.count;
-    const missing = !turns.length && !unaccounted && ['not_sent', 'rejected'].includes(attempt?.outcome);
-    const rejected = turns.length > 0 && !unaccounted && turns.every(turn => turn.rejected);
-    const pending = Date.now() < (attempt?.observeUntilMs ?? 0);
-    if (missing || (rejected && !wake)) {
-      if (pending) return wait(key, idleDelay, missing ? 'waiting_for_resume_input' : 'waiting_for_new_turn', { quiet: null });
-      if (!quietEnough(key, job, transcript, `${purpose}:${missing ? 'not_delivered' : 'turn_failed'}`)) return timing.quietMs;
-      if (missing && (wake || attempt.count <= timing.resumeBackoffsMs.length)) {
-        return send(key, job, kind, transcript.lastStepIndex, purpose);
+    const delegated = wake && job.createIntent?.wake;
+    const attempt = job[kind] ?? (delegated && {
+      count: 1, firstWatermark: delegated.sentAfter, watermark: delegated.sentAfter,
+    });
+    if (!attempt) return send(key, job, kind, transcript.lastStepIndex, purpose);
+
+    const { currentTurns, failure } = reconcileResumeAttempt(attempt, turns);
+    const remaining = (attempt.observeUntilMs ?? 0) - Date.now();
+    const pending = remaining > 0;
+    if (failure) {
+      const missing = failure === 'not_delivered';
+      const reason = wake ? (missing ? 'source_wake_not_delivered' : 'source_wake_turn_failed')
+        : (missing ? 'waiting_for_resume_input' : 'waiting_for_new_turn');
+      if (pending) return wait(key, wake ? remaining : idleDelay, reason, { quiet: null });
+      if (!quietEnough(key, job, transcript, `${purpose}:${failure}`, wake ? reason : null)) return timing.quietMs;
+      if (wake || (missing && attempt.count <= timing.resumeBackoffsMs.length)) {
+        // Preserve the delegated write's earlier position when taking it over.
+        const journal = delegated && !job[kind] ? { ...job, [kind]: attempt } : job;
+        return send(key, journal, kind, transcript.lastStepIndex, purpose);
       }
       if (patch(key, {
         phase: 'handover', quiet: null,
         resumeExhausted: {
-          stepIndex: transcript.lastStepIndex, observedAtMs: Date.now(), basis: missing ? 'not_delivered' : 'turn_failed',
-          ...(rejected ? { inputStepIndexes: turns.map(turn => turn.input.stepIndex) } : {}),
+          stepIndex: transcript.lastStepIndex, observedAtMs: Date.now(),
+          basis: turns.length ? 'turn_failed' : 'not_delivered',
+          ...(turns.length ? { inputStepIndexes: turns.map(turn => turn.input.stepIndex) } : {}),
         },
       }).status !== 'ok') return;
       return timing.pollMs;
     }
     // An idle read and a quiet transcript are not acknowledgments. Keep the
     // work order and reconcile late host evidence without issuing another write.
-    const reason = rejected ? 'source_wake_turn_failed' : turns.length
+    const reason = currentTurns.length
       ? (pending ? 'waiting_for_new_turn' : 'resume_turn_unresolved')
       : (pending ? 'resume_delivery_unconfirmed' : 'resume_delivery_unresolved');
     return wait(key, pending ? idleDelay : timing.unavailablePollMs, reason, { quiet: null });
+  }
+
+  function coversJob(job, transcript) {
+    return transcript.complete && transcript.lastStepIndex >= Math.max(job.armedAtStepIndex,
+      job.compactAttempt?.watermark ?? -1, job.resumeAttempt?.watermark ?? -1,
+      job.sourceWakeAttempt?.watermark ?? job.createIntent?.wake?.sentAfter ?? -1, job.checkpointStepIndex ?? -1);
+  }
+
+  function finishIfStateChanged(key, job) {
+    const state = stateFor(job);
+    if (appCompactStateMatches(state, job) && !state.paused) return false;
+    finish(key, 'cancelled', state.paused ? 'paused' : 'recovery_state_changed');
+    return true;
   }
 
   async function step(conversationId, idleDelay) {
@@ -256,7 +287,20 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (!current || current.finishedAtMs !== undefined || closed) return;
     const key = { conversationId, ticket: current.ticket, owner, env };
     const own = current.owner?.instanceId === owner.instanceId;
+    const accepted = own && current.acceptedInstanceId === owner.instanceId;
     const markUnclaimed = (reason) => {
+      if (closed) return;
+      if (accepted) {
+        if (finishIfStateChanged(key, current)) return;
+        const transcript = readTranscript({ conversationId, env });
+        if (coversJob(current, transcript)) {
+          const { otherInput, aborted } = observeJob(current, transcript);
+          if (otherInput || aborted) {
+            finish(key, 'cancelled', otherInput ? 'user_intervened' : 'turn_aborted');
+            return;
+          }
+        }
+      }
       if (own || !current.owner) {
         wait(own ? key : { ...key, owner: undefined }, timing.unavailablePollMs, reason, { quiet: null });
       }
@@ -264,27 +308,26 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     };
     const accessNow = access();
     if (accessNow.reason) return markUnclaimed(accessNow.reason);
-    if (current.permissionDeniedBy === owner.instanceId) return timing.unavailablePollMs;
+    if (current.permissionDeniedBy === owner.instanceId) return markUnclaimed('permission_denied');
 
     let conversation;
     try {
       conversation = await getConversation({ conversationId, env });
     } catch (err) {
-      // A different window's LS is neither a failure nor an owner.
-      if (err.statusCode === 404) {
-        if (own) return wait(key, timing.unavailablePollMs, 'waiting_for_host', { quiet: null });
-        return;
-      }
+      // A different window's LS is neither a failure nor an owner. A ticket
+      // already owned here remains scheduled if the owning host cannot read it.
+      if (err.statusCode === 404 && !own) return;
       return markUnclaimed(unauthorized(err) ? 'permission_denied' : 'waiting_for_host');
     }
-    if (closed || conversation?.id !== conversationId) return;
+    if (closed) return;
+    if (conversation?.id !== conversationId) return own ? markUnclaimed('waiting_for_host') : undefined;
     const claim = core.claimAppCompactJob(key);
     if (claim.status === 'busy') return timing.unavailablePollMs;
     if (claim.status !== 'ok') return;
     let job = claim.job;
-    const state = stateFor(job);
-    if (!appCompactStateMatches(state, job) || state.paused) {
-      finish(key, 'cancelled', state.paused ? 'paused' : 'recovery_state_changed');
+    if (finishIfStateChanged(key, job)) return;
+    if (conversation.annotations?.archived === true) {
+      finish(key, 'cancelled', 'source_archived');
       return;
     }
     const runState = conversation.state?.runState;
@@ -294,9 +337,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     }
     const transcript = readTranscript({ conversationId, env });
     const observed = observeJob(job, transcript, runState);
-    const canObserve = transcript.complete && transcript.lastStepIndex >= Math.max(job.armedAtStepIndex,
-      job.compactAttempt?.watermark ?? -1, job.resumeAttempt?.watermark ?? -1,
-      job.sourceWakeAttempt?.watermark ?? -1, job.checkpointStepIndex ?? -1);
+    const canObserve = coversJob(job, transcript);
     if (canObserve && (observed.otherInput || observed.aborted)) {
       finish(key, 'cancelled', observed.otherInput ? 'user_intervened' : 'turn_aborted');
       return;
@@ -384,7 +425,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
           finish(key, 'completed', result.newConversationId ? 'resumed_in_new_conversation' : 'resumed_in_place');
           return;
         }
-        if (result.reason === 'source_model_unavailable') {
+        if (result.reason === 'source_model_unavailable' || (job.createIntent?.wake && result.reason === 'source_wake_pending')) {
           return wait(key, timing.pollMs, result.reason, { phase: 'source_wake' });
         }
         if (result.reason === 'permission_denied') {
@@ -405,9 +446,11 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
 
   function resumeProofStillApplies(job, turns) {
     const proof = job.resumeExhausted;
-    if (proof?.basis === 'not_delivered') return !turns.length;
+    const { failure } = reconcileResumeAttempt(job.resumeAttempt, turns);
+    if (!failure) return false;
+    if (!turns.length) return proof?.basis === 'not_delivered';
     return proof?.basis === 'turn_failed' && turns.length === proof.inputStepIndexes?.length &&
-      turns.every((turn, index) => turn.rejected && turn.input.stepIndex === proof.inputStepIndexes[index]);
+      turns.every((turn, index) => turn.input.stepIndex === proof.inputStepIndexes[index]);
   }
 
   function wake(conversationId) {
@@ -451,7 +494,13 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   function onPointer(name) {
     if (!name.endsWith(pointerSuffix)) return;
     const id = name.slice(0, -pointerSuffix.length);
-    if (core.isSafeConversationId(id)) wake(id);
+    if (!core.isSafeConversationId(id)) return;
+    try {
+      const job = core.readAppCompactJob({ conversationId: id, env });
+      if (job && job.finishedAtMs === undefined) wake(id);
+    } catch {
+      // Invalid pointers do not schedule work.
+    }
   }
 
   function scan() {

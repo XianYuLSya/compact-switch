@@ -496,37 +496,178 @@ test('an installed Stop hook supplies scoped terminal evidence without another s
   });
 });
 
-test('source model rejection wakes the original context once and retains the recoverable work order', async t => {
+const refuseConnection = async () => {
+  throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
+};
+
+test('native source wake rejections retry with a capped backoff until the original context recovers', async t => {
   const f = await fixture(t);
   f.seed(owned);
   const wakes = [];
   let handovers = 0;
+  const backoffs = [45, 65, 85];
   f.start({
-    timing: { ...timing, resumeBackoffsMs: [15, 20, 25] },
+    timing: { ...timing, resumeBackoffsMs: backoffs },
     getConversation: async () => ({ id: owned, state: { runState: idle } }),
-    sendCompact: async () => ({ status: 'ok' }),
+    sendCompact: refuseConnection,
     resumeInNewConversation: async () => {
       handovers++;
       return { status: 'waiting', reason: 'source_model_unavailable' };
     },
     sendResume: async ({ purpose, authorizeWrite }) => {
       assert.equal(authorizeWrite(), true);
-      wakes.push(purpose);
-      if (wakes.length <= 4) throw rpc(429);
-      f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }));
-      f.model(owned);
+      const { opRef, sourceWakeAttempt } = f.job();
+      const status = wakes.length < 4 ? 'REJECTED' : 'DONE';
+      wakes.push({ purpose, ...sourceWakeAttempt, step: f.user(owned, core.appCompactResumeText({ opRef, purpose }), status) });
+      if (status === 'DONE') f.model(owned);
       return { status: 'ok' };
     },
   });
   await f.compact(owned);
   f.model(owned);
+  await until(() => f.job().reason === 'source_wake_turn_failed');
+  assert.match(await f.status(owned), /续跑回合失败，正在等待重试/);
   await until(() => f.job().sourceWakeObserved);
   await sleep(100);
   assert.equal(handovers, 1);
-  assert.deepEqual(wakes, Array(5).fill('source_model_unavailable'));
+  assert.deepEqual(wakes.map(attempt => attempt.purpose), Array(5).fill('source_model_unavailable'));
+  assert.deepEqual(wakes.map(attempt => attempt.observeUntilMs - attempt.sentAtMs), [45, 65, 85, 85, 85]);
+  for (let i = 1; i < wakes.length; i++) {
+    assert.ok(wakes[i].sentAtMs >= wakes[i - 1].observeUntilMs);
+    assert.equal(wakes[i].watermark, wakes[i - 1].step);
+  }
   assert.equal(f.job().phase, 'source_wake');
   assert.equal(f.job().finishedAtMs, undefined);
   assert.equal(f.job().sourceWakeAttempt.count, 5);
+});
+
+test('an old rejected wake cannot authorize retrying a newer unconfirmed send with a late receipt', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  let wakes = 0;
+  f.start({
+    timing: { ...timing, resumeBackoffsMs: [35, 45, 50] },
+    getConversation: async () => ({ id: owned, state: { runState: idle } }),
+    sendCompact: refuseConnection,
+    resumeInNewConversation: async () => ({ status: 'waiting', reason: 'source_model_unavailable' }),
+    sendResume: async ({ purpose }) => {
+      if (++wakes === 1) {
+        f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }), 'REJECTED');
+        return { status: 'ok' };
+      }
+      throw Object.assign(new Error('lost reply after possible delivery'), { code: 'ECONNRESET' });
+    },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().reason === 'resume_delivery_unresolved');
+  assert.equal(f.job().sourceWakeAttempt.outcome, 'unknown');
+  await sleep(2 * timing.unavailablePollMs);
+  assert.equal(wakes, 2);
+  f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose: 'source_model_unavailable' }));
+  await until(() => f.job().reason === 'resume_turn_unresolved');
+  f.model(owned);
+  await until(() => f.job().sourceWakeObserved);
+  assert.equal(wakes, 2);
+});
+
+test('persisted wake retries distinguish latest non-delivery from ambiguous older journals', async t => {
+  for (const { count, deliveryPolicy, outcome, retried } of [
+    { count: 2, deliveryPolicy: 2, outcome: 'not_sent', retried: true },
+    { count: 2, deliveryPolicy: 1, outcome: 'not_sent', retried: false },
+    { count: 1, deliveryPolicy: 1, outcome: 'rejected', retried: false },
+  ]) await t.test(`policy ${deliveryPolicy}, attempt ${count}, ${outcome}`, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    let runState = running;
+    let writes = 0;
+    const worker = f.start({
+      getConversation: async () => ({ id: owned, state: { runState } }),
+      sendResume: async ({ purpose }) => {
+        writes++;
+        f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }));
+        f.model(owned);
+        return { status: 'ok' };
+      },
+    });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    const { ticket, opRef, armedAtStepIndex } = f.job();
+    const purpose = 'source_model_unavailable';
+    const watermark = count === 1 ? armedAtStepIndex :
+      f.user(owned, core.appCompactResumeText({ opRef, purpose }), 'REJECTED');
+    assert.equal(core.updateAppCompactJob({ conversationId: owned, ticket, owner: worker.owner, env: f.env, update: () => ({
+      phase: 'source_wake', sourceWakeAttempt: {
+        count, deliveryPolicy, outcome, firstWatermark: armedAtStepIndex, watermark, purpose, observeUntilMs: 0,
+      },
+    }) }).status, 'ok');
+    runState = idle;
+    if (retried) {
+      await until(() => f.job().sourceWakeObserved);
+      assert.equal(f.job().sourceWakeAttempt.count, 3);
+    } else {
+      await until(() => f.job().reason === 'resume_delivery_unresolved');
+    }
+    await sleep(2 * timing.unavailablePollMs);
+    assert.equal(writes, retried ? 1 : 0);
+  });
+});
+
+test('an accepted ticket survives temporary 404 and wrong IDs, then records definite source archival', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  let reads = 0;
+  let writes = 0;
+  let readSource = () => ({ id: owned, state: { runState: running } });
+  f.start({
+    getConversation: async () => { reads++; return readSource(); },
+    sendCompact: async () => { writes++; return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  const { ticket } = f.job();
+  readSource = () => { throw rpc(404); };
+  await until(() => f.job().reason === 'waiting_for_host');
+  const beforeMismatch = reads;
+  readSource = () => ({ id: 'foreign-conversation', annotations: { archived: true } });
+  await until(() => reads >= beforeMismatch + 2);
+  assert.equal(f.job().ticket, ticket);
+  assert.equal(f.job().finishedAtMs, undefined);
+  readSource = () => ({ id: owned, state: { runState: running } });
+  await until(() => f.job().reason === 'waiting_for_idle');
+  readSource = () => ({ id: owned, state: { runState: idle }, annotations: { archived: true } });
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'cancelled');
+  assert.equal(f.job().reason, 'source_archived');
+  assert.equal(f.job().nextCheckAtMs, null);
+  assert.equal(writes, 0);
+  assert.match(await f.status(owned), /原会话已归档/);
+});
+
+test('an empty queue makes no host reads and a native cancellation stops polling even during 404', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  let reads = 0;
+  let missing = false;
+  const dependencies = { getConversation: async () => {
+    reads++;
+    if (missing) throw rpc(404);
+    return { id: owned, state: { runState: running } };
+  } };
+  const worker = f.start(dependencies);
+  await sleep(2 * timing.unavailablePollMs);
+  assert.equal(reads, 0);
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  missing = true;
+  await until(() => f.job().reason === 'waiting_for_host');
+  f.add(owned, { source: 'SYSTEM', type: 'TURN_ABORTED', status: 'DONE' });
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'cancelled');
+  assert.equal(f.job().reason, 'turn_aborted');
+  assert.equal(f.job().nextCheckAtMs, null);
+  const readsAtEnd = reads;
+  await worker.close();
+  f.start(dependencies);
+  await sleep(2 * timing.unavailablePollMs);
+  assert.equal(reads, readsAtEnd);
 });
 
 test('integrated handover creates one successor after a natively rejected source user step', async t => {
