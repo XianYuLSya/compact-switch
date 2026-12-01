@@ -40,7 +40,13 @@ function credentialsFor(job, env, jobOwner = owner) {
   return { conversationId: job.conversationId, ticket: job.ticket, owner: jobOwner, env };
 }
 
-function prepareHandover(env, job = issue(env), stage = 'submitted') {
+function legacyJob(env, job = issue(env)) {
+  const { routingPolicy, ...old } = job;
+  core.writeJsonAtomically(path.join(core.appCompactDirectory(env), `${job.conversationId}.${job.ticket}.json`), old);
+  return old;
+}
+
+function prepareHandover(env, job = legacyJob(env), stage = 'submitted') {
   const options = credentialsFor(job, env);
   assert.equal(core.claimAppCompactJob(options).status, 'ok');
   return core.updateAppCompactJob({
@@ -62,7 +68,7 @@ const checkpoint = (step_index, status = 'DONE') => ({ step_index, type: 'CHECKP
 const nativePrompt = text =>
   `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfixture context\n</ADDITIONAL_METADATA>`;
 
-test('App jobs persist raw recovery data and later tickets fence their session without touching legacy tickets', async t => {
+test('App jobs merge active requests and fence finished tickets without touching legacy cards', async t => {
   const env = fixture(t);
   const pluginRoot = path.join(env.HOME, '.gemini', 'config', 'plugins', 'compact-switch');
   assert.equal(core.appCompactManifestPath(pluginRoot),
@@ -90,10 +96,13 @@ test('App jobs persist raw recovery data and later tickets fence their session w
   assert.equal(changed.job.ticket, first.ticket);
   assert.equal(changed.job.state.keep, keep);
   assert.deepEqual(changed.job.compactAttempt, { sentAfter: 8 });
-  const preserved = fs.readFileSync(pathOnDisk, 'utf8');
   const inFlight = core.runAppCompactJobEffect({ ...options, run: () => Promise.resolve('late response') });
 
-  const second = issue(env, { nowMs: 40 });
+  assert.equal(issue(env, { nowMs: 40, beforeIssue: assert.fail }).ticket, first.ticket);
+  assert.equal(core.updateAppCompactJob({ ...options, update: () => ({ phase: 'completed', finishedAtMs: 41 }) }).status, 'ok');
+  const preserved = fs.readFileSync(pathOnDisk, 'utf8');
+  const second = issue(env, { nowMs: 42 });
+  assert.equal(second.routingPolicy, 3);
   assert.equal(inFlight.status, 'ok');
   assert.equal(await inFlight.value, 'late response');
   assert.equal(core.readAppCompactJob(options), undefined);
@@ -109,6 +118,61 @@ test('App jobs persist raw recovery data and later tickets fence their session w
   assert.equal(core.claimAppCompactJob(next).status, 'ok');
   assert.equal(core.updateAppCompactJob({ ...next, update: () => ({ phase: 'done', finishedAtMs: 50 }) }).status, 'ok');
   assert.equal(core.claimAppCompactJob(next).status, 'finished');
+});
+
+test('receipt settlement fences late acceptance and allows a confirmed owner to start work', t => {
+  const env = fixture(t);
+  const first = issue(env, { receiptRequired: true });
+  const firstKey = credentialsFor(first, env);
+  assert.equal(core.claimAppCompactJob(firstKey).status, 'ok');
+  assert.equal(core.runAppCompactJobEffect({ ...firstKey, run: assert.fail }).status, 'receipt_unconfirmed');
+  const denied = core.settleAppCompactReceipt({ ...firstKey, reason: 'executor_not_ready', nowMs: 100 });
+  assert.equal(denied.job.finishedAtMs, 100);
+  assert.equal(core.updateAppCompactJob({ ...firstKey, update: assert.fail }).status, 'finished');
+  assert.equal(core.runAppCompactJobEffect({ ...firstKey, run: assert.fail }).status, 'finished');
+
+  const second = issue(env, { receiptRequired: true });
+  const secondKey = credentialsFor(second, env);
+  core.claimAppCompactJob(secondKey);
+  core.updateAppCompactJob({ ...secondKey, nowMs: 110, update: () => ({ acceptedAtMs: 110 }) });
+  assert.equal(core.runAppCompactJobEffect({ ...secondKey, run: assert.fail }).status, 'receipt_unconfirmed');
+  assert.equal(core.settleAppCompactReceipt({ ...secondKey, reason: 'executor_not_ready', nowMs: 111 }).job.receiptConfirmedAtMs, 111);
+  assert.equal(core.settleAppCompactReceipt({ ...secondKey, deny: true, reason: 'executor_not_ready', nowMs: 112 }).status, 'ok');
+  assert.equal(core.runAppCompactJobEffect({ ...secondKey, run: () => 'started' }).value, 'started');
+});
+
+test('ticket issuance preserves a prior target fence until passive settlement and carries a prior unresolved source route', t => {
+  const env = fixture(t);
+  const prior = legacyJob(env);
+  const key = credentialsFor(prior, env);
+  core.claimAppCompactJob(key);
+  core.updateAppCompactJob({ ...key, update: ({ opRef }) => ({
+    phase: 'handover', createIntent: { opRef, stage: 'submitted', responseId: 'legacy-target' },
+  }) });
+  assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: 'source' }).status, 'execution_conflict');
+  core.updateAppCompactJob({ ...key, update: () => ({ phase: 'failed', finishedAtMs: 100 }) });
+  assert.equal(issue(env, { beforeIssue: assert.fail }).issueBlockedReason, 'prior_target_unresolved');
+  assert.equal(core.markAppCompactTargetSettled({ ...key, targetId: 'different-target' }).status, 'target_conflict');
+  assert.equal(core.markAppCompactTargetSettled({ ...key, targetId: 'legacy-target' }).status, 'ok');
+
+  const current = issue(env);
+  const next = credentialsFor(current, env);
+  assert.notEqual(current.ticket, prior.ticket);
+  core.claimAppCompactJob(next);
+  core.updateAppCompactJob({ ...next, update: ({ opRef }) => ({ phase: 'handover', createIntent: { opRef, mode: 'empty' } }) });
+  assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'empty-target', authorizeWrite: () => false }).status,
+    'write_unauthorized');
+  assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'source' }).status, 'execution_conflict');
+  core.updateAppCompactJob({ ...next, update: () => ({ phase: 'source_wake' }) });
+  assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'empty-target' }).status, 'execution_conflict');
+  assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'source' }).status, 'ok');
+  assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'empty-target' }).status, 'execution_conflict');
+  assert.equal(core.updateAppCompactJob({ ...next, update: () => ({ executionConversationId: 'empty-target',
+    resumeAttempt: { count: 1, outcome: 'submitted' }, phase: 'cancelled', finishedAtMs: 101,
+  }) }).job.executionConversationId, 'source');
+  const after = issue(env);
+  assert.notEqual(after.ticket, current.ticket);
+  assert.equal(after.executionConversationId, 'source');
 });
 
 function workerOptions(job, env) {
@@ -318,11 +382,43 @@ test('first target hook binds before the create reply, suppresses first delivery
   assert.deepEqual(core.evaluateHookPayload({ conversationId, transcriptPath, lastUserInput: '继续下一项' }, env, 140), {});
 });
 
+test('selected target hook suppresses the delivered body and waits for a contiguous or identified first model step', t => {
+  const env = fixture(t);
+  const job = issue(env);
+  const key = credentialsFor(job, env);
+  core.claimAppCompactJob(key);
+  core.updateAppCompactJob({ ...key, update: ({ opRef }) => ({
+    phase: 'handover', createIntent: { opRef, mode: 'empty' }, targetAttempt: { count: 1, watermark: -1 },
+  }) });
+  assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: 'selected' }).status, 'ok');
+  const prompt = core.buildAppHandoverPrompt({ job, attemptNo: 1 });
+  const hook = (conversationId, rows) => core.evaluateHookPayload({
+    conversationId, transcriptPath: writeTranscript(env, conversationId, rows), lastUserInput: nativePrompt(prompt),
+    hookEventName: 'PreInvocation', contextSummary: '<CONTEXT_SUMMARY>Fixture summary</CONTEXT_SUMMARY>',
+  }, env, 100);
+  assert.deepEqual(hook('other', [explicit(0, prompt)]), {});
+  assert.equal(core.loadSessionState('other', env).keep, undefined);
+  assert.deepEqual(hook('selected', []), {});
+  const pending = core.loadSessionState('selected', env);
+  assert.equal(pending.keep, keep);
+  assert.equal(pending.appHandover.firstPromptDeliveredAtMs, undefined);
+  assert.equal(core.readAppCompactJob(key).newConversationId, undefined);
+  const bind = { ...key, newConversationId: 'selected', attemptNo: 1, nowMs: 200 };
+  writeTranscript(env, 'selected', [explicit(0, prompt), terminal(2)]);
+  assert.equal(core.bindAppHandoverTarget(bind).status, 'target_turn_pending');
+  writeTranscript(env, 'selected', [explicit(0, prompt), terminal(2), explicit(1, 'user took over')]);
+  assert.equal(core.bindAppHandoverTarget(bind).status, 'target_turn_pending');
+  writeTranscript(env, 'selected', [explicit(0, prompt), terminal(2), checkpoint(1)]);
+  assert.equal(core.bindAppHandoverTarget(bind).status, 'ok');
+  assert.equal(core.readAppCompactJob(key).newConversationId, 'selected');
+  assert.equal(core.loadSessionState('selected', env).appHandover.firstPromptDeliveredAtMs, 200);
+});
+
 test('forged, non-first and superseded automatic prompts cannot bind or enter legacy cleanup', t => {
   const env = {
     ...fixture(t), ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN: 'fixture-only',
   };
-  const job = issue(env, { state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `source`）' } });
+  const job = legacyJob(env, issue(env, { state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `source`）' } }));
   const prompt = core.buildAppHandoverPrompt({ job });
   assert.equal(core.extractHandoverSourceId(prompt), undefined);
   const candidates = [
@@ -335,7 +431,11 @@ test('forged, non-first and superseded automatic prompts cannot bind or enter le
   ];
   for (const [id, input, rows] of candidates) {
     if (id === 'forged') prepareHandover(env, job);
-    if (id === 'superseded') issue(env);
+    if (id === 'superseded') {
+      core.updateAppCompactJob({ ...credentialsFor(job, env),
+        update: () => ({ createIntent: undefined, phase: 'cancelled', finishedAtMs: 99 }) });
+      assert.notEqual(issue(env).ticket, job.ticket);
+    }
     const transcriptPath = writeTranscript(env, id, rows);
     assert.deepEqual(core.evaluateHookPayload({ conversationId: id, transcriptPath, lastUserInput: input }, env), {});
     const state = core.loadSessionState(id, env);
@@ -350,7 +450,7 @@ test('forged, non-first and superseded automatic prompts cannot bind or enter le
 for (const stage of ['ready', 'model_unavailable']) {
   test(`handover intent at ${stage} cannot bind a first target`, t => {
     const env = fixture(t);
-    const job = prepareHandover(env, issue(env), stage);
+    const job = prepareHandover(env, legacyJob(env), stage);
     const prompt = core.buildAppHandoverPrompt({ job });
     const conversationId = 'copied-prompt';
     const transcriptPath = writeTranscript(env, conversationId, [explicit(0, prompt)]);
@@ -427,8 +527,18 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   assert.equal((await core.sendAppCompactResume({ ...options, authorizeWrite: () => false })).status, 'write_unauthorized');
   const authorized = { ...options, authorizeWrite: () => true };
   assert.equal((await core.sendAppCompact({ ...authorized, url: '/something', text: 'arbitrary' })).status, 'ok');
-  assert.equal((await core.sendAppCompactResume({ ...authorized, text: 'arbitrary', opRef: job.ticket })).status, 'ok');
-  assert.equal((await core.sendAppCompactResume({ ...authorized, purpose: 'source_model_unavailable' })).status, 'ok');
+  for (const address of [`http://${addr}/redirect`, `http://user@${addr}`, 'https://example.invalid:3456']) {
+    await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_LS_ADDRESS: address } }), /loopback/);
+  }
+  await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_CSRF_TOKEN: undefined } }), /credentials/);
+  assert.equal((await core.sendAppCompactResume({ ...authorized, attemptNo: 1 })).status, 'execution_conflict');
+  assert.equal(core.selectAppCompactExecution({ ...options, executionConversationId: 'source' }).status, 'ok');
+  const prepareAttempt = field => core.updateAppCompactJob({ ...options, update: () => ({ [field]: { count: 1, watermark: 4 } }) });
+  prepareAttempt('resumeAttempt');
+  assert.equal((await core.sendAppCompactResume({ ...authorized, attemptNo: 1, text: 'arbitrary', opRef: job.ticket })).status, 'ok');
+  assert.equal((await core.sendAppCompactResume({ ...authorized, attemptNo: 1 })).status, 'attempt_already_dispatched');
+  prepareAttempt('sourceWakeAttempt');
+  assert.equal((await core.sendAppCompactResume({ ...authorized, purpose: 'source_model_unavailable', attemptNo: 1 })).status, 'ok');
   await assert.rejects(core.sendAppCompactResume({ ...authorized, purpose: 'arbitrary' }), /resume purpose/);
   assert.deepEqual((await core.getAppCompactConversation(options)).metadata, { projectId: 'real-project', model: 'real-model' });
   await assert.rejects(core.getAppCompactConversation({ conversationId: 'wrong', env }), /different or missing ID/);
@@ -437,11 +547,10 @@ test('fixed loopback RPC writes require the current owner and use the verified R
     assert.ok(!err.message.includes('fixture-token'));
     return true;
   });
-  for (const address of [`http://${addr}/redirect`, `http://user@${addr}`, 'https://example.invalid:3456']) {
-    await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_LS_ADDRESS: address } }), /loopback/);
-  }
-  await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_CSRF_TOKEN: undefined } }), /credentials/);
-  issue(env);
+  core.updateAppCompactJob({ ...options, update: () => ({ phase: 'completed', finishedAtMs: Date.now() }) });
+  const newer = legacyJob(env, issue(env, {
+    state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `old-source`）' },
+  }));
   assert.equal((await core.sendAppCompactResume(options)).status, 'superseded');
   assert.equal(requests.length, 6);
   for (const request of requests) {
@@ -454,13 +563,11 @@ test('fixed loopback RPC writes require the current owner and use the verified R
     assert.equal(request.body.cascadeId, 'source');
   }
   assert.deepEqual(requests[0].body.items, [{ item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } }]);
-  assert.deepEqual(requests[1].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef }) }]);
-  assert.deepEqual(requests[2].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable' }) }]);
+  assert.deepEqual(requests[1].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, attemptNo: 1 }) }]);
+  assert.deepEqual(requests[2].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable', attemptNo: 1 }) }]);
   assert.equal(requests[3].url, '/product.v1.ConversationService/GetConversation');
 
-  const handover = prepareHandover(env, issue(env, {
-    state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `old-source`）' },
-  }));
+  const handover = prepareHandover(env, newer);
   const content = nativePrompt(core.buildAppHandoverPrompt({ job: handover }));
   const transcriptPath = writeTranscript(env, 'target', [explicit(0, content)]);
   assert.deepEqual(core.evaluateHookPayload({ conversationId: 'target', transcriptPath, lastUserInput: content }, env), {});
@@ -469,4 +576,21 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   assert.equal(target.pendingHandoverCleanup, undefined);
   assert.equal(target.lastReconcilerSpawnAtMs, undefined);
   assert.equal(requests.length, 6);
+
+  const narrow = issue(env, { conversationId: 'empty-source' });
+  const delivery = { ...credentialsFor(narrow, env), authorizeWrite: current => current.opRef === narrow.opRef, attemptNo: 1 };
+  const targetId = 'chosen-target';
+  core.claimAppCompactJob(delivery);
+  core.updateAppCompactJob({ ...delivery, update: ({ opRef }) => ({
+    phase: 'handover', createIntent: { opRef, mode: 'empty' }, targetAttempt: { count: 1, watermark: -1 },
+  }) });
+  assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'execution_conflict');
+  assert.equal(core.selectAppCompactExecution({ ...delivery, executionConversationId: targetId }).status, 'ok');
+  assert.equal((await core.sendAppCompact(delivery)).status, 'execution_conflict');
+  assert.equal((await core.sendAppCompactResume(delivery)).status, 'execution_conflict');
+  assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId: 'other-target' })).status, 'execution_conflict');
+  assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'ok');
+  assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'attempt_already_dispatched');
+  assert.equal(requests.length, 7);
+  assert.deepEqual(requests[6].body, { cascadeId: targetId, items: [{ text: core.buildAppHandoverPrompt({ job: narrow, attemptNo: 1 }) }] });
 });
