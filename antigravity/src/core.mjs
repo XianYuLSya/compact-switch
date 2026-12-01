@@ -667,7 +667,7 @@ export function readAppCompactJob({ conversationId, ticket, env = process.env })
 
 const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'keep', 'keepUpdatedAt', 'role', 'board'];
 
-function legacyAppTargetMayHaveTask(job) {
+export function legacyAppTargetMayHaveTask(job) {
   if (job.routingPolicy === 3 || job.createIntent?.mode === 'empty') return false;
   const intent = job.createIntent;
   return Boolean(job.newConversationId || intent?.responseId || intent?.stage === 'submitted' ||
@@ -857,7 +857,7 @@ export function selectAppCompactExecution({ conversationId, ticket, owner, execu
     const atSource = executionConversationId === conversationId;
     if (!isAppConversationId(executionConversationId) || legacyAppTargetMayHaveTask(job) ||
       (job.executionConversationId && job.executionConversationId !== executionConversationId) ||
-      (atSource ? (emptyCreate && job.phase !== 'source_wake') :
+      (atSource ? (job.phase === 'handover' || (emptyCreate && job.phase !== 'source_wake')) :
         (job.phase === 'source_wake' || appSourceMayHaveTask(job) || !emptyCreate || job.createIntent.opRef !== job.opRef))) {
       return { status: 'execution_conflict', job };
     }
@@ -2379,6 +2379,12 @@ export function buildAppHandoverPrompt({ job, attemptNo }) {
   ].join('\n\n');
 }
 
+export function normalizeAppCompactModel(model) {
+  if (typeof model !== 'string') return undefined;
+  const id = model.trim();
+  return id === 'flash_lite' ? 'gemini-3.5-flash-lite' : id || undefined;
+}
+
 function isNarrowAppHandover(job) {
   return job.routingPolicy === 3 || job.createIntent?.mode === 'empty';
 }
@@ -2433,9 +2439,15 @@ function registerAppHandoverTarget({ conversationId, ticket, owner, newConversat
               native.steps.every(row => !row.isTurnInput || appTargetAttemptMatches(job, row))));
         const deliveredHere = input && readAppCompactTurn(native, input).latest;
         if (!deliveredHere && !(hook.trusted && beforeInput)) return { status: 'intent_mismatch', job };
-      } else if (!input || input.status !== 'DONE' || !readAppCompactTurn(native, input).steps.some(step =>
-        step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' && ['RUNNING', 'DONE'].includes(step.status))) {
-        return { status: 'target_turn_pending', job };
+      } else {
+        if (input?.status !== 'DONE') return { status: 'target_turn_pending', job };
+        const planner = readAppCompactTurn(native, input).steps.filter(step => step.type === 'PLANNER_RESPONSE' &&
+          step.source === 'MODEL' && ['RUNNING', 'DONE'].includes(step.status));
+        if (planner.length === 0) return { status: 'target_turn_pending', job };
+        const expected = normalizeAppCompactModel(job.createIntent.sourceModel);
+        const models = planner.map(step => normalizeAppCompactModel(step.model)).filter(Boolean);
+        if (!expected || !models.length) return { status: 'target_model_unconfirmed', job };
+        if (models.some(model => model !== expected)) return { status: 'target_model_mismatch', job };
       }
     } else if (!narrow && !job.newConversationId && job.createIntent.stage !== 'submitted') {
       return { status: 'intent_mismatch' };
@@ -2493,8 +2505,8 @@ function inspectAppHandoverHook({ conversationId, state, lastInput, transcript, 
 
   const native = readAppCompactTranscript({ conversationId, env });
   const first = native.steps.find(step => step.isTurnInput);
-  const trustedHook = nativeHookId === conversationId &&
-    (!transcriptPath || path.resolve(transcriptPath) === appTranscriptPath(conversationId, env).file);
+  const trustedHook = nativeHookId === conversationId && (!transcriptPath ||
+    (typeof transcriptPath === 'string' && path.relative(appTranscriptPath(conversationId, env).file, transcriptPath) === ''));
   const callback = automaticInput && parseAppHandoverHeader(input);
   if (callback?.attemptNo !== undefined) {
     const job = readAppCompactJob({ conversationId: callback.sourceConversationId, env });
@@ -3259,8 +3271,10 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
     if (target && (targetId === conversationId || job.createIntent?.mode !== 'empty' || job.createIntent.opRef !== job.opRef)) {
       return { status: 'execution_conflict' };
     }
-    if (target ? job.phase === 'source_wake' : !compact && job.createIntent?.mode === 'empty' &&
-      (kind !== 'source_model_unavailable' || job.phase !== 'source_wake')) return { status: 'execution_conflict' };
+    if (target ? job.phase === 'source_wake' : !compact && (job.phase === 'handover' ||
+      (job.createIntent?.mode === 'empty' && (kind !== 'source_model_unavailable' || job.phase !== 'source_wake')))) {
+      return { status: 'execution_conflict' };
+    }
     if (!compact && (job.routingPolicy === 3 || target || attemptNo !== undefined)) {
       const attempt = target ? job.targetAttempt : kind === 'resume' ? job.resumeAttempt : job.sourceWakeAttempt;
       if (!validAppAttemptNo(attemptNo) || attempt?.count !== attemptNo) return { status: 'attempt_mismatch' };

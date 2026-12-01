@@ -173,6 +173,24 @@ test('ticket issuance preserves a prior target fence until passive settlement an
   const after = issue(env);
   assert.notEqual(after.ticket, current.ticket);
   assert.equal(after.executionConversationId, 'source');
+
+  for (const outcome of ['rejected', 'unknown']) {
+    const conversationId = `source-${outcome}`;
+    const targetJob = issue(env, { conversationId });
+    const targetKey = credentialsFor(targetJob, env);
+    core.claimAppCompactJob(targetKey);
+    core.updateAppCompactJob({ ...targetKey, update: ({ opRef }) => ({
+      phase: 'handover', createIntent: { opRef, mode: 'empty' },
+    }) });
+    assert.equal(core.selectAppCompactExecution({ ...targetKey, executionConversationId: 'selected' }).status, 'ok');
+    core.updateAppCompactJob({ ...targetKey, update: () => ({
+      phase: 'failed', finishedAtMs: 102,
+      targetAttempt: { count: 2, attempts: [{ count: 1, outcome: 'rejected' }, { count: 2, outcome }] },
+    }) });
+    const retry = issue(env, { conversationId });
+    assert.equal(retry.issueBlockedReason, outcome === 'unknown' ? 'prior_target_unresolved' : undefined);
+    assert.equal(retry.ticket === targetJob.ticket, outcome === 'unknown');
+  }
 });
 
 function workerOptions(job, env) {
@@ -271,7 +289,9 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
   writeTranscript(env, 'source', [explicit(1000, 'CLI 会话')], 'antigravity-cli');
   writeTranscript(env, 'other', [explicit(1000, '别的 App 会话')]);
   const options = { conversationId: 'source', afterStepIndex: 4, env };
-  assert.equal(core.readAppCompactTranscript(options).exists, false);
+  const absent = core.readAppCompactTranscript(options);
+  assert.equal(absent.exists, false);
+  assert.equal(absent.missing, true);
   const ref = 'a'.repeat(32);
   const resume = core.appCompactResumeText({ opRef: ref });
   const file = writeTranscript(env, 'source', [
@@ -302,6 +322,7 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
   fs.appendFileSync(file, JSON.stringify({ ...explicit(12, '错误会话'), conversationId: 'other' }) + '\n{"step_index":');
   const partial = core.readAppCompactTranscript({ ...options, afterStepIndex: 11 });
   assert.equal(partial.complete, false);
+  assert.equal(partial.missing, undefined);
   assert.deepEqual(partial.steps, []);
   assert.throws(() => core.readAppCompactTranscript({ conversationId: '../source', env }), /Invalid App/);
 });
@@ -388,7 +409,8 @@ test('selected target hook suppresses the delivered body and waits for a contigu
   const key = credentialsFor(job, env);
   core.claimAppCompactJob(key);
   core.updateAppCompactJob({ ...key, update: ({ opRef }) => ({
-    phase: 'handover', createIntent: { opRef, mode: 'empty' }, targetAttempt: { count: 1, watermark: -1 },
+    phase: 'handover', createIntent: { opRef, mode: 'empty', sourceModel: 'gemini-3.5-flash-lite' },
+    targetAttempt: { count: 1, watermark: -1 },
   }) });
   assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: 'selected' }).status, 'ok');
   const prompt = core.buildAppHandoverPrompt({ job, attemptNo: 1 });
@@ -409,6 +431,10 @@ test('selected target hook suppresses the delivered body and waits for a contigu
   writeTranscript(env, 'selected', [explicit(0, prompt), terminal(2), explicit(1, 'user took over')]);
   assert.equal(core.bindAppHandoverTarget(bind).status, 'target_turn_pending');
   writeTranscript(env, 'selected', [explicit(0, prompt), terminal(2), checkpoint(1)]);
+  assert.equal(core.bindAppHandoverTarget(bind).status, 'target_model_unconfirmed');
+  writeTranscript(env, 'selected', [explicit(0, prompt), { ...terminal(2), model: 'another-model' }, checkpoint(1)]);
+  assert.equal(core.bindAppHandoverTarget(bind).status, 'target_model_mismatch');
+  writeTranscript(env, 'selected', [explicit(0, prompt), { ...terminal(2), model: 'flash_lite' }, checkpoint(1)]);
   assert.equal(core.bindAppHandoverTarget(bind).status, 'ok');
   assert.equal(core.readAppCompactJob(key).newConversationId, 'selected');
   assert.equal(core.loadSessionState('selected', env).appHandover.firstPromptDeliveredAtMs, 200);
