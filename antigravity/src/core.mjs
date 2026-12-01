@@ -777,8 +777,9 @@ function canAttributeAppResumeStopByText(job, transcript, input, wake) {
   const attempt = wake ? job.sourceWakeAttempt : job.resumeAttempt;
   // Older retry policies could send again before the prior attempt had
   // settled. A unique row in the current snapshot does not rule that out.
-  if (attempt?.count > 1 && attempt.deliveryPolicy !== 1) return false;
-  return input.stepIndex > (attempt?.watermark ?? -1) || ['not_sent', 'rejected'].includes(attempt?.outcome);
+  if (attempt?.count > 1 && attempt.deliveryPolicy !== 2) return false;
+  return input.stepIndex > (attempt?.watermark ?? -1) || attempt?.outcome === 'not_sent' ||
+    (attempt?.deliveryPolicy === 2 && attempt.outcome === 'rejected');
 }
 
 export function appCompactStopOutcome(job, transcript, input, wake = false) {
@@ -2867,25 +2868,59 @@ export function postConversationService(method, body, env = process.env) {
   return postAntigravityRpc(CONVERSATION_SERVICE, method, body, env);
 }
 
+export function postAppConversationService(method, body, env = process.env) {
+  return postAntigravityRpc(CONVERSATION_SERVICE, method, body, env, true);
+}
+
+export function appRpcDelivery(error) {
+  if (error?.appDelivery) return error.appDelivery;
+  if ((!error?.syscall || error.syscall === 'connect') &&
+    ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error?.code)) {
+    return { outcome: 'not_sent' };
+  }
+  return { outcome: 'unknown' };
+}
+
+function appRpcRejection(method, status, text) {
+  let body;
+  try { body = JSON.parse(text); } catch { body = { message: text }; }
+  const message = typeof body?.message === 'string' ? body.message.trim() : '';
+  if (/\b(?:unconfirmed|unknown delivery|delivery unknown)\b/i.test(message)) return;
+
+  // A write may already be queued when an intermediary returns an HTTP error.
+  // Only these host errors identify a rejection before the requested effect.
+  let reason;
+  if ((status === 401 && body?.code === 'unauthenticated') ||
+    (status === 403 && body?.code === 'permission_denied')) reason = 'permission_denied';
+  if (status === 429 && (body?.code === 'resource_exhausted' ||
+    /^(?:too many requests|rate limit exceeded)[.!]?$/i.test(message))) reason = 'rate_limited';
+  if (method === 'CreateConversation' && status === 400 &&
+    /\b(?:(?:unknown|invalid|unsupported|unavailable|unrecognized|disabled) model\b|model\b[^\r\n]{0,100}\b(?:not found|not supported|not available|unavailable|unsupported|invalid|disabled)\b)/i.test(message)) {
+    reason = 'model_rejected';
+  }
+  if (!reason && [400, 422].includes(status) && body?.code === 'invalid_argument') reason = 'request_rejected';
+  return reason && { outcome: 'rejected', reason };
+}
+
 function postAntigravityRpc(service, method, body, env, app = false) {
   const label = `${service.split('.').at(-1)}/${method}`;
   return new Promise((resolve, reject) => {
     const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
     const csrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
     if (!addr || !csrf) {
-      reject(
-        new Error(
-          app ? 'Antigravity language-service credentials are missing from this process environment' :
-            'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `compact-switch handover` via run_command, or use mode="compact" to auto-trigger `/compact` in-place.'
-        )
-      );
+      const error = new Error(app ? 'Antigravity language-service credentials are missing from this process environment' :
+        'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `compact-switch handover` via run_command, or use mode="compact" to auto-trigger `/compact` in-place.');
+      if (app) error.appDelivery = { outcome: 'not_sent' };
+      reject(error);
       return;
     }
     let endpoint;
     try {
       endpoint = parseLoopbackLsAddress(addr, { originOnly: app });
     } catch (err) {
-      reject(app ? new Error('Invalid Antigravity loopback language-service origin') : err);
+      reject(app ? Object.assign(new Error('Invalid Antigravity loopback language-service origin'), {
+        appDelivery: { outcome: 'not_sent' },
+      }) : err);
       return;
     }
     const payload = JSON.stringify(body);
@@ -2913,6 +2948,7 @@ function postAntigravityRpc(service, method, body, env, app = false) {
           if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
             const err = new Error(`${label} HTTP ${res.statusCode}${app ? '' : `: ${text}`}`);
             err.statusCode = res.statusCode;
+            if (app) err.appDelivery = appRpcRejection(method, res.statusCode, text);
             reject(err);
             return;
           }
@@ -2925,7 +2961,7 @@ function postAntigravityRpc(service, method, body, env, app = false) {
       }
     );
     req.setTimeout(8000, () => {
-      req.destroy(new Error(`${label} timeout`));
+      req.destroy(Object.assign(new Error(`${label} timeout`), { code: 'ETIMEDOUT' }));
     });
     req.once('error', reject);
     req.end(payload);
@@ -2934,7 +2970,7 @@ function postAntigravityRpc(service, method, body, env, app = false) {
 
 export async function getAppCompactConversation({ conversationId, env = process.env }) {
   if (!isAppConversationId(conversationId)) throw new TypeError('Invalid App conversation ID');
-  const result = await postAntigravityRpc(CONVERSATION_SERVICE, 'GetConversation', { conversationId }, env, true);
+  const result = await postAppConversationService('GetConversation', { conversationId }, env);
   const conversation = result?.conversation ?? result;
   if (conversation?.id !== conversationId) throw new Error('App GetConversation returned a different or missing ID');
   return conversation;

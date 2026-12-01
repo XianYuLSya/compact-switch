@@ -324,7 +324,7 @@ test('an existing delegated wake is observed without repeating its write', { tim
 
 test('source marking retries a known failure and only appends its marker once', { timeout: 10000 }, async t => {
   const f = await fixture(t);
-  f.handlers.UpdateConversation = (_body, response) => f.reply(response, {}, 503);
+  f.handlers.UpdateConversation = (_body, response) => f.reply(response, { code: 'resource_exhausted' }, 429);
   assert.equal((await f.run()).status, 'waiting');
   assert.equal(f.readJob().newConversationId, targetId);
   delete f.handlers.UpdateConversation;
@@ -344,25 +344,30 @@ test('a source title edited after a failed mark is preserved on retry', { timeou
   assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
 });
 
-test('a lost mark response that already changed the source title does not send another write', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.UpdateConversation = (body, response) => {
-    Object.assign(f.source.annotations, body.annotations);
-    response.destroy();
-  };
-  assert.equal((await f.run()).status, 'waiting');
-  assert.equal(f.readJob().newConversationId, targetId);
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+test('an uncertain source mark reconciles the late title without sending another write', { timeout: 10000 }, async t => {
+  for (const reply of [(f, response) => f.reply(response, {}, 503), (_f, response) => response.destroy()]) {
+    const f = await fixture(t);
+    let annotations;
+    f.handlers.UpdateConversation = (body, response) => {
+      annotations = body.annotations;
+      reply(f, response);
+    };
+    assert.equal((await f.run()).reason, 'source_title_pending');
+    assert.equal((await f.run()).reason, 'source_title_pending');
+    assert.equal(f.readJob().newConversationId, targetId);
+    Object.assign(f.source.annotations, annotations);
+    assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
+    assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+  }
 });
 
 test('a rejected write never switches selectors or sends a fallback on authentication failure or an unrelated 400', { timeout: 10000 }, async t => {
-  for (const [code, message, reason] of [[403, 'Unsupported model', 'permission_denied'], [400, 'Malformed request', 'creation_unconfirmed']]) {
+  for (const [code, message] of [[403, 'Unsupported model'], [400, 'Malformed request']]) {
     await t.test(String(code), async t => {
       const f = await fixture(t);
       f.handlers.CreateConversation = (_body, response) => f.reply(response, { message }, code);
-      assert.equal((await f.run()).reason, reason);
-      assert.equal((await f.run()).reason, reason);
+      assert.equal((await f.run()).reason, 'creation_unconfirmed');
+      assert.equal((await f.run()).reason, 'creation_unconfirmed');
       assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
     });
   }
@@ -372,7 +377,9 @@ test('a new authorized worker can recover a creation rejected by the old authori
   for (const code of [401, 403]) {
     await t.test(String(code), async t => {
       const f = await fixture(t, { claim: false });
-      f.handlers.CreateConversation = (_body, response) => f.reply(response, {}, code);
+      f.handlers.CreateConversation = (_body, response) => f.reply(response, {
+        code: code === 401 ? 'unauthenticated' : 'permission_denied',
+      }, code);
       const old = await runInExitingWorker(f);
       assert.deepEqual(old.map(result => result.reason), ['permission_denied', 'permission_denied']);
       assert.equal(f.readJob().createIntent.rejectedBy, 'first-process');
@@ -400,6 +407,10 @@ test('a verified creation limit retries after backoff with the same ticket and m
   assert.equal((await f.run()).reason, 'creation_rate_limited');
   assert.equal(f.writes().length, 1);
   now += 1;
+  f.handlers.ListConversations = (_body, response) => f.reply(response, { nextPageToken: 'incomplete' });
+  assert.equal((await f.run()).reason, 'creation_unconfirmed');
+  assert.equal(f.writes().length, 1);
+  delete f.handlers.ListConversations;
   assert.equal((await f.run()).reason, 'creation_rate_limited');
   const second = f.readJob().createIntent;
   assert.ok(second.retryAtMs - now > first.rateLimitDelayMs);
@@ -519,7 +530,7 @@ test('the fallback rejects stale or contradictory exhaustion evidence for the sa
   const text = core.appCompactResumeText({ opRef: f.job.opRef });
   const observedAtMs = Date.now();
   const copies = [...f.sourceRows, input(6, text), input(7, text)];
-  update({ resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 4 } });
+  update({ resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 3 } });
   f.write(sourceId, copies);
   assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_resume_unconfirmed' });
 
@@ -543,14 +554,17 @@ test('the fallback rejects stale or contradictory exhaustion evidence for the sa
 test('a quiet source with no input still needs a definitive resume delivery failure', { timeout: 10000 }, async t => {
   const f = await fixture(t);
   const attempt = { count: 4, firstWatermark: 5, watermark: 5, purpose: 'resume' };
-  const update = outcome => core.updateAppCompactJob({ ...f.key, owner, update: () => ({
-    resumeAttempt: { ...attempt, outcome },
+  const update = (outcome, deliveryPolicy) => core.updateAppCompactJob({ ...f.key, owner, update: () => ({
+    resumeAttempt: { ...attempt, outcome, deliveryPolicy },
     resumeExhausted: { stepIndex: 5, observedAtMs: Date.now(), basis: 'not_delivered' },
   }) });
   update('unknown');
   assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
   assert.deepEqual(f.writes(), []);
-  update('rejected');
+  update('rejected', 1);
+  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
+  assert.deepEqual(f.writes(), []);
+  update('rejected', 2);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
   assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
 });

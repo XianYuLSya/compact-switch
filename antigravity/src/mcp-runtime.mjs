@@ -140,6 +140,7 @@ const appReasonLabel = {
   waiting_for_resume_input: '正在查证续跑消息',
   waiting_for_new_turn: '续跑消息已落盘，正在查证新一轮',
   resume_delivery_unconfirmed: '正在核对续跑投递结果',
+  compact_delivery_unresolved: '宿主未确认压缩投递，正在复查',
   resume_delivery_unresolved: '宿主未确认续跑投递，正在复查，尚不能安全重发或换窗',
   resume_turn_unresolved: '续跑已写入源会话，宿主未确认回合终态，正在复查',
   source_resume_unconfirmed: '正在复查源会话的续跑终态',

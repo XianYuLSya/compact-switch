@@ -83,11 +83,18 @@ function observeJob(job, transcript, runState) {
   return { checkpoint, otherInput, aborted, resumed, wakes };
 }
 
-function attemptOutcome(error) {
-  // These failures establish that the request did not reach the write RPC.
-  if (['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error?.code)) return 'not_sent';
-  if ([400, 422, 429].includes(error?.statusCode)) return 'rejected';
-  return 'unknown';
+function compactDeliverySettled(job, transcript) {
+  const attempt = job.compactAttempt;
+  if (!attempt) return false;
+  const inputs = transcript.explicitInputs.filter(step => step.text === '/compact' &&
+    step.stepIndex > attempt.firstWatermark &&
+    (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
+  const settled = step => /^(?:DONE|COMPLETED|SUCCESS|OK)$/.test(step.status) || failed.test(step.status);
+  if (attempt.count > 1 && attempt.deliveryPolicy !== 2 &&
+    !inputs.some(step => step.stepIndex <= attempt.watermark && settled(step))) return false;
+  const latest = inputs.filter(step => step.stepIndex > attempt.watermark);
+  if (latest.length) return latest.length === 1 && settled(latest[0]);
+  return attempt.outcome === 'not_sent' || (attempt.deliveryPolicy === 2 && attempt.outcome === 'rejected');
 }
 
 async function loadHandover(args) {
@@ -164,7 +171,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       count: (previous?.count ?? 0) + 1,
       firstWatermark: previous?.firstWatermark ?? watermark,
       watermark, sentAtMs, outcome: 'unknown',
-      ...(kind !== 'compactAttempt' ? { deliveryPolicy: 1 } : {}),
+      deliveryPolicy: 2,
       ...(purpose ? { purpose } : {}),
     };
     const interval = kind === 'compactAttempt' ? timing.compactWindowMs :
@@ -184,13 +191,14 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (result?.status !== 'ok') return;
       outcome = 'submitted';
     } catch (err) {
-      if (unauthorized(err)) {
+      const delivery = core.appRpcDelivery(err);
+      if (delivery.reason === 'permission_denied') {
         return wait(key, timing.unavailablePollMs, 'permission_denied', {
           [kind]: { ...attempt, outcome: 'rejected' }, permissionDeniedBy: owner.instanceId,
         });
       }
       if (err.statusCode === 404) return wait(key, timing.unavailablePollMs, 'waiting_for_host');
-      outcome = attemptOutcome(err);
+      outcome = delivery.outcome;
     }
     return wait(key, timing.pollMs, null, { [kind]: { ...attempt, outcome } });
   }
@@ -368,6 +376,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
 
     const { checkpoint } = observed;
     if (checkpoint && !job.createIntent && !job.resumeAttempt && ['waiting', 'compact', 'handover'].includes(job.phase)) {
+      if (!compactDeliverySettled(job, transcript)) {
+        return wait(key, timing.unavailablePollMs, 'compact_delivery_unresolved', { quiet: null });
+      }
       const r = patch(key, { phase: 'resume', checkpointStepIndex: checkpoint.stepIndex, quiet: null });
       if (r.status !== 'ok') return;
       job = r.job;
@@ -386,6 +397,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       const attempt = job.compactAttempt;
       if (!attempt) return send(key, job, 'compactAttempt', transcript.lastStepIndex);
       if (Date.now() < attempt.observeUntilMs) return wait(key, idleDelay, 'waiting_for_checkpoint', { quiet: null });
+      if (!compactDeliverySettled(job, transcript)) {
+        return wait(key, timing.unavailablePollMs, 'compact_delivery_unresolved', { quiet: null });
+      }
       if (!quietEnough(key, job, transcript, 'compact')) return timing.quietMs;
       if (attempt.count < 2) return send(key, job, 'compactAttempt', transcript.lastStepIndex);
       if (patch(key, { phase: 'handover', quiet: null }).status !== 'ok') return;
@@ -403,6 +417,11 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       return retryOrReconcile(key, job, 'sourceWakeAttempt', observed.wakes, transcript, idleDelay);
     }
     if (job.phase === 'handover' && canWrite(key)) {
+      const intent = job.createIntent;
+      if (!job.resumeAttempt && !job.newConversationId && !intent?.responseId && intent?.stage !== 'submitted' &&
+        !compactDeliverySettled(job, transcript)) {
+        return wait(key, timing.unavailablePollMs, 'compact_delivery_unresolved', { quiet: null });
+      }
       if (job.resumeAttempt && !resumeProofStillApplies(job, observed.resumed)) {
         // Legacy proofs based on elapsed time need a fresh positive decision.
         if (!job.createIntent) return retryOrReconcile(key, job, 'resumeAttempt', observed.resumed, transcript, idleDelay);
