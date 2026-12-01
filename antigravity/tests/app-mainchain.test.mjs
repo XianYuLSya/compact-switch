@@ -424,7 +424,12 @@ test('two proven compact misses call the frozen handover once; transient read fa
       if (readsFail) throw rpc(500);
       return { id: owned, state: { runState: idle } };
     },
-    sendCompact: async () => { sends++; readsFail = sends === 1; return { status: 'ok' }; },
+    sendCompact: async () => {
+      sends++;
+      f.user(owned, '/compact');
+      readsFail = sends === 1;
+      return { status: 'ok' };
+    },
     resumeInNewConversation: async ({ conversationId, ticket, state, evidence, env }) => {
       handovers++;
       assert.equal(conversationId, owned);
@@ -449,6 +454,105 @@ test('two proven compact misses call the frozen handover once; transient read fa
   assert.equal(sends, 2);
   assert.equal(handovers, 1);
   assert.equal(f.job().newConversationId, 'next-native');
+});
+
+test('the installed HTTP adapter reconciles delayed compact and resume writes', { timeout: 25000 }, async t => {
+  const json = (response, status, body) => response.writeHead(status, { 'content-type': 'application/json' })
+    .end(JSON.stringify(body));
+  const cases = [
+    { name: '429 Unconfirmed resume', kind: 'resume', fail: res => json(res, 429, { message: 'Unconfirmed' }) },
+    { name: '429 Unconfirmed compact', kind: 'compact', fail: res => json(res, 429, { message: 'Unconfirmed' }) },
+    { name: '503 compact', kind: 'compact', fail: res => json(res, 503, { code: 'unavailable' }) },
+    { name: '200 compact without native receipt', kind: 'compact', fail: res => json(res, 200, {}) },
+    { name: 'partial rejection response', kind: 'resume', fail: res => {
+      res.writeHead(429, { 'content-type': 'application/json', 'content-length': '200' });
+      res.write('{"code":"resource_exhausted"}', () => res.destroy());
+    } },
+    { name: 'socket timeout', kind: 'resume', fail: () => {} },
+  ];
+  for (const { name, kind, fail } of cases) await t.test(name, { timeout: 15000 }, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    const posts = { compact: 0, resume: 0 };
+    let modelStarts = 0;
+    let lateDelivery;
+    const server = http.createServer(async (req, res) => {
+      const parts = [];
+      for await (const chunk of req) parts.push(chunk);
+      const body = JSON.parse(Buffer.concat(parts));
+      if (req.url.endsWith('/GetConversation')) {
+        json(res, 200, { conversation: { id: owned, state: { runState: idle } } });
+        return;
+      }
+      const text = body.items[0].text;
+      const type = text ? 'resume' : 'compact';
+      posts[type]++;
+      const deliver = () => {
+        f.user(owned, text || '/compact');
+        if (text) {
+          modelStarts++;
+          f.model(owned);
+        } else {
+          f.checkpoint(owned);
+        }
+      };
+      if (type === kind && posts[type] === 1) {
+        lateDelivery = deliver;
+        fail(res);
+      } else {
+        deliver();
+        json(res, 200, {});
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    f.closers.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    Object.assign(f.env, { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.address().port}`, ANTIGRAVITY_CSRF_TOKEN: 'fixture-only' });
+    f.start({ timing: { ...timing, compactWindowMs: 45, resumeBackoffsMs: [45, 65, 85] } });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    f.model(owned);
+    await until(() => f.job().reason === `${kind}_delivery_unresolved`, 11500);
+    await sleep(100);
+    assert.equal(posts[kind], 1);
+    assert.equal(modelStarts, 0);
+    lateDelivery();
+    await until(() => f.job().phase === 'completed');
+    assert.deepEqual(posts, { compact: 1, resume: 1 });
+    assert.equal(modelStarts, 1);
+  });
+});
+
+test('a late checkpoint from the first compact keeps an unconfirmed second compact pending', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  let compacts = 0;
+  let resumes = 0;
+  f.start({
+    getConversation: async () => ({ id: owned, state: { runState: idle } }),
+    sendCompact: async () => {
+      compacts++;
+      if (compacts === 2) throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+      f.user(owned, '/compact');
+      return { status: 'ok' };
+    },
+    sendResume: async () => {
+      resumes++;
+      f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef }));
+      f.model(owned);
+      return { status: 'ok' };
+    },
+  });
+  await f.compact(owned);
+  f.model(owned);
+  await until(() => f.job().reason === 'compact_delivery_unresolved');
+  assert.equal(compacts, 2);
+  f.checkpoint(owned);
+  await sleep(120);
+  assert.equal(resumes, 0);
+  f.user(owned, '/compact');
+  f.checkpoint(owned);
+  await until(() => f.job().phase === 'completed');
+  assert.equal(resumes, 1);
 });
 
 test('an installed Stop hook supplies scoped terminal evidence without another source write', async t => {

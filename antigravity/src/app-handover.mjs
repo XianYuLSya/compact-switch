@@ -1,11 +1,11 @@
 import {
   appCompactResumeText,
+  appRpcDelivery,
   bindAppHandoverTarget,
   buildAppHandoverPrompt,
   getAppCompactConversation,
   isSafeConversationId,
-  parseLoopbackLsAddress,
-  postConversationService,
+  postAppConversationService,
   readAppCompactTranscript,
   runAppCompactJobEffect,
   updateAppCompactJob,
@@ -39,10 +39,6 @@ function rpcReason(error, reason) {
   return reason;
 }
 
-function notSent(error) {
-  return ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error.code);
-}
-
 function canWrite(key) {
   try {
     return typeof key.authorizeWrite === 'function' && key.authorizeWrite() === true;
@@ -51,27 +47,8 @@ function canWrite(key) {
   }
 }
 
-function rpcErrorBody(error) {
-  const body = error.message.split(` HTTP ${error.statusCode}: `)[1];
-  try {
-    return JSON.parse(body);
-  } catch {
-    return { message: body };
-  }
-}
-
-function rejectedRateLimit(error) {
-  if (error.statusCode !== 429) return false;
-  const body = rpcErrorBody(error);
-  return body?.code === 'resource_exhausted' ||
-    (typeof body?.message === 'string' && /^(?:too many requests|rate limit exceeded)[.!]?$/i.test(body.message.trim()));
-}
-
 function conversationRpc(key, method, body) {
-  // The shared client also serves the legacy CLI. For App, only accept the
-  // bare loopback origin and credentials the host passed to this instance.
-  parseLoopbackLsAddress(key.env.ANTIGRAVITY_LS_ADDRESS, { originOnly: true });
-  return postConversationService(method, body, key.env);
+  return postAppConversationService(method, body, key.env);
 }
 
 function projectOf(conversation) {
@@ -95,13 +72,6 @@ function selectorOf(conversation, sourceModel) {
 function effectiveModel(model) {
   const id = model?.trim();
   return id === FLASH_LITE_SELECTOR ? FLASH_LITE_MODEL : id;
-}
-
-function rejectedModel(error) {
-  if (error.statusCode !== 400) return false;
-  const message = rpcErrorBody(error)?.message;
-  return typeof message === 'string' &&
-    /\b(?:(?:unknown|invalid|unsupported|unavailable|unrecognized|disabled) model\b|model\b[^\r\n]{0,100}\b(?:not found|not supported|not available|unavailable|unsupported|invalid|disabled)\b)/i.test(message);
 }
 
 function modelTurn(transcript, input) {
@@ -183,9 +153,11 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
   if (resume) {
     const exhausted = job.resumeExhausted;
     const failedInputs = exhausted?.inputStepIndexes;
+    const legacyUnaccounted = resume.count > 1 && resume.deliveryPolicy !== 2 && resumeInputs.length < resume.count;
     const notDelivered = exhausted?.basis === 'not_delivered' && resumeInputs.length === 0 &&
-      ['not_sent', 'rejected'].includes(resume.outcome);
-    const rejectedTurn = exhausted?.basis === 'turn_failed' && Array.isArray(failedInputs) &&
+      ((resume.outcome === 'not_sent' && (resume.count === 1 || resume.deliveryPolicy === 2)) ||
+        (resume.outcome === 'rejected' && resume.deliveryPolicy === 2));
+    const rejectedTurn = !legacyUnaccounted && exhausted?.basis === 'turn_failed' && Array.isArray(failedInputs) &&
       failedInputs.length > 0 && failedInputs.length === resumeTurns.length &&
       resumeTurns.every(({ input, turn }, i) => input.stepIndex === failedInputs[i] && resumeFailed(job, input, turn));
     // A's two IDLE observations cover only the input steps in its snapshot.
@@ -226,7 +198,8 @@ function writeIntent(key, before, patch) {
 function sameIntent(current, before) {
   return current?.stage === before?.stage && current?.model === before?.model &&
     current?.responseId === before?.responseId && current?.wake?.sentAfter === before?.wake?.sentAfter &&
-    current?.retryAtMs === before?.retryAtMs && current?.rejectedBy === before?.rejectedBy;
+    current?.retryAtMs === before?.retryAtMs && current?.rejectedBy === before?.rejectedBy &&
+    current?.deliveryPolicy === before?.deliveryPolicy;
 }
 
 async function findTaggedTarget(key, intent) {
@@ -240,7 +213,8 @@ async function findTaggedTarget(key, intent) {
       projectId: intent.projectId,
       ...(pageToken ? { pageToken } : {}),
     });
-    for (const item of response?.conversations ?? []) {
+    if (!Array.isArray(response?.conversations)) return { status: 'incomplete' };
+    for (const item of response.conversations) {
       const conversation = item?.conversation ?? item;
       const tags = conversation?.metadata?.tags;
       if (isSafeConversationId(conversation?.id) && conversation.id !== key.conversationId &&
@@ -249,11 +223,25 @@ async function findTaggedTarget(key, intent) {
       }
     }
     pageToken = response?.nextPageToken;
-    if (!pageToken) break;
-    if (typeof pageToken !== 'string' || pages.has(pageToken) || pages.size >= 9) return undefined;
+    if (candidates.size > 1) return { status: 'ambiguous' };
+    if (pageToken === undefined || pageToken === '') break;
+    if (typeof pageToken !== 'string' || pages.has(pageToken) || pages.size >= 9) return { status: 'incomplete' };
     pages.add(pageToken);
-  } while (candidates.size < 2);
-  return candidates.size === 1 ? [...candidates][0] : undefined;
+  } while (true);
+  return candidates.size === 1 ? { status: 'found', id: [...candidates][0] } : { status: 'absent' };
+}
+
+function writeTitleAttempt(key, newConversationId, before, next) {
+  let changed = false;
+  const result = updateAppCompactJob({ ...key, update: job => {
+    const current = job.sourceTitleAttempt;
+    if (job.newConversationId !== newConversationId || current?.count !== before?.count ||
+      current?.outcome !== before?.outcome) return;
+    changed = true;
+    return { sourceTitleAttempt: next };
+  } });
+  if (result.status !== 'ok') return fenced(result);
+  if (!changed) return waiting('handover_progress_changed');
 }
 
 async function finishTarget(key, job, newConversationId, fromTag = false) {
@@ -293,6 +281,15 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
   if (!title) return waiting('source_title_unavailable');
   if (title.endsWith(HANDOVER_MARK) || title !== intent.sourceTitle) return completed(newConversationId);
 
+  const previous = bound.job.sourceTitleAttempt;
+  if (previous && !['not_sent', 'rejected'].includes(previous.outcome)) return waiting('source_title_pending');
+  if (previous?.reason === 'permission_denied' && previous.owner === key.owner.instanceId) {
+    return waiting('permission_denied');
+  }
+  const attempt = { count: (previous?.count ?? 0) + 1, outcome: 'unknown', owner: key.owner.instanceId };
+  const prepared = writeTitleAttempt(key, newConversationId, previous, attempt);
+  if (prepared) return prepared;
+
   const effect = runAppCompactJobEffect({
     ...key,
     run: current => {
@@ -307,8 +304,19 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
     },
   });
   if (effect.status !== 'ok') return fenced(effect);
-  if (effect.value.blocked) return effect.value.blocked;
-  await effect.value.request;
+  if (effect.value.blocked) {
+    return writeTitleAttempt(key, newConversationId, attempt, { ...attempt, outcome: 'not_sent' }) ?? effect.value.blocked;
+  }
+  let delivery;
+  try {
+    await effect.value.request;
+    delivery = { outcome: 'submitted' };
+  } catch (error) {
+    delivery = appRpcDelivery(error);
+  }
+  const recorded = writeTitleAttempt(key, newConversationId, attempt, { ...attempt, ...delivery });
+  if (recorded) return recorded;
+  if (delivery.reason === 'permission_denied') return waiting(delivery.reason);
   const reread = await getAppCompactConversation(key);
   const checked = runAppCompactJobEffect({
     ...key,
@@ -327,9 +335,9 @@ function deferToSourceWake(key, job, reason) {
 
 async function createTarget(key, job, source) {
   const intent = job.createIntent;
-  const preparation = writeIntent(key, intent, { stage: 'submitted', retryAtMs: undefined, rejectedBy: undefined });
+  const submitted = { ...intent, stage: 'submitted', deliveryPolicy: 2, retryAtMs: undefined, rejectedBy: undefined };
+  const preparation = writeIntent(key, intent, submitted);
   if (preparation) return preparation;
-  const submitted = { ...intent, stage: 'submitted', retryAtMs: undefined, rejectedBy: undefined };
   const effect = runAppCompactJobEffect({
     ...key,
     run: current => {
@@ -351,28 +359,28 @@ async function createTarget(key, job, source) {
   if (effect.status !== 'ok') return fenced(effect);
   if (!effect.value.request) {
     const { blocked } = effect.value;
-    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : intent;
+    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : { ...intent, deliveryPolicy: intent.deliveryPolicy };
     return writeIntent(key, submitted, reset) ?? blocked;
   }
   let response;
   try {
     response = await effect.value.request;
   } catch (error) {
-    const reason = rpcReason(error, 'creation_unconfirmed');
-    if (notSent(error)) return writeIntent(key, submitted, { stage: 'ready' }) ?? waiting('creation_not_sent');
-    if (rejectedModel(error)) {
+    const { outcome, reason } = appRpcDelivery(error);
+    if (outcome === 'not_sent') return writeIntent(key, submitted, { stage: 'ready' }) ?? waiting('creation_not_sent');
+    if (reason === 'model_rejected') {
       return writeIntent(key, submitted, { stage: 'model_rejected' }) ?? waiting('model_rejected');
     }
-    if (rejectedRateLimit(error)) {
+    if (reason === 'rate_limited') {
       const delay = Math.min((intent.rateLimitDelayMs ?? 500) * 2, 30_000);
       return writeIntent(key, submitted, {
         stage: 'ready', retryAtMs: Date.now() + delay, rateLimitDelayMs: delay,
       }) ?? waiting('creation_rate_limited');
     }
-    if (reason === 'permission_denied' || error.statusCode === 400) {
+    if (outcome === 'rejected') {
       return writeIntent(key, submitted, { stage: 'rejected', reason, rejectedBy: key.owner.instanceId }) ?? waiting(reason);
     }
-    return waiting(reason);
+    return waiting('creation_unconfirmed');
   }
   const id = response?.conversation?.id ?? response?.id;
   if (!isSafeConversationId(id) || id === key.conversationId) return waiting('creation_unconfirmed');
@@ -392,11 +400,16 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
   const job = current.value;
   const intent = job.createIntent;
   try {
-    const source = await getAppCompactConversation(key);
     const existing = job.newConversationId ?? intent?.responseId;
-    const retryDenied = intent?.stage === 'rejected' && intent.reason === 'permission_denied' &&
+    const retryDenied = intent?.deliveryPolicy === 2 && intent.stage === 'rejected' && intent.reason === 'permission_denied' &&
       intent.rejectedBy !== key.owner.instanceId;
-    const mayCreate = !existing && (!intent || ['ready', 'model_rejected'].includes(intent.stage) || retryDenied);
+    const legacyUncertain = intent && intent.deliveryPolicy !== 2 &&
+      (['rejected', 'model_rejected'].includes(intent.stage) || (intent.stage === 'ready' &&
+        (intent.rateLimitDelayMs !== undefined || intent.aliasTried)));
+    const mayCreate = !existing && !legacyUncertain && (!intent || ['ready', 'model_rejected'].includes(intent.stage) || retryDenied);
+    const target = !existing && intent && (mayCreate || legacyUncertain || intent.stage === 'submitted')
+      ? await findTaggedTarget(key, intent) : undefined;
+    const source = await getAppCompactConversation(key);
     const { transcript, result } = sourceEvidence(job, source, env, mayCreate);
     if (result) {
       if (result.reason === 'source_checkpoint_observed' && intent) {
@@ -405,9 +418,16 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
       return result;
     }
     if (existing) return await finishTarget(key, job, existing);
-    if (intent?.stage === 'submitted') {
-      const id = await findTaggedTarget(key, intent);
-      return id ? await finishTarget(key, job, id, true) : waiting('creation_unconfirmed');
+    if (target) {
+      if (target.status === 'found') {
+        const submitted = { ...intent, stage: 'submitted' };
+        if (intent.stage !== 'submitted') {
+          const error = writeIntent(key, intent, submitted);
+          if (error) return error;
+        }
+        return await finishTarget(key, { ...job, createIntent: submitted }, target.id, true);
+      }
+      if (target.status !== 'absent' || !mayCreate) return waiting('creation_unconfirmed');
     }
     if (intent?.stage === 'rejected' && !retryDenied) return waiting(intent.reason);
     if (intent?.stage === 'model_unavailable') return waiting(MODEL_UNAVAILABLE);
@@ -426,7 +446,7 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
     if (!sourceTitle) return waiting('source_title_unavailable');
     if (!intent) {
       const prepared = {
-        opRef: job.opRef, tag: `compact-switch-${job.opRef}`, stage: 'ready',
+        opRef: job.opRef, tag: `compact-switch-${job.opRef}`, stage: 'ready', deliveryPolicy: 2,
         projectId, sourceTitle, sourceModel, model: selector,
       };
       const error = writeIntent(key, undefined, prepared);
