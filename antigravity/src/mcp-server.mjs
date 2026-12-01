@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Persistent JSON-RPC transport. Reload the tool implementation when its installed files change.
+// Persistent JSON-RPC transport. Check for installed file changes on incoming messages.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -194,13 +194,3 @@ process.stdin.on('data', (chunk) => {
     }
   }
 });
-
-
-let refreshQueued = false;
-setInterval(() => {
-  if (!initialized || refreshQueued) return;
-  refreshQueued = true;
-  dispatchChain = dispatchChain.then(refreshRuntime).catch((err) => {
-    process.stderr.write(`compact-switch reload error: ${err.message}\n`);
-  }).finally(() => { refreshQueued = false; });
-}, 500).unref();

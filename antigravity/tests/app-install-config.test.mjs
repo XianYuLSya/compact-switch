@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { installAntigravityCompactSwitch } from '../install.mjs';
 import { editCompactSwitchSidecar, enableAppCompactSidecar } from '../install-sidecar-config.mjs';
 
 const name = 'compact-switch/app-auto-compact';
@@ -24,6 +25,23 @@ test('creates a missing config and is idempotent', t => {
   assert.equal(enableAppCompactSidecar({ homeDir }).changed, false);
   assert.equal(fs.statSync(file).mtimeMs, before.mtimeMs);
 });
+
+test('full installation writes the Antigravity and Codex skills without overwriting a shared skill', t => {
+  const { homeDir } = fixture(t);
+  const skillFile = path.join('skills', 'compact-switch', 'SKILL.md');
+  const sharedSkill = path.join(homeDir, '.agents', skillFile);
+  const localAppData = path.join(homeDir, 'AppData', 'Local');
+  fs.mkdirSync(path.dirname(sharedSkill), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, '.codex'));
+  fs.writeFileSync(sharedSkill, 'the existing shared skill\n');
+
+  const result = installAntigravityCompactSwitch({ homeDir, localAppData });
+  assert.equal(result.codexMounted, true);
+  assert.match(fs.readFileSync(result.codexConfigPath, 'utf8'), /\[mcp_servers\.compact-switch\]/);
+  assert.deepEqual(fs.readFileSync(result.codexSkillPath), fs.readFileSync(path.join(result.targetRoot, skillFile)));
+  assert.equal(fs.readFileSync(sharedSkill, 'utf8'), 'the existing shared skill\n');
+});
+
 test('preserves BOM, CRLF, nested data and unrelated bytes; backups are exact', t => {
   const source = '\ufeff{\r\n  "other": {"enabled": false, "text": "中文😀"},\r\n  "sidecars": {\r\n    "other/x": { "enabled": false },\r\n    "compact-switch/app-auto-compact": { "enabled" : false, "nested": {"enabled": false} }\r\n  }\r\n}\r\n';
   const { homeDir, file } = fixture(t, source);
