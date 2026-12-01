@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
 const APP = 'compact-switch/app-auto-compact';
+const MAX_REPLACEMENT_ATTEMPTS = 8;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // JSON.parse validates the document; this small scanner retains source offsets.
@@ -101,16 +102,45 @@ function decode(bytes) {
   return bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? '\ufeff' + text : text;
 }
 function same(a, b) { return a === null ? b === null : b !== null && a.equals(b); }
+function removeTemporary(file) {
+  try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
 
 // ReplaceFile preserves the destination's security attributes and captures the
 // actual displaced file in the same operation. No config bytes enter argv/output.
 function replaceWindows(tmp, target, backup) {
   const script = '$ErrorActionPreference="Stop"; [System.IO.File]::Replace($env:CS_REPLACE_SOURCE,$env:CS_REPLACE_TARGET,$env:CS_REPLACE_BACKUP,$false)';
-  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-    env: { ...process.env, CS_REPLACE_SOURCE: tmp, CS_REPLACE_TARGET: target, CS_REPLACE_BACKUP: backup },
+  const systemRoot = process.env.SystemRoot;
+  const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    env: {
+      SystemRoot: systemRoot,
+      CS_REPLACE_SOURCE: tmp,
+      CS_REPLACE_TARGET: target,
+      CS_REPLACE_BACKUP: backup,
+    },
     stdio: 'ignore', timeout: 15000, windowsHide: true,
   });
   if (result.error || result.status !== 0) throw new Error('Atomic config replacement failed; retained backups may be inspected');
+}
+
+function restoreWindows(target, backupDir, { published, displaced }) {
+  for (let attempt = 0; attempt < MAX_REPLACEMENT_ATTEMPTS; attempt++) {
+    const tmp = path.join(path.dirname(target), `.compact-switch-${randomUUID()}.tmp`);
+    const backup = path.join(backupDir, `config-${randomUUID()}.json`);
+    try {
+      fs.writeFileSync(tmp, displaced, { flag: 'wx', mode: 0o600 });
+      if (!same(readOptional(target), published)) return;
+      replaceWindows(tmp, target, backup);
+      const previous = fs.readFileSync(backup);
+      if (same(previous, published)) return;
+      // A writer arrived between the read and ReplaceFile. Its exact bytes
+      // now take precedence, and the next swap still checks what we published.
+      published = displaced;
+      displaced = previous;
+    } finally { removeTemporary(tmp); }
+  }
+  throw new Error('Config changed repeatedly during restoration; displaced versions retained in backup directory');
 }
 
 /** Call during installation. beforeCommit is an optional synchronous conflict-test hook. */
@@ -123,57 +153,76 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
   let changed = false;
   const backupPaths = [];
   let hook = beforeCommit;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const text = decode(source);
-    const updated = enable(text);
-    if (updated === text && source !== null && same(source, expected)) return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
-    const output = Buffer.from(updated);
-    parseDocument(updated);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(dir, `.compact-switch-${randomUUID()}.tmp`);
-    try {
-      fs.writeFileSync(tmp, output, { flag: 'wx', mode: 0o600 });
-      hook?.(); hook = null;
-      if (expected === null) {
-        try { fs.linkSync(tmp, target); } catch (error) {
-          if (error.code !== 'EEXIST') throw error;
-          expected = readOptional(target); source = expected;
-          continue;
-        }
-      } else {
-        fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-        const backup = path.join(backupDir, `config-${randomUUID()}.json`);
-        if (process.platform === 'win32') {
-          replaceWindows(tmp, target, backup);
-        } else {
-          // POSIX rename is atomic, but does not offer compare-and-swap. Retain
-          // a private copy, detect changes immediately before rename, and rebase.
-          fs.copyFileSync(target, backup, fs.constants.COPYFILE_EXCL);
-          fs.chmodSync(backup, 0o600);
-          backupPaths.push(backup);
-          const current = readOptional(target);
-          if (!same(current, expected) || !same(fs.readFileSync(backup), expected)) {
-            source = current; expected = current;
+  let recovery;
+  try {
+    for (let attempt = 0; attempt < MAX_REPLACEMENT_ATTEMPTS; attempt++) {
+      const text = decode(source);
+      const updated = enable(text);
+      if (updated === text && source !== null && same(source, expected)) return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
+      const output = Buffer.from(updated);
+      parseDocument(updated);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = path.join(dir, `.compact-switch-${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(tmp, output, { flag: 'wx', mode: 0o600 });
+        hook?.(); hook = null;
+        if (expected === null) {
+          try { fs.linkSync(tmp, target); } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            expected = readOptional(target); source = expected;
             continue;
           }
-          fs.chmodSync(tmp, fs.statSync(target).mode & 0o777);
-          fs.renameSync(tmp, target);
+        } else {
+          fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+          const backup = path.join(backupDir, `config-${randomUUID()}.json`);
+          if (process.platform === 'win32') {
+            const current = readOptional(target);
+            if (!same(current, expected)) {
+              if (recovery) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
+              source = current; expected = current;
+              continue;
+            }
+            replaceWindows(tmp, target, backup);
+            backupPaths.push(backup);
+            const displaced = fs.readFileSync(backup);
+            changed = true;
+            if (!same(displaced, expected)) {
+              // Keep the replaced bytes available for restoration if rebasing fails.
+              recovery = { published: output, displaced };
+              if (!same(readOptional(target), output)) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
+              source = displaced; expected = output;
+              continue;
+            }
+            recovery = undefined;
+          } else {
+            // POSIX rename is atomic, but does not offer compare-and-swap. Retain
+            // a private copy, detect changes immediately before rename, and rebase.
+            fs.copyFileSync(target, backup, fs.constants.COPYFILE_EXCL);
+            fs.chmodSync(backup, 0o600);
+            backupPaths.push(backup);
+            const current = readOptional(target);
+            if (!same(current, expected) || !same(fs.readFileSync(backup), expected)) {
+              source = current; expected = current;
+              continue;
+            }
+            fs.chmodSync(tmp, fs.statSync(target).mode & 0o777);
+            fs.renameSync(tmp, target);
+          }
         }
-        if (process.platform === 'win32') backupPaths.push(backup);
-        const displaced = fs.readFileSync(backup);
         changed = true;
-        if (!same(displaced, expected)) {
-          // Retain every displaced revision. Rebase only if our own published
-          // bytes are still current; otherwise leave the other writer alone.
-          if (!same(readOptional(target), output)) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
-          source = displaced; expected = output;
-          continue;
-        }
+        if (!same(readOptional(target), output)) throw new Error('Config changed after publication; displaced versions retained in backup directory');
+        return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
+      } finally { removeTemporary(tmp); }
+    }
+    throw new Error('Config changed repeatedly; displaced versions retained in backup directory');
+  } catch (error) {
+    if (recovery) {
+      try {
+        restoreWindows(target, backupDir, recovery);
+      } catch (restoreError) {
+        throw new AggregateError([error, restoreError], 'Config reconciliation and restoration failed; displaced versions retained in backup directory');
       }
-      changed = true;
-      if (!same(readOptional(target), output)) throw new Error('Config changed after publication; displaced versions retained in backup directory');
-      return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
-    } finally { try { fs.unlinkSync(tmp); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+    }
+    throw error;
   }
-  throw new Error('Config changed repeatedly; displaced versions retained in backup directory');
 }

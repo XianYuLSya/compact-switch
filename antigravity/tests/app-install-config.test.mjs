@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { editCompactSwitchSidecar, enableAppCompactSidecar } from '../install-sidecar-config.mjs';
 
 const name = 'compact-switch/app-auto-compact';
@@ -78,9 +80,63 @@ test('exclusive first publication does not overwrite a file created at the commi
   assert.equal(value.sidecars[name].enabled, true);
 });
 
-test('an invalid displaced revision remains recoverable', { skip: process.platform !== 'win32' }, t => {
+test('rejects an invalid config introduced before commit and leaves its bytes active', t => {
   const { homeDir, file } = fixture(t, '{}');
-  assert.throws(() => enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, '{') }));
+  const concurrent = Buffer.from('\ufeff{\r\n "sidecars": null,\r\n "other": {"text":"updated"}\r\n}\r\n');
+  assert.throws(() => enableAppCompactSidecar({
+    homeDir, beforeCommit: () => fs.writeFileSync(file, concurrent),
+  }), /sidecars must be an object/);
+  assert.deepEqual(fs.readFileSync(file), concurrent);
+});
+
+function interposeWindowsSwaps(t, file, ...revisions) {
+  const spawnSync = childProcess.spawnSync;
+  const spawn = t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (options?.env?.CS_REPLACE_TARGET === file && revisions.length) {
+      fs.writeFileSync(file, revisions.shift());
+    }
+    return spawnSync(command, args, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function readBackups(file) {
   const backups = path.join(path.dirname(file), '.compact-switch-backups');
-  assert.equal(fs.readFileSync(path.join(backups, fs.readdirSync(backups)[0]), 'utf8'), '{');
+  return fs.readdirSync(backups).map(name => fs.readFileSync(path.join(backups, name)));
+}
+
+test('merges a Windows revision displaced after the preflight read', { skip: process.platform !== 'win32' }, t => {
+  const { homeDir, file } = fixture(t, '{"other":1}');
+  const concurrent = Buffer.from('\ufeff{\r\n "other":2,\r\n "sidecars":{"other/x":{"enabled":false}}\r\n}\r\n');
+  interposeWindowsSwaps(t, file, concurrent);
+  const result = enableAppCompactSidecar({ homeDir });
+  assert.deepEqual(fs.readFileSync(result.backupPaths[0]), concurrent);
+  assert.deepEqual(fs.readFileSync(file), Buffer.from(concurrent.toString().replace(
+    '{"other/x":{"enabled":false}}', '{"other/x":{"enabled":false}, "compact-switch/app-auto-compact": {"enabled":true}}',
+  )));
+});
+
+test('restores an invalid revision displaced by a Windows swap byte for byte', { skip: process.platform !== 'win32' }, t => {
+  const { homeDir, file } = fixture(t, '{"old":1}');
+  const concurrent = Buffer.from('\ufeff{\r\n "sidecars": null,\r\n "other": {"text":"updated"}\r\n}\r\n');
+  interposeWindowsSwaps(t, file, concurrent);
+  assert.throws(() => enableAppCompactSidecar({ homeDir }), /sidecars must be an object/);
+  assert.deepEqual(fs.readFileSync(file), concurrent);
+  assert.ok(readBackups(file).some(bytes => bytes.equals(concurrent)));
+});
+
+test('preserves the newest writer when it races the Windows restoration', { skip: process.platform !== 'win32' }, t => {
+  const { homeDir, file } = fixture(t, '{"old":1}');
+  const concurrent = Buffer.from('{"sidecars":null,"other":"before publication"}\r\n');
+  const latest = Buffer.from('\ufeff{\r\n "other": "during restoration"\r\n}\r\n');
+  interposeWindowsSwaps(t, file, concurrent, latest);
+  assert.throws(() => enableAppCompactSidecar({ homeDir }), /sidecars must be an object/);
+  assert.deepEqual(fs.readFileSync(file), latest);
+  const backups = readBackups(file);
+  assert.ok(backups.some(bytes => bytes.equals(concurrent)));
+  assert.ok(backups.some(bytes => bytes.equals(latest)));
 });
