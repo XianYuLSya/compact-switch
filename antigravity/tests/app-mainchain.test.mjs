@@ -39,7 +39,7 @@ async function until(check, timeout = 4500) {
   return value;
 }
 
-async function fixture(t) {
+async function fixture(t, appTiming = {}) {
   core.createAppCompactOwner();
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-app-'));
   const closers = [];
@@ -53,7 +53,7 @@ async function fixture(t) {
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
   const runtime = createMcpRuntime(core, {
-    env, argv: [], cwd: homeDir, appTiming: { warmMs: 100, coldMs: 1800, readMs: 8 },
+    env, argv: [], cwd: homeDir, appTiming: { warmMs: 100, coldMs: 1800, readMs: 8, ...appTiming },
   });
   const config = path.join(homeDir, '.gemini', 'config', 'config.json');
   const directory = core.appCompactDirectory(env);
@@ -88,6 +88,75 @@ async function fixture(t) {
   const status = id => runtime.handleToolCall('compact_switch_status', {}, request(id), ui).then(r => r.content[0].text);
   return { homeDir, env, installed, runtime, start, startAppAutoCompactWorker, hostFile, config, disable,
     add, user, model, checkpoint, seed, job, compact, status, closers };
+}
+
+const fixtureConversation = (id, tags = []) => ({
+  id, annotations: { title: `合成会话 ${id}`, archived: false },
+  metadata: { projectId: 'review-project', model: 'flash_lite', tags },
+  state: { runState: idle },
+});
+
+async function fixtureHost(f) {
+  const source = fixtureConversation(owned);
+  const conversations = new Map([[owned, source]]);
+  const calls = [];
+  const handlers = {};
+  const reply = (response, status, body) =>
+    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  const server = http.createServer(async (request, response) => {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      const method = request.url.split('/').at(-1);
+      calls.push({ method, body });
+      if (handlers[method]) return await handlers[method](body, response);
+      if (method === 'GetConversation') {
+        const conversation = conversations.get(body.conversationId);
+        return reply(response, conversation ? 200 : 404, { conversation });
+      }
+      if (method === 'ListConversations') return reply(response, 200, { conversations: [...conversations.values()] });
+      if (method === 'UpdateConversation') {
+        Object.assign(conversations.get(body.conversationId).annotations, body.annotations);
+        return reply(response, 200, {});
+      }
+      return reply(response, 404, {});
+    } catch (error) {
+      if (!response.headersSent) return reply(response, 500, { error: String(error) });
+      response.destroy();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  f.closers.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  Object.assign(f.env, {
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.address().port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'fixture-only',
+  });
+  return { source, conversations, calls, handlers, reply };
+}
+
+async function launchFixtureWorker(f, clockOffset = 0) {
+  const manifest = read(f.installed.manifestPath);
+  const dataDir = path.join(f.homeDir, '.gemini', 'antigravity', 'sidecar_data', 'compact-switch', 'app-auto-compact', 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_)/i.test(key))),
+    ...f.env, ...manifest.env, ANTIGRAVITY_EXECUTABLE_DATA_DIR: dataDir,
+  };
+  const clock = `const read = Date.now; Date.now = () => read() + ${clockOffset};`;
+  const clockArgs = clockOffset ? ['--import', `data:text/javascript,${encodeURIComponent(clock)}`] : [];
+  const child = spawn(manifest.command, [...clockArgs, ...manifest.args], {
+    cwd: path.dirname(f.installed.manifestPath), env, stdio: 'ignore', windowsHide: true,
+  });
+  const exited = once(child, 'exit');
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  };
+  f.closers.push(stop);
+  await until(() => fs.existsSync(f.hostFile) && read(f.hostFile).pid === child.pid, 8000);
+  return { child, stop };
 }
 
 test('App-only installation and static card preserve the exact gate and legacy card', async t => {
@@ -152,7 +221,7 @@ test('cold requests coalesce one manifest revision; disabled and auth denial ref
   assert.equal(fs.readFileSync(f.hostFile, 'utf8'), hostBefore);
   f.disable();
   const configDisabled = fs.readFileSync(f.config, 'utf8');
-  assert.equal((await f.compact(owned)).structuredContent.reason, 'disabled');
+  assert.equal((await f.compact(owned)).content[0].text, queued);
   assert.equal(f.start({}).reason, 'disabled');
   assert.equal(fs.readFileSync(f.config, 'utf8'), configDisabled);
   assert.deepEqual(read(f.installed.manifestPath), change);
@@ -1067,6 +1136,284 @@ test('a prior target with ambiguous delivery blocks a new ticket until a passive
   assert.equal((await f.compact(owned, { keep: '新任务' })).content[0].text, queued);
   assert.notEqual(f.job().ticket, oldTicket);
   assert.equal(checks, 2);
+});
+
+test('an expired confirmed ticket with an exited worker cannot acknowledge a fresh MCP request', async t => {
+  let clockOffset = 0;
+  const f = await fixture(t, { nowMs: () => Date.now() + clockOffset });
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  h.source.state.runState = running;
+  const worker = await launchFixtureWorker(f);
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await until(() => f.job().workStartedAtMs !== undefined);
+  const old = f.job();
+  await worker.stop();
+  clockOffset = 46 * 60000;
+
+  const revision = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
+  const fresh = await f.compact(owned, { keep: '独立的新请求' });
+  assert.equal(fresh.content[0].text, unavailable);
+  assert.equal(fresh.structuredContent.reason, 'executor_not_ready');
+  assert.notEqual(f.job().ticket, old.ticket);
+  assert.equal(f.job().state.keep, '独立的新请求');
+  assert.equal(f.job().receiptConfirmedAtMs, undefined);
+  assert.equal(f.job().phase, 'cancelled');
+  const expired = read(journalFile(f, old));
+  assert.equal(expired.reason, 'ticket_deadline');
+  assert.ok(expired.finishedAtMs >= old.createdAtMs + 45 * 60000);
+  assert.notEqual(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revision);
+
+  const checked = h.calls.length;
+  await launchFixtureWorker(f, clockOffset);
+  await sleep(80);
+  assert.equal(h.calls.length, checked);
+});
+
+test('a confirmed request stays queued during lost permission while an actual refusal never sends later', async t => {
+  const f = await fixture(t);
+  const denied = 'unaccepted-while-disabled';
+  f.seed(owned);
+  f.seed(denied);
+  const h = await fixtureHost(f);
+  h.conversations.set(denied, fixtureConversation(denied));
+  h.source.state.runState = running;
+  const writes = [];
+  h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+    writes.push({ id: cascadeId, kind: items[0].text ? 'resume' : 'compact' });
+    if (items[0].text) { f.user(cascadeId, items[0].text); f.model(cascadeId); }
+    else { f.user(cascadeId, '/compact'); f.checkpoint(cascadeId); }
+    h.reply(response, 200, {});
+  };
+  f.start();
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  const first = f.job();
+  const enabled = fs.readFileSync(f.config);
+  f.disable();
+  const merged = await f.compact(owned);
+  const refused = await f.compact(denied);
+  assert.equal(merged.content[0].text, queued);
+  assert.equal(f.job().ticket, first.ticket);
+  assert.equal(refused.content[0].text, unavailable);
+  assert.equal(refused.structuredContent.reason, 'disabled');
+  assert.equal(f.job(denied).phase, 'cancelled');
+  assert.equal(f.job(denied).receiptConfirmedAtMs, undefined);
+  assert.deepEqual(writes, []);
+
+  fs.writeFileSync(f.config, enabled);
+  f.model(denied);
+  f.model(owned);
+  h.source.state.runState = idle;
+  await until(() => f.job().phase === 'completed');
+  assert.equal(f.job().ticket, first.ticket);
+  assert.equal(f.job(denied).phase, 'cancelled');
+  assert.deepEqual(writes, [{ id: owned, kind: 'compact' }, { id: owned, kind: 'resume' }]);
+});
+
+test('RPC IDLE is insufficient while the latest native planner is still running', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  let compactWrites = 0;
+  const taskWrites = [];
+  h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+    assert.equal(cascadeId, owned);
+    const text = items[0].text;
+    if (!text) {
+      compactWrites++;
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+    } else {
+      taskWrites.push(text);
+      if (taskWrites.length === 1) {
+        f.user(owned, text);
+        f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'flash_lite' });
+        // A finished tool result does not finish the running planner.
+        f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE' });
+      }
+    }
+    h.reply(response, 200, {});
+  };
+  f.start({ timing: { ...timing, anomalyBudgetMs: 450 } });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => taskWrites.length && f.job().reason === 'waiting_for_idle');
+  assert.equal(h.source.state.runState, idle);
+  assert.equal(f.job().quiet, null);
+  await sleep(timing.retryMs[1] + 70);
+  assert.equal(taskWrites.length, 1);
+  assert.ok(f.job().sourceProgress.abnormalMs >= timing.retryMs[0]);
+  await until(() => f.job().phase === 'failed');
+  assert.equal(f.job().reason, 'waiting_for_idle');
+  assert.equal(compactWrites, 1);
+  assert.equal(taskWrites.length, 1);
+});
+
+test('write authorization rejects native activity arriving after the fresh IDLE RPC', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  let written = 0;
+  h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+    if (items[0].text) written++;
+    else { f.user(cascadeId, '/compact'); f.checkpoint(cascadeId); }
+    h.reply(response, 200, {});
+  };
+  let deniedAfterRead = false;
+  f.start({
+    timing: { ...timing, anomalyBudgetMs: 280 },
+    sendResume: async key => {
+      assert.equal(key.authorizeWrite(), true);
+      f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'flash_lite' });
+      const result = await core.sendAppCompactResume(key);
+      deniedAfterRead = result.status === 'write_unauthorized';
+      return result;
+    },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => deniedAfterRead);
+  await until(() => f.job().phase === 'failed');
+  assert.equal(h.source.state.runState, idle);
+  assert.equal(written, 0);
+  assert.equal(f.job().resumeAttempt.count, 1);
+  assert.equal(f.job().resumeAttempt.outcome, 'not_sent');
+});
+
+test('an earlier success retains the location of every later unconfirmed delivery', async t => {
+  for (const fromPredecessor of [false, true]) {
+    await t.test(fromPredecessor ? 'a successor requests its next ticket' : 'the source requests its next ticket', async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      const h = await fixtureHost(f);
+      const destination = fromPredecessor ? 'successor' : owned;
+      const originalPrompts = [];
+      const active = new Set();
+      const pending = new Map();
+      const started = [];
+      let maximum = 0;
+      let creates = 0;
+      let original;
+      const task = { keep: '继续这项合成任务', goal: '一个任务只在一个会话开工' };
+      function begin(id, text, withTool = false) {
+        assert.equal(active.has(id), false);
+        active.add(id);
+        maximum = Math.max(maximum, active.size);
+        f.user(id, text);
+        if (withTool) f.model(id, true);
+        else f.add(id, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING', model: 'flash_lite' });
+        h.conversations.get(id).state.runState = running;
+        started.push({ id, text });
+      }
+      function end(id) {
+        assert.equal(active.delete(id), true);
+        f.model(id);
+        h.conversations.get(id).state.runState = idle;
+        const next = pending.get(id);
+        if (next) {
+          pending.delete(id);
+          begin(id, next);
+        }
+      }
+      h.handlers.CreateConversation = (body, response) => {
+        const id = creates++ === 0 && fromPredecessor ? destination : 'unexpected-successor';
+        const conversation = fixtureConversation(id, body.tags);
+        h.conversations.set(id, conversation);
+        h.reply(response, 200, { conversation });
+      };
+      h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+        const text = items[0].text;
+        if (!text && !fromPredecessor && f.job(cascadeId).ticket === original.ticket) {
+          f.user(cascadeId, '/compact');
+          f.checkpoint(cascadeId);
+          return h.reply(response, 200, {});
+        }
+        if (!text) return h.reply(response, 429, { code: 'resource_exhausted', message: 'Too many requests' });
+        if (text.includes(original.opRef)) {
+          originalPrompts.push(text);
+          return h.reply(response, 429, { message: 'Unconfirmed' });
+        }
+        begin(cascadeId, text);
+        return h.reply(response, 200, {});
+      };
+
+      f.start({
+        timing: { ...timing, quietMs: 65, retryMs: [150, 260], anomalyBudgetMs: 2500, phaseDeadlineMs: 5500 },
+      });
+      assert.equal((await f.compact(owned, task)).content[0].text, queued);
+      original = f.job();
+      f.model(owned);
+      const attemptKind = fromPredecessor ? 'targetAttempt' : 'resumeAttempt';
+      await until(() => originalPrompts.length === 2 && f.job()[attemptKind]?.attempts[1]?.outcome === 'unknown');
+      assert.notEqual(originalPrompts[0], originalPrompts[1]);
+
+      begin(destination, originalPrompts[0], true);
+      await until(() => fromPredecessor ? f.job().newConversationId === destination : f.job().phase === 'completed');
+      assert.equal(f.job()[attemptKind].attempts[1].outcome, 'unknown');
+      assert.equal((await f.compact(destination, task)).content[0].text, queued);
+      const next = f.job(destination);
+      assert.notEqual(next.ticket, original.ticket);
+      assert.equal(next.executionConversationId, destination);
+      assert.ok(next.routingDependencies.some(row => row.ticket === original.ticket && row.opRef === original.opRef));
+
+      end(destination);
+      const nextStart = await until(() => started.find(event => !event.text.includes(original.opRef)));
+      assert.equal(nextStart.id, destination);
+      // Release the second old delivery while the new attempt is running. The
+      // host serializes same-conversation inputs, including this delayed copy.
+      const delayed = originalPrompts[1];
+      if (active.has(destination)) pending.set(destination, delayed);
+      else begin(destination, delayed);
+      assert.deepEqual([...active], [destination]);
+      end(nextStart.id);
+      assert.equal(started.at(-1).text, delayed);
+      await until(() => f.job(destination).reason === 'prior_source_delivery');
+      end(destination);
+      assert.equal(maximum, 1);
+      assert.equal(creates, fromPredecessor ? 1 : 0);
+      assert.ok(started.every(event => event.id === destination));
+
+      assert.equal((await f.compact(destination, task)).content[0].text, queued);
+      assert.notEqual(f.job(destination).ticket, next.ticket);
+      assert.equal(f.job(destination).executionConversationId, undefined);
+    });
+  }
+});
+
+test('a uniquely rediscovered and archived legacy target releases the next MCP ticket', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  h.source.state.runState = running;
+  const first = f.start();
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await first.close();
+  const old = f.job();
+  const tag = 'compact-switch-' + old.opRef;
+  const archived = fixtureConversation('legacy-target', [tag]);
+  archived.annotations.archived = true;
+  h.conversations.set(archived.id, archived);
+  const fields = ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'updatedAtMs', 'armedAtStepIndex', 'state'];
+  core.writeJsonAtomically(journalFile(f, old), {
+    ...Object.fromEntries(fields.map(field => [field, old[field]])),
+    owner: null, phase: 'handover', createIntent: {
+      opRef: old.opRef, tag, stage: 'submitted', projectId: h.source.metadata.projectId,
+      sourceTitle: h.source.annotations.title, sourceModel: 'flash_lite', model: 'flash_lite', deliveryPolicy: 2,
+    },
+  });
+  f.model(owned);
+  h.source.state.runState = idle;
+  f.start();
+  await until(() => f.job().phase === 'cancelled');
+  assert.equal(f.job().reason, 'target_archived');
+  assert.equal(f.job().verifiedLegacyTargetId, archived.id);
+  assert.ok(h.calls.some(call => call.method === 'GetConversation' && call.body.conversationId === archived.id));
+
+  const later = await f.compact(owned, { keep: '另一个独立任务' });
+  assert.equal(later.content[0].text, queued);
+  assert.notEqual(f.job().ticket, old.ticket);
+  assert.equal(f.job().executionConversationId, undefined);
+  assert.ok(h.calls.every(call => ['GetConversation', 'ListConversations'].includes(call.method)));
 });
 
 test('actual installed worker reclaims a dead PID using its durable attempt and exact native wire shapes', async t => {

@@ -86,9 +86,10 @@ function observeSource(job, transcript) {
   function matchingInputs(attempt, textFor) {
     return attemptsFor(attempt).flatMap(record => {
       const text = textFor(record);
-      const input = inputs.find(step => !recognized.has(step) && step.text === text &&
+      const matches = inputs.filter(step => !recognized.has(step) && step.text === text &&
         step.stepIndex > record.watermark && (record.through === undefined || step.stepIndex <= record.through));
-      if (!input) return [];
+      const [input] = matches;
+      if (!input || (record.attemptNo !== undefined && matches.length !== 1)) return [];
       recognized.add(input);
       return [input];
     });
@@ -117,6 +118,14 @@ function observeSource(job, transcript) {
   return { checkpoint, otherInput, aborted, resume, turns };
 }
 
+function inheritedInput(job, input) {
+  if (!input.text || !job.routingDependencies?.length) return false;
+  const header = core.parseAppHandoverHeader(input.text);
+  return job.routingDependencies.some(({ conversationId, opRef }) =>
+    header ? header.sourceConversationId === conversationId && header.opRef === opRef :
+      /^[0-9a-f]{32}$/.test(opRef) && ['resume', 'source_model_unavailable'].some(purpose =>
+        [undefined, 1, 2, 3].some(attemptNo => input.text === core.appCompactResumeText({ opRef, purpose, attemptNo }))));
+}
 function coversSource(job, transcript) {
   const watermark = Math.max(job.armedAtStepIndex, job.compactAttempt?.watermark ?? -1,
     job.resumeAttempt?.watermark ?? -1, job.sourceWakeAttempt?.watermark ?? historicalWake(job)?.watermark ?? -1,
@@ -169,13 +178,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     ...key, nowMs: nowMs(), update: typeof update === 'function' ? update : () => update,
   });
 
-  function lifecycle(job, now) {
-    if (now >= job.createdAtMs + timing.ticketDeadlineMs) return 'ticket_deadline';
-    if (!job.receiptRequired) return;
-    if (job.receiptConfirmedAtMs == null && now >= job.createdAtMs + timing.receiptDeadlineMs) return 'receipt_expired';
-    if (job.receiptConfirmedAtMs != null && job.workStartedAtMs == null &&
-        now >= job.receiptConfirmedAtMs + timing.pickupDeadlineMs) return 'pickup_expired';
-  }
+  const lifecycle = (job, now) => core.appCompactLifecycleReason(job, now, timing);
 
   function sourceProgress(job, now, reason, abnormal) {
     const handover = job.phase === 'handover' && job.handoverProgress;
@@ -294,14 +297,18 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (cancelled.test(runState)) return { status: 'superseded', reason: 'source_cancelled' };
     const transcript = readTranscript({ conversationId, env });
     const observed = observeSource(job, transcript);
-    if (observed.otherInput) return { status: 'superseded', reason: 'source_user_input' };
+    if (observed.otherInput) return { status: 'superseded', reason: inheritedInput(job, observed.otherInput)
+      ? 'prior_source_delivery' : 'source_user_input' };
     if (observed.aborted) return { status: 'superseded', reason: 'source_cancelled' };
+    // A start verifies that attempt. Admission separately accounts for every issued delivery.
     if (transcript.complete && observed.resume && !possibleTarget(job)) {
       const reason = observed.resume.purpose === 'resume' ? 'resumed_in_place' : 'resumed_by_source_wake';
       return { status: 'resumed', reason };
     }
     if (!coversSource(job, transcript)) return { status: 'waiting', reason: 'waiting_for_transcript' };
-    if (runState !== idle) return { status: 'waiting', reason: 'waiting_for_idle' };
+    if (runState !== idle || core.appCompactNativeActive(transcript)) {
+      return { status: 'waiting', reason: 'waiting_for_idle' };
+    }
     return { status: 'ok', job, conversation, transcript, observed, signature: snapshotSignature(transcript) };
   }
 
@@ -324,7 +331,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       (job.receiptRequired && (job.receiptConfirmedAtMs == null || job.workStartedAtMs == null)) ||
       lifecycle(job, now) || budgetReason(sourceProgress(job, now), now) || stateChanged(job)) return false;
     const transcript = readTranscript({ conversationId: key.conversationId, env });
-    return coversSource(job, transcript) && snapshotSignature(transcript) === signature;
+    return coversSource(job, transcript) && !core.appCompactNativeActive(transcript) &&
+      snapshotSignature(transcript) === signature;
   }
 
   function quietStatus(key, job, signature) {
@@ -343,7 +351,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (fresh.status === 'resumed') return finish(key, 'completed', fresh.reason);
     if (fresh.status !== 'ok') return wait(key, fresh.reason, { abnormal: true });
     if (fresh.signature !== signature || fresh.job.phase !== before.phase ||
-        !canWrite(key, signature)) return wait(key, 'waiting_for_idle', { resetQuiet: true });
+        !canWrite(key, signature)) return wait(key, 'waiting_for_idle', { abnormal: true });
     let job = fresh.job;
     const purpose = kind === 'sourceWakeAttempt' ? 'source_model_unavailable' : 'resume';
     if (possibleTarget(job)) return wait(key, 'prior_target_unresolved', { abnormal: true });
@@ -376,6 +384,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         : await sendResume({ ...authorizedKey, purpose, attemptNo });
       if (result?.status === 'ok') {
         outcome = 'submitted';
+      } else if (result?.status === 'attempt_already_dispatched') {
+        outcome = 'unknown';
       } else {
         outcome = 'not_sent';
         reason = 'write_unauthorized';
@@ -479,7 +489,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         if (changed) return cancelSource(key, changed);
         const observed = observeSource(current, readTranscript({ conversationId, env }));
         if (observed.otherInput || observed.aborted) {
-          return cancelSource(key, observed.otherInput ? 'source_user_input' : 'source_cancelled');
+          const reason = observed.otherInput && inheritedInput(current, observed.otherInput)
+            ? 'prior_source_delivery' : observed.otherInput ? 'source_user_input' : 'source_cancelled';
+          return cancelSource(key, reason);
         }
       } else if (current.owner && core.appCompactOwnerIsCurrent(current.owner, current.claimedAtMs) !== false) {
         return timing.pollMs;
