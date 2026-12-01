@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { appCompactLockMember, appCompactOwnerIsCurrent, appCompactPidIsAlive, staleAppCompactLockMember } from './core.mjs';
+import { appCompactLockMember, appCompactPidIsAlive, staleAppCompactLockMember } from './core.mjs';
 
 export const COMPACT_CARD_URI = 'ui://compact-switch/compact-card.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -154,6 +154,52 @@ const appReasonLabel = {
   paused: '本会话的恢复已暂停',
   resumed_in_place: '已确认原会话起新一轮',
   resumed_in_new_conversation: '已确认新会话接续',
+  waiting_for_receipt: '正在等待调用方确认接单回执',
+  receipt_expired: '接单回执超时，工作单已关闭',
+  pickup_expired: '接单后执行器未在期限内拾取',
+  ticket_deadline: '整张工作单已到时限',
+  phase_deadline: '当前阶段已到时限',
+  no_progress: '当前阶段连续核对未取得进展',
+  prior_target_unresolved: '旧票的接续会话尚未确认结束',
+  resumed_by_source_wake: '已确认原会话唤醒并起新一轮',
+  source_wake_exhausted: '原会话唤醒已达重试上限',
+  source_resume_exhausted: '原地续跑已达重试上限',
+  creation_budget_exhausted: '空会话创建已达重试上限',
+  creation_scan_unavailable: '无法读取同项目会话列表',
+  creation_scan_incomplete: '同项目会话分页尚未核实完整',
+  creation_scan_pending: '正在扫描同项目会话标签',
+  creation_unconfirmed: '未能确定空会话创建结果',
+  creation_visibility_wait: '正在等待完整复查空会话',
+  legacy_creation_unconfirmed: '旧票可能已创建任务会话，创建结果未确认',
+  legacy_source_wake_unconfirmed: '旧票原会话唤醒结果未确认',
+  legacy_target_ambiguous: '旧票有多个可能的接续会话',
+  handover_deadline_exceeded: '换新阶段已到时限',
+  handover_rpc_unavailable: '宿主换新接口暂不可用',
+  target_selected: '已选定接续会话',
+  target_not_idle: '接续会话尚未空闲',
+  target_delivery_exhausted: '接续会话投递已达重试上限',
+  target_delivery_unconfirmed: '接续会话投递结果未确认',
+  target_empty_unconfirmed: '未能确认候选会话为空',
+  target_model_mismatch: '接续会话模型不符',
+  target_project_unconfirmed: '未能确认接续会话所属项目',
+  target_prompt_pending: '正在核对接续会话的首条输入',
+  target_retry_wait: '接续会话处于重试等待期',
+  target_rpc_unavailable: '接续会话暂不可读',
+  target_steps_unconfirmed: '接续会话的原生步骤未齐',
+  target_tag_unconfirmed: '未能确认候选会话的工作单标签',
+  target_transcript_unavailable: '接续会话记录暂不可读',
+  target_turn_pending: '正在核对接续回合',
+  target_archived: '接续会话已归档',
+  target_cancelled: '接续回合已取消',
+  target_paused: '接续会话已暂停',
+  target_user_input: '用户已在接续会话接手',
+  source_not_idle: '原会话尚未空闲',
+  source_steps_unconfirmed: '原会话的原生步骤未齐',
+  source_transcript_unavailable: '原会话记录暂不可读',
+  source_title_changed: '已接续，原标题已被修改',
+  source_title_pending: '已接续，正在核对原标题',
+  source_title_unavailable: '已接续，原标题暂不可读',
+  source_title_unconfirmed: '已接续、标题未确认',
   handover_unavailable: '自动换新模块暂不可用',
   source_model_unavailable: '宿主无法用原模型创建新会话',
   source_project_unavailable: '宿主无法在原项目创建新会话',
@@ -350,6 +396,14 @@ export function createMcpRuntime(core, {
     };
   }
 
+  function settleReceipt(key, reason) {
+    const result = core.settleAppCompactReceipt({ ...key, reason });
+    if (result.job?.receiptConfirmedAtMs != null || result.job?.phase === 'completed' ||
+      (result.status === 'not_required' && result.job.acceptedAtMs !== undefined)) return {};
+    if (!result.job) return { reason: 'superseded' };
+    return { reason: result.job.finishedAtMs !== undefined ? result.job.reason || result.job.phase : reason || 'executor_not_ready' };
+  }
+
   async function awaitAppReceipt(key, access) {
     const directory = core.appCompactDirectory(env);
     const start = Date.now();
@@ -357,34 +411,22 @@ export function createMcpRuntime(core, {
     const host = readAppCompactHost(directory);
     const warmUntil = Math.min(deadline, start + (host?.generation && appCompactPidIsAlive(host.pid) ? appTiming.warmMs : 0));
     let consideredRevival = false;
-    let staleOwner;
-    const currentOwner = (job) => {
-      const owner = job.owner;
-      if (!owner?.generation || owner.instanceId !== job.acceptedInstanceId || owner.instanceId === staleOwner) return false;
-      const verified = appCompactOwnerIsCurrent(owner);
-      if (verified === false) staleOwner = owner.instanceId;
-      return verified === true;
-    };
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
-      if (job.reason === 'permission_denied') return { reason: job.reason };
-      if (job.phase === 'completed') return {};
-      const currentAccess = appCompactAccess(core, env, pluginRoot);
-      if (currentAccess.reason) return { reason: currentAccess.reason };
-      if (job.acceptedAtMs !== undefined && job.finishedAtMs === undefined && currentOwner(job)) {
-        const latest = core.readAppCompactJob(key);
-        if (latest?.acceptedInstanceId === job.acceptedInstanceId && latest.finishedAtMs === undefined) return {};
-      }
+      if (job.receiptConfirmedAtMs != null || job.phase === 'completed') return {};
       if (job.finishedAtMs !== undefined) return { reason: job.reason || job.phase };
+      if (job.acceptedAtMs !== undefined) return settleReceipt(key);
+      const currentAccess = appCompactAccess(core, env, pluginRoot);
+      if (currentAccess.reason) return settleReceipt(key, currentAccess.reason);
       const now = Date.now();
-      if (now >= deadline) break;
-      if (!consideredRevival && now >= warmUntil) {
+      if (now >= deadline) return settleReceipt(key, job.reason === 'permission_denied' ? job.reason : 'executor_not_ready');
+      if (!consideredRevival && now >= warmUntil && job.reason !== 'permission_denied') {
         consideredRevival = true;
         withAppCompactLock(directory, 'manifest', () => {
           const latest = core.readAppCompactJob(key);
           if (!latest || latest.reason === 'permission_denied' || latest.finishedAtMs !== undefined ||
-            (latest.acceptedAtMs !== undefined && currentOwner(latest))) return;
+            latest.acceptedAtMs !== undefined) return;
           const current = appCompactAccess(core, env, pluginRoot);
           if (current.reason || current.revision !== access.revision) return;
           const last = Number(/^(\d+)-/.exec(current.revision)?.[1]);
@@ -395,9 +437,28 @@ export function createMcpRuntime(core, {
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, deadline - now)));
     }
-    const reason = 'executor_not_ready';
-    core.updateAppCompactJob({ ...key, update: job => job.reason ? undefined : { reason } });
-    return { reason };
+  }
+
+  async function askHostToCheckPriorTarget(job, access) {
+    if (access.reason) return false;
+    const key = { conversationId: job.conversationId, ticket: job.ticket, env };
+    const now = Date.now();
+    const result = core.maintainAppCompactJob({
+      ...key, nowMs: now, notify: true, update: latest => {
+        if (latest.targetExecutionSettledAtMs == null) {
+          return { targetCheckRequestedAtMs: Math.max(now, (latest.targetCheckRequestedAtMs ?? 0) + 1) };
+        }
+      },
+    });
+    const deadline = now + appTiming.coldMs;
+    if (result.status !== 'ok') return result.status === 'superseded';
+    for (;;) {
+      const latest = core.readAppCompactJob(key);
+      if (!latest || latest.targetExecutionSettledAtMs != null) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, remaining)));
+    }
   }
 
   async function requestAppCompact(conversationId, args) {
@@ -407,54 +468,55 @@ export function createMcpRuntime(core, {
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
     const detail = { conversationId, keepChars: [...keep].length };
+    const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
+      const state = loadSessionState(conversationId, env, 'antigravity');
+      applyUpdates(state, args, { preserveGoal: true });
+      const transcript = core.readAppCompactTranscript({ conversationId, env });
+      state.autoGoal ||= transcript.firstUserRequest || undefined;
+      state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
+      const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
+      const nowMs = Math.max(Date.now(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
+      state.keep = keep;
+      state.keepUpdatedAt = new Date(nowMs).toISOString();
+      state.lastStaleKeepWarnTokens = 0;
+      state.pendingContinuePrompt = continuePrompt;
+      state.lastRecoveryModelStepIndex = null;
+      state.pendingCompact = {
+        host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
+        armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
+      };
+      return core.issueAppCompactJob({
+        conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
+        beforeIssue: () => saveSessionState(conversationId, state, env, 'antigravity', nowMs),
+      });
+    });
     let job;
     try {
-      job = withAppCompactLock(directory, `issue-${conversationId}`, () => {
-        const state = loadSessionState(conversationId, env, 'antigravity');
-        applyUpdates(state, args, { preserveGoal: true });
-        const transcript = core.readAppCompactTranscript({ conversationId, env });
-        state.autoGoal ||= transcript.firstUserRequest || undefined;
-        state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
-        const current = core.readAppCompactJob({ conversationId, env });
-        const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
-        if (current && current.finishedAtMs === undefined && appCompactStateMatches(state, current) &&
-          state.pendingCompact.appInputStepIndex === appInputStepIndex &&
-          current.state.keep === keep && current.state.continuePrompt === continuePrompt &&
-          ['goal', 'role', 'board'].every(field => current.state[field] === state[field])) return current;
-
-        const nowMs = Math.max(Date.now(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
-        state.keep = keep;
-        state.keepUpdatedAt = new Date(nowMs).toISOString();
-        state.lastStaleKeepWarnTokens = 0;
-        state.pendingContinuePrompt = continuePrompt;
-        state.lastRecoveryModelStepIndex = null;
-        state.pendingCompact = {
-          host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
-          armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
-        };
-        // Commit hook recovery state before publishing the sidecar's wake-up pointer.
-        saveSessionState(conversationId, state, env, 'antigravity', nowMs);
-        return core.issueAppCompactJob({ conversationId, state, transcript, continuePrompt, env, nowMs });
-      });
+      job = issue();
+      if (job.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) job = issue();
     } catch (err) {
       if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
       return appReply(false, { ...detail, reason: 'request_not_saved' });
     }
-    const key = { conversationId, ticket: job.ticket, env };
-    const access = appCompactAccess(core, env, pluginRoot);
-    if (access.reason) {
-      try {
-        core.updateAppCompactJob({ ...key, update: () => ({ reason: access.reason }) });
-      } catch {
-        // The access decision still holds if a concurrent job writer owns the status.
-      }
-      return appReply(false, { ...detail, reason: access.reason });
+    if (job.issueBlockedReason) {
+      const targetId = job.newConversationId || (job.executionConversationId !== conversationId ? job.executionConversationId : undefined) ||
+        job.createIntent?.responseId;
+      const reason = job.issueBlockedReason;
+      const text = `${unavailable}。旧票的接续会话${targetId ? ` ${targetId}` : ''}尚未确认结束。`;
+      const reply = appReply(false, { ...detail, reason, priorPhase: job.phase, priorReason: job.reason, targetId });
+      reply.content[0].text = text;
+      return reply;
     }
+    const key = { conversationId, ticket: job.ticket, env };
     try {
-      const { reason } = await awaitAppReceipt(key, access);
+      const access = appCompactAccess(core, env, pluginRoot);
+      if (access.reason && job.receiptConfirmedAtMs != null) return appReply(false, { ...detail, reason: access.reason });
+      const { reason } = access.reason ? settleReceipt(key, access.reason) : await awaitAppReceipt(key, access);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) });
     } catch {
-      return appReply(false, { ...detail, reason: 'executor_not_ready' });
+      // The ticket lock decides whether the worker accepted this request before a refusal.
+      const { reason } = settleReceipt(key, 'executor_not_ready');
+      return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) });
     }
   }
 
@@ -466,15 +528,27 @@ export function createMcpRuntime(core, {
     const support = host ? '已观测到宿主握手（observed）' : '尚未确认宿主支持（unconfirmed）';
     const phase = {
       pending: '待接单', waiting: '等待本轮结束', compact: '等待压缩检查点', resume: '等待续跑回执',
-      handover: '等待换新接续', completed: '已接续', cancelled: '已停止', source_wake: '等待原会话继续',
+      handover: '等待换新接续', completed: '已接续', cancelled: '已停止', failed: '未接续',
+      source_wake: '等待原会话继续',
     }[job?.phase];
-    const reason = access.reason || job?.reason;
-    const fallback = job?.createIntent?.stage === 'model_unavailable' ? job.createIntent.reason : undefined;
-    const status = [...new Set([reason === 'source_model_unavailable' && fallback ? fallback : reason, fallback])]
-      .filter(Boolean).map(code => appReasonLabel[code] || code).join(' · ');
-    const next = job?.phase === 'pending' && reason ? ` · ${unavailable}` : '';
-    return `- App 自动压缩：${support}${phase ? ` · ${phase}` : ''}${status ? ` · ${status}` : ''}${next}` +
-      (job?.newConversationId ? ` · 接续会话 ${job.newConversationId}` : '');
+    const statuses = [...new Set([job?.reason, access.reason])].filter(Boolean)
+      .map(code => appReasonLabel[code] ?? '宿主结果尚未确认');
+    const target = job?.newConversationId || (job?.executionConversationId !== conversationId ? job?.executionConversationId : undefined) ||
+      (job?.routingPolicy !== 3 ? job?.createIntent?.responseId : undefined);
+    const attempts = job && [
+      ['压缩', job.compactAttempt?.count], ['原地续跑', job.resumeAttempt?.count],
+      ['原会话唤醒', job.sourceWakeAttempt?.count ?? (job.createIntent?.wake ? 1 : 0)],
+      ['空会话创建', job.createIntent?.attempts?.length],
+      ['目标投递', job.targetAttempt?.count], ['原标题标记', job.sourceTitleAttempt?.count],
+    ].filter(([, count]) => Number.isSafeInteger(count) && count > 0).map(([label, count]) => `${label} ${count} 次`);
+    const checked = job?.lastCheckedAtMs ?? job?.finishedAtMs;
+    return '- App 自动压缩：' + [
+      support, phase, ...statuses,
+      job?.phase === 'pending' && statuses.length ? unavailable : undefined,
+      target && `接续会话 ${target}`,
+      attempts?.length ? attempts.join('、') : job?.finishedAtMs !== undefined ? '投递 0 次' : undefined,
+      Number.isFinite(checked) && `最后核对 ${new Date(checked).toISOString()}`,
+    ].filter(Boolean).join(' · ');
   }
 
   function resolveSessionContext(msg, explicitId) {
