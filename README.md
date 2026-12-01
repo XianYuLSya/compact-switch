@@ -129,7 +129,7 @@ claude plugin validate .
 claude plugin test .
 
 # 运行 Google Antigravity 插件测试
-node --test antigravity/tests/agy-compact-switch.test.mjs
+node --test "antigravity/tests/*.test.mjs"
 ```
 
 代码采用 [MIT 许可证](LICENSE)。
