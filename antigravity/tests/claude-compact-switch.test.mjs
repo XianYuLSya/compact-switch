@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
+import { runClaudeHook } from '../hooks/claude-hook.mjs';
+import { installClaudeCompactSwitch } from '../install.mjs';
+import * as core from '../src/core.mjs';
+import { createMcpRuntime } from '../src/mcp-runtime.mjs';
+
+const keep = '  原样\r\n下一步 🧪\n ';
+const goal = ' 原始目标\n逐字保留 ';
+const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const writeJson = (file, value) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value));
+};
+
+function sandbox(t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-switch-claude-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const home = path.join(base, 'home');
+  const cwd = path.join(base, 'cwd');
+  fs.mkdirSync(cwd);
+  return { base, home, cwd, env: {
+    USERPROFILE: home, HOME: home, COMPACT_SWITCH_CLI_POLL_MS: '5', COMPACT_SWITCH_CLI_MAX_POLLS: '8',
+    COMPACT_SWITCH_CLAUDE_EXE: fileURLToPath(new URL('fixtures/claude-cli.mjs', import.meta.url)),
+    COMPACT_SWITCH_TEST_CALLS: path.join(base, 'cli.jsonl'),
+  } };
+}
+
+function session(box, id = randomUUID()) {
+  const { cwd, home, env } = box;
+  const host = 'claude';
+  const transcriptPath = core.resolveClaudeTranscriptPath({ id, cwd, env, home });
+  const args = { host, conversationId: id, cwd, transcriptPath, env };
+  const hook = (event, data) => runClaudeHook({
+    hook_event_name: event, cwd, session_id: id, transcript_path: transcriptPath, ...data,
+  }, env);
+  const append = row => {
+    fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+    fs.appendFileSync(transcriptPath, JSON.stringify({
+      sessionId: id, cwd, timestamp: new Date().toISOString(), uuid: randomUUID(), ...row,
+    }) + '\n');
+  };
+  const load = () => core.loadSessionState(id, env, host);
+  const arm = () => {
+    const state = load();
+    Object.assign(state, { goal, keep });
+    const pending = core.armPendingCompactTicket({
+      host, state, transcript: core.inspectHostTranscript(args), continuePrompt: '继续第一件事', env,
+    });
+    core.saveSessionState(id, state, env, host);
+    return pending.ticket;
+  };
+  hook('SessionStart', { source: 'startup' });
+  hook('UserPromptSubmit', { prompt: 'seed' });
+  append({ type: 'user', message: { content: 'seed' } });
+  return { args, id, hook, append, load, arm };
+}
+
+test('Claude-only install preserves foreign config, unlinks skill junction, and verifies a recoverable backup', t => {
+  const { base, home } = sandbox(t);
+  const configPath = path.join(home, '.claude.json');
+  const settingsPath = path.join(home, '.claude', 'settings.json');
+  const plugins = path.join(home, '.claude', 'plugins');
+  const legacy = 'compact-switch@work-workflow';
+  const registryPath = path.join(plugins, 'installed_plugins.json');
+  const cache = path.join(plugins, 'cache', 'work-workflow', 'compact-switch');
+  const skillDir = path.join(home, '.claude', 'skills', 'compact-switch');
+  const linked = path.join(base, 'keep-original');
+  fs.mkdirSync(linked);
+  fs.writeFileSync(path.join(linked, 'SKILL.md'), 'outside skill');
+  fs.mkdirSync(path.dirname(skillDir), { recursive: true });
+  fs.symlinkSync(linked, skillDir, process.platform === 'win32' ? 'junction' : 'dir');
+  writeJson(path.join(cache, '0.2.0', 'plugin.json'), { version: '0.2.0' });
+  writeJson(path.join(cache, '0.2.1', 'plugin.json'), { version: '0.2.1' });
+  const other = { type: 'command', command: 'independent' };
+  const oldSettings = { env: { ACCEPT: 'yes' }, enabledPlugins: { [legacy]: true, 'other@work-workflow': true },
+    hooks: { UserPromptSubmit: [{ hooks: [other] }] } };
+  const oldConfig = { custom: { abc: 1 }, mcpServers: { other: { command: 'other' } } };
+  const oldRegistry = { version: 2, plugins: { [legacy]: [{ version: '0.2.0' }],
+    'other@work-workflow': [{ version: '0.2.0' }] } };
+  writeJson(configPath, oldConfig);
+  writeJson(settingsPath, oldSettings);
+  writeJson(registryPath, oldRegistry);
+
+  const install = installClaudeCompactSwitch({ homeDir: home });
+  const config = readJson(configPath);
+  assert.deepEqual(config.mcpServers.other, oldConfig.mcpServers.other);
+  assert.deepEqual(config.custom, oldConfig.custom);
+  assert.deepEqual(config.mcpServers['compact-switch'].args, [install.mcpServerPath, '--host', 'claude']);
+  const settings = readJson(settingsPath);
+  assert.deepEqual(settings.env, oldSettings.env);
+  assert.deepEqual(settings.hooks.UserPromptSubmit[0].hooks, [other]);
+  assert.deepEqual(settings.enabledPlugins, { 'other@work-workflow': true });
+  assert.deepEqual(readJson(registryPath).plugins, { 'other@work-workflow': [{ version: '0.2.0' }] });
+  assert.equal(fs.existsSync(path.join(cache, '0.2.0')), false);
+  assert.equal(fs.existsSync(path.join(cache, '0.2.1', 'plugin.json')), true);
+  assert.equal(fs.lstatSync(skillDir).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(path.join(linked, 'SKILL.md'), 'utf8'), 'outside skill');
+  assert.equal(fs.readFileSync(install.skillPath, 'utf8'),
+    fs.readFileSync(new URL('../skills/compact-switch/SKILL.md', import.meta.url), 'utf8'));
+  assert.deepEqual(readJson(path.join(install.backupPath, 'files', '.claude.json')), oldConfig);
+  assert.deepEqual(readJson(path.join(install.backupPath, 'files', '.claude', 'settings.json')), oldSettings);
+  assert.equal(readJson(path.join(install.backupPath, 'legacy-cache', 'plugin.json')).version, '0.2.0');
+  assert.ok(core.sameClaudePath(readJson(path.join(install.backupPath, 'restore.json')).skillLink.target, linked));
+  assert.equal(fs.existsSync(path.join(home, '.gemini')), false);
+  assert.equal(installClaudeCompactSwitch({ homeDir: home }).changed, false);
+});
+
+test('Claude MCP uses its own session and restores the exact goal and keep once, per native boundary', async t => {
+  const box = sandbox(t);
+  const a = session(box);
+  const b = session(box);
+  const runtime = createMcpRuntime(core, {
+    argv: ['--host', 'claude'], cwd: box.cwd, env: {
+      ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1',
+    },
+  });
+  await runtime.handleToolCall('compact_switch_compact', { keep, goal, mode: 'inject_now' },
+    { params: { _meta: { 'antigravity.google/conversation_id': b.id } } });
+  assert.equal(a.load().keep, keep);
+  assert.equal(b.load().keep, undefined);
+  assert.equal(b.hook('UserPromptSubmit', { prompt: 'unrelated' }).hookSpecificOutput, undefined);
+  assert.match(a.hook('PreCompact', { trigger: 'manual' }), /compaction summary/);
+  a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
+  const first = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
+  assert.ok(first.additionalContext.includes(goal.trim()));
+  assert.ok(first.additionalContext.includes(keep));
+  assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
+  assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
+
+  const env = { ...box.env, CLAUDE_CODE_SESSION_ID: a.id };
+  a.hook('SessionEnd', { reason: 'clear' });
+  assert.equal(core.resolveClaudeCallerSession({ cwd: box.cwd, env, pid: 101 }), undefined);
+  writeJson(path.join(box.home, '.claude', 'sessions', '101.json'), { cwd: box.cwd, pid: 101, sessionId: b.id });
+  assert.equal(core.resolveClaudeCallerSession({ cwd: box.cwd, env, pid: 101 }), b.id);
+  assert.equal(core.resolveClaudeCallerSession({ cwd: box.base, env, pid: 101 }), undefined);
+});
+
+test('Claude tickets require both the bound Stop and a later turn end, and a new input invalidates a ticket', t => {
+  const box = sandbox(t);
+  const a = session(box);
+  const ticket = a.arm();
+  const consume = force => core.consumePendingCompactTicket({ ...a.args, ticket, force });
+  a.hook('Stop');
+  assert.equal(consume(true).status, 'waiting');
+  a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+  assert.equal(consume().status, 'waiting');
+  a.append({ type: 'system', subtype: 'turn_duration', durationMs: 12 });
+  assert.equal(consume().idleTrigger, 'claude_turn_done');
+  assert.equal(consume().status, 'already_consumed');
+
+  const b = session(box);
+  const stale = b.arm();
+  b.hook('UserPromptSubmit', { prompt: 'new source turn' });
+  assert.equal(core.consumePendingCompactTicket({ ...b.args, ticket: stale }).reason, 'invalidated');
+});
+
+for (const native of [true, false]) {
+  test(`Claude daemon uses ${native ? 'verified native boundary' : 'same-cwd clean continuation without a boundary'}`, async t => {
+    const box = sandbox(t);
+    box.env.COMPACT_SWITCH_TEST_NATIVE = native ? '1' : '0';
+    const a = session(box);
+    const other = session(box);
+    const ticket = a.arm();
+    const args = { ...a.args, id: a.id, ticket };
+    a.append({ type: 'system', subtype: 'turn_duration', durationMs: 1 });
+    assert.equal(core.consumePendingCompactTicket(a.args).status, 'already_consumed');
+    assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).status, 'waiting');
+    a.hook('Stop');
+    const results = await Promise.all([runCliAutoCompact(args), runCliAutoCompact(args)]);
+    const result = results.find(r => r.ok);
+    assert.ok(result, JSON.stringify(results));
+    assert.equal(results.find(r => !r.ok).reason, 'already_consumed');
+    assert.equal(result.stage, native ? 'resume' : 'clean');
+    assert.equal(result.targetId === a.id, native);
+    const calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].argv.slice(0, 2), ['--resume', a.id]);
+    assert.match(calls[0].argv.at(-1), /^\/compact /);
+    assert.equal(calls[1].cwd, box.cwd);
+    assert.equal(calls[1].argv.at(-1), '继续第一件事');
+    assert.ok(calls[1].injected.includes(goal));
+    assert.ok(calls[1].injected.includes(keep));
+    assert.equal(calls[1].repeated, undefined);
+    assert.equal(other.load().keep, undefined);
+  });
+}

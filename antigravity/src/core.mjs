@@ -99,17 +99,17 @@ export function detectHost({ argv = [], env = process.env } = {}) {
     const a = String(argv[i] || '');
     if (a === '--host' && argv[i + 1]) {
       const v = String(argv[i + 1]).trim().toLowerCase();
-      if (v === 'codex' || v === 'antigravity') return v;
+      if (v === 'codex' || v === 'antigravity' || v === 'claude') return v;
     }
     if (a.startsWith('--host=')) {
       const v = a.slice('--host='.length).trim().toLowerCase();
-      if (v === 'codex' || v === 'antigravity') return v;
+      if (v === 'codex' || v === 'antigravity' || v === 'claude') return v;
     }
   }
   if (env.FUTUREAIDE_MANAGED_TARGET === 'codex-cli') return 'codex';
   if (env.FUTUREAIDE_MANAGED_TARGET === 'agy-cli') return 'antigravity';
   const explicitEnv = env.COMPACT_SWITCH_HOST?.trim().toLowerCase();
-  if (explicitEnv === 'codex' || explicitEnv === 'antigravity') return explicitEnv;
+  if (explicitEnv === 'codex' || explicitEnv === 'antigravity' || explicitEnv === 'claude') return explicitEnv;
   if (
     (env.CODEX_THREAD_ID?.trim() || env.CODEX_CI?.trim()) &&
     !env.ANTIGRAVITY_CONVERSATION_ID?.trim()
@@ -207,6 +207,10 @@ export function futureAideSessionKey(env = process.env) {
 }
 
 export function resolveStateRoot(env = process.env, host = 'antigravity') {
+  if (host === 'claude') {
+    return path.resolve(env.COMPACT_SWITCH_CLAUDE_DIR ||
+      path.join(resolveHomeDir(env), '.agents', 'compact-switch', 'claude'));
+  }
   if (host === 'codex') {
     const explicitCodex = env.COMPACT_SWITCH_CODEX_DIR?.trim();
     if (explicitCodex) return path.resolve(explicitCodex);
@@ -1519,6 +1523,16 @@ export function saveSessionState(conversationId, state, env = process.env, host 
   return commitSessionState(conversationId, state, env, host, nowMs, mergeSessionChanges);
 }
 
+export function updateClaudeSessionState(id, env, update) {
+  if (!isClaudeSessionId(id)) return;
+  let output;
+  commitSessionState(id, {}, env, 'claude', Date.now(), state => {
+    output = update(state);
+    return output === undefined ? null : state;
+  });
+  return output;
+}
+
 function commitSessionState(conversationId, state, env, host, nowMs, mergeChanges) {
   const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -2392,6 +2406,150 @@ export function inspectCodexTranscript({
   };
 }
 
+export function isClaudeSessionId(id) {
+  return typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+}
+
+export function sameClaudePath(a, b) {
+  return typeof a === 'string' && path.isAbsolute(a) &&
+    typeof b === 'string' && path.isAbsolute(b) && path.relative(a, b) === '';
+}
+
+export function resolveClaudeCallerSession({ cwd, env = process.env, pid = process.ppid }) {
+  // The stdio environment is fixed at launch. Claude refreshes this per-process record on /clear and /resume.
+  const config = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(resolveHomeDir(env), '.claude'));
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    const record = safeReadTextFile(path.join(config, 'sessions', `${pid}.json`));
+    if (record.ok) {
+      try {
+        const current = JSON.parse(record.text);
+        if (current.pid === pid && sameClaudePath(current.cwd, cwd) && isClaudeSessionId(current.sessionId)) {
+          return current.sessionId;
+        }
+      } catch { /* ignore incomplete registration */ }
+    }
+  }
+  const id = env.CLAUDE_CODE_SESSION_ID;
+  if (isClaudeSessionId(id) && !loadSessionState(id, env, 'claude').claudeLaunch?.closed) return id;
+}
+
+export function resolveClaudeTranscriptPath({ id, cwd, explicitPath, env, home }) {
+  if (!isClaudeSessionId(id) || !path.isAbsolute(cwd)) return;
+  const config = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+  const projects = path.join(config, 'projects');
+  let canonical = cwd;
+  try { canonical = fs.realpathSync.native(cwd); } catch { /* missing workspace */ }
+  const custom = env.CLAUDE_CONFIG_DIR && env.CLAUDE_CODE_PROJECT_DIR_NAME;
+  const encoded = custom && /^[A-Za-z0-9_-]+$/.test(custom)
+    ? custom : canonical.replace(/[^a-zA-Z0-9-]/g, '-');
+  if (explicitPath) {
+    const relative = path.relative(projects, explicitPath).split(path.sep);
+    if (relative.length === 2 && !['..', '.'].includes(relative[0]) &&
+        relative[1].toLowerCase() === `${id.toLowerCase()}.jsonl` && path.isAbsolute(explicitPath)) {
+      return explicitPath;
+    }
+    return;
+  }
+  return path.join(projects, encoded, `${id}.jsonl`);
+}
+
+export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
+  const file = resolveClaudeTranscriptPath({ id, cwd, explicitPath, env, home });
+  const view = {
+    exists: false, path: file, bytes: 0, lineCount: 0, firstUserRequest: '',
+    latestContextTokens: 0, maxContextTokensSeen: 0,
+    lastStepIndex: -1, lastCompactStepIndex: -1, terminalStepIndex: -1, lifecycleEvents: [],
+  };
+  if (!file) return view;
+  let source;
+  try { source = fs.readFileSync(file, 'utf8'); } catch { return view; }
+  view.exists = true;
+  view.bytes = Buffer.byteLength(source);
+  const lines = source.split(/\r?\n/);
+  if (!source.endsWith('\n')) lines.pop();
+  let lastAssistant;
+  for (const [stepIndex, line] of lines.entries()) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row?.sessionId !== id || row.isSidechain || (row.cwd && !sameClaudePath(row.cwd, cwd))) continue;
+    view.validSession = true;
+    view.lastStepIndex = stepIndex;
+    view.lastStepCreatedAtMs = Date.parse(row.timestamp) || 0;
+    if (row.type === 'system' && row.subtype === 'compact_boundary' && row.uuid) {
+      view.hasCompletedCompaction = true;
+      view.lastCompactStepIndex = stepIndex;
+      view.compactBoundary = row.uuid;
+      view.compactTrigger = row.compactMetadata?.trigger;
+      view.preCompactContextTokens = row.compactMetadata?.preTokens;
+      view.latestContextTokens = 0;
+      continue;
+    }
+    if (row.type === 'user' && !row.isMeta && !row.isCompactSummary) {
+      const content = row.message?.content;
+      const value = typeof content === 'string' ? content : Array.isArray(content)
+        ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
+      if (value && !value.startsWith('<command-name>') && !value.startsWith('<local-command-') &&
+          !value.startsWith('[Request interrupted by user')) {
+        view.lastInputStepIndex = stepIndex;
+        lastAssistant = undefined;
+        view.firstUserRequest ||= value;
+        view.lifecycleEvents.push({ kind: 'user', stepIndex, timestampMs: view.lastStepCreatedAtMs });
+      }
+    }
+    if (row.type === 'assistant') {
+      lastAssistant = !row.isApiErrorMessage && row.message?.stop_reason === 'end_turn'
+        ? { stepIndex, at: view.lastStepCreatedAtMs } : undefined;
+      const usage = row.message?.usage;
+      const used = (usage?.input_tokens || 0) + (usage?.cache_creation_input_tokens || 0) +
+        (usage?.cache_read_input_tokens || 0) + (usage?.output_tokens || 0);
+      if (used > 0) {
+        view.latestContextTokens = used;
+        view.maxContextTokensSeen = Math.max(view.maxContextTokensSeen, used);
+        view.model = row.message.model;
+        view.lastTokenStepIndex = stepIndex;
+      }
+    }
+    if (row.type === 'system' && row.subtype === 'turn_duration') {
+      view.terminalStepIndex = stepIndex;
+      view.terminalCreatedAtMs = view.lastStepCreatedAtMs;
+    }
+  }
+  view.lineCount = lines.filter(Boolean).length;
+  view.lastAssistant = lastAssistant;
+  return view;
+}
+
+export function resolveClaudeExecutable(env = process.env) {
+  const home = resolveHomeDir(env);
+  const localAppData = resolveLocalAppData(env);
+  const regular = file => fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+  const explicit = env.COMPACT_SWITCH_CLAUDE_EXE?.trim();
+  if (explicit && regular(explicit)) return path.resolve(explicit);
+  const local = path.join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
+  if (regular(local)) return local;
+  if (process.platform === 'win32') {
+    const data = path.join(localAppData, 'Claude-Data');
+    const dirs = dir => {
+      try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()); }
+      catch { return []; }
+    };
+    const candidates = [];
+    for (const install of dirs(data)) {
+      const code = path.join(data, install.name, 'claude-code');
+      for (const version of dirs(code)) {
+        const root = path.join(code, version.name);
+        for (const build of dirs(root)) {
+          const file = path.join(root, build.name, 'claude.exe');
+          if (regular(file)) candidates.push({ file, version: version.name });
+        }
+      }
+    }
+    candidates.sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true }));
+    if (candidates.length) return candidates[0].file;
+  }
+  return process.platform === 'win32' ? 'claude.exe' : 'claude';
+}
+
 export function inspectHostTranscript({
   host = 'antigravity',
   conversationId,
@@ -2401,6 +2559,20 @@ export function inspectHostTranscript({
 } = {}) {
   if (host === 'codex') {
     return inspectCodexTranscript({ threadId: conversationId, cwd, explicitPath, env });
+  }
+  if (host === 'claude') {
+    const launch = isClaudeSessionId(conversationId)
+      ? loadSessionState(conversationId, env, host).claudeLaunch : undefined;
+    const local = launch && sameClaudePath(launch.cwd, cwd) ? launch : undefined;
+    const view = inspectClaudeTranscript({
+      id: conversationId, cwd, explicitPath: explicitPath ?? local?.transcriptPath,
+      env, home: resolveHomeDir(env),
+    });
+    if (local && sameClaudePath(local.transcriptPath, view.path)) {
+      view.activeTurnId = local.turn?.id;
+      view.claudeTurn = local.turn;
+    }
+    return view;
   }
   return inspectTranscript(conversationId, explicitPath, env);
 }
@@ -2824,12 +2996,14 @@ export function armPendingCompactTicket({
     armedAtCompactStepIndex: transcript?.lastCompactStepIndex,
     armedTurnId: transcript?.activeTurnId || null,
     createdAtMs: nowMs,
-    expiresAtMs: nowMs + positiveInteger(env.COMPACT_SWITCH_TICKET_TTL_MS, DEFAULT_TICKET_TTL_MS),
+    expiresAtMs: nowMs + positiveInteger(env.COMPACT_SWITCH_TICKET_TTL_MS,
+      host === 'claude' ? 300000 : DEFAULT_TICKET_TTL_MS),
     slashCommand,
     cardAction,
     consumedAt: null,
     reportStatus: null,
     reportDetail: null,
+    ...(host === 'claude' && { continuePrompt: cleanContinuePrompt(continuePrompt) }),
   };
   state.pendingCompact = pending;
   return pending;
@@ -2917,10 +3091,18 @@ export function consumePendingCompactTicket({
   });
 
   const codex = effectiveHost === 'codex';
+  const claude = effectiveHost === 'claude';
   const armedStep = typeof pending.armedAtStepIndex === 'number' ? pending.armedAtStepIndex : -1;
   const events = Array.isArray(transcript.lifecycleEvents) ? transcript.lifecycleEvents : [];
 
-  if (armedStep >= 0) {
+  if (claude) {
+    const turn = transcript.claudeTurn;
+    if (turn && (turn.id !== pending.armedTurnId ||
+        (transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1)))) {
+      markTicketInvalidated(conversationId, pending, env, host, nowMs);
+      return { status: 'already_consumed', reason: 'invalidated' };
+    }
+  } else if (armedStep >= 0) {
     const postArmEvents = events.filter((ev) => ev.stepIndex > armedStep);
     const invalidated = postArmEvents.some(
       (ev) =>
@@ -2982,14 +3164,19 @@ export function consumePendingCompactTicket({
       ? terminalStep > armedStep &&
         (!pending.armedTurnId || !transcript.terminalTurnId || transcript.terminalTurnId === pending.armedTurnId)
       : terminalStep >= 0 && terminalTs >= pending.createdAtMs;
-  const plannerIdle =
+  const turn = transcript.claudeTurn;
+  const claudeIdle = claude && transcript.validSession && turn?.id && turn.id === pending.armedTurnId &&
+    turn.stoppedAt >= pending.createdAtMs && transcript.lastInputStepIndex <= armedStep &&
+    (transcript.terminalStepIndex > armedStep ||
+      (turn.ended && transcript.lastAssistant?.stepIndex > armedStep));
+  const plannerIdle = claude ? claudeIdle :
     hasTurnBinding &&
     transcript.lastStepType === (codex ? 'TASK_COMPLETE' : 'PLANNER_RESPONSE') &&
     transcript.lastStepStatus === 'DONE' &&
     !running;
 
   const missingActivity = !transcript.exists || (!transcript.lastStepCreatedAtMs && !transcript.lastStepType);
-  const timeoutIdle = !pending.cardAction && !running && missingActivity &&
+  const timeoutIdle = !claude && !pending.cardAction && !running && missingActivity &&
     (force || nowMs - pending.createdAtMs >= 6500);
 
   if (!plannerIdle && !timeoutIdle) {
@@ -3015,7 +3202,7 @@ export function consumePendingCompactTicket({
     if (err.code === 'EEXIST') return { status: 'already_consumed' };
     throw err;
   }
-  const idleTrigger = plannerIdle ? 'planner_done' : force ? 'manual_force' : 'timeout_fallback';
+  const idleTrigger = claude ? 'claude_turn_done' : plannerIdle ? 'planner_done' : force ? 'manual_force' : 'timeout_fallback';
   latest.pendingCompact.consumedAt = new Date(nowMs).toISOString();
   latest.pendingCompact.idleTrigger = idleTrigger;
   saveSessionState(conversationId, latest, env, host, nowMs);
@@ -3028,6 +3215,8 @@ export function consumePendingCompactTicket({
     slashCommand: pending.slashCommand,
     handoverPrompt: buildHandoverPrompt({ conversationId, state: latest, env }),
     idleTrigger,
+    ...(claude && { continuePrompt: pending.continuePrompt, transcriptPath: transcript.path,
+      compactBoundary: transcript.compactBoundary, turnId: turn.id }),
   };
 }
 

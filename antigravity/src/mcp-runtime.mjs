@@ -315,6 +315,7 @@ export function createMcpRuntime(core, {
     loadSessionState,
     normalizeHandoverCleanupOptions,
     performProactiveHandover,
+    resolveClaudeCallerSession,
     resolveFutureAideTurnSession,
     resolveRoleFiles,
     safeReadTextFile,
@@ -514,6 +515,12 @@ export function createMcpRuntime(core, {
 
   function resolveSessionContext(msg, explicitId) {
     const fromMeta = appNativeId(msg);
+    if (defaultHost === 'claude' && !managed) {
+      const convId = resolveClaudeCallerSession({ cwd, env });
+      if (!convId) throw new Error('Claude Code did not provide a session ID.');
+      const transcript = inspectHostTranscript({ host: 'claude', conversationId: convId, cwd, env });
+      return { host: 'claude', convId, transcript, hasRealSessionId: true };
+    }
     const host = !managed && defaultHost !== 'claude' && fromMeta ? 'antigravity' : defaultHost;
     const turn = managed ? resolveFutureAideTurnSession(env, host) : {};
     const nativeIds = { antigravity: env.ANTIGRAVITY_CONVERSATION_ID, codex: env.CODEX_THREAD_ID, claude: env.CLAUDE_SESSION_ID };
