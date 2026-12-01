@@ -373,8 +373,8 @@ test('two proven compact misses call the frozen handover once; transient read fa
       assert.equal(state.keep, keep);
       assert.equal(evidence.conversation.id, owned);
       const key = { conversationId, ticket, owner: evidence.owner, env };
-      core.updateAppCompactJob({ ...key, update: () => ({ createIntent: { opRef: f.job().opRef } }) });
-      core.bindAppHandoverTarget({ ...key, newConversationId: 'next-native' });
+      core.updateAppCompactJob({ ...key, update: () => ({ createIntent: { opRef: f.job().opRef, stage: 'submitted' } }) });
+      assert.equal(core.bindAppHandoverTarget({ ...key, newConversationId: 'next-native' }).status, 'ok');
       return { status: 'completed', newConversationId: 'next-native' };
     },
   });

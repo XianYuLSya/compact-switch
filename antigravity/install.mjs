@@ -208,6 +208,7 @@ export function installAntigravityAppPlugin({
     'plugin.json',
     'assets/logo.svg',
     'src/core.mjs',
+    'src/app-handover.mjs',
     'src/mcp-server.mjs',
     'src/mcp-runtime.mjs',
     'hooks/hook-runner.mjs',
@@ -218,10 +219,6 @@ export function installAntigravityAppPlugin({
     'ui/compact-card.html',
     'skills/compact-switch/SKILL.md',
   ];
-  // The App can run in place before the separately developed handover module is integrated.
-  if (fs.existsSync(path.join(SRC_ROOT, 'src', 'app-handover.mjs'))) {
-    copyRelFiles.push('src/app-handover.mjs');
-  }
 
   fs.mkdirSync(targetRoot, { recursive: true });
   for (const rel of copyRelFiles) {
