@@ -391,7 +391,7 @@ export function createMcpRuntime(core, {
     if (!conversationId) return appReply(false, { reason: 'native_id_missing' });
     const keep = typeof args.keep === 'string' ? args.keep : '';
     if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
-    const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : undefined;
+    const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
     const detail = { conversationId, keepChars: [...keep].length };
     let job;
