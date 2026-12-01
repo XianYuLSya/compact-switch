@@ -7,76 +7,76 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { resumeInNewConversation } from '../src/app-handover.mjs';
+import { readAppCompactTargetResolution, resumeInNewConversation } from '../src/app-handover.mjs';
 import * as core from '../src/core.mjs';
 
 const sourceId = 'source';
 const targetId = 'target';
 const sourceTitle = '原始标题';
+const projectId = 'source-project';
 const model = 'gemini-3.5-flash-lite';
 const keep = '  保留这一行 🧭\r\n另起一行\n ';
 const continuePrompt = '  继续核对\n附注 🚦  ';
 const terminal = (step_index, selectedModel = model) =>
   ({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: selectedModel });
-const input = (step_index, content) =>
-  ({ step_index, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content });
+const input = (step_index, content, source = 'USER_EXPLICIT') =>
+  ({ step_index, type: 'USER_INPUT', source, status: 'DONE', content });
 const idle = 'RUN_STATE_IDLE';
-const owner = { pid: process.pid, instanceId: 'sidecar-test' };
+const running = 'RUN_STATE_RUNNING';
+const owner = core.createAppCompactOwner();
+const clock = { quietMs: 120, observationGapMs: 60, retryMs: [120, 240], phaseDeadlineMs: 1200, anomalyBudgetMs: 600 };
 
-async function fixture(t, { projectId = 'source-project', selector = model, displayedModel = model, claim = true } = {}) {
+async function fixture(t, { claim = true, selector = model, sourceModel = model } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'app-handover-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const env = {
-    HOME: home,
-    USERPROFILE: home,
-    COMPACT_SWITCH_AGY_DIR: path.join(home, 'state'),
-    ANTIGRAVITY_PROJECT_ID: 'unrelated-sidecar-project',
-    ANTIGRAVITY_CSRF_TOKEN: 'test-token',
+    HOME: home, USERPROFILE: home, COMPACT_SWITCH_AGY_DIR: path.join(home, 'state'),
+    ANTIGRAVITY_PROJECT_ID: 'unrelated-sidecar-project', ANTIGRAVITY_CSRF_TOKEN: 'test-token',
   };
+  let now = Date.now();
+  const timing = { ...clock, nowMs: () => now };
   const source = {
-    id: sourceId,
-    metadata: { projectId, model: selector },
-    annotations: { title: sourceTitle, pinned: true, archived: false },
-    state: { runState: idle },
+    id: sourceId, metadata: { projectId, model: selector },
+    annotations: { title: sourceTitle, pinned: true, archived: false }, state: { runState: idle },
   };
   const conversations = new Map([[sourceId, source]]);
   const visits = [];
   const handlers = {};
-  let fixtureError;
-  const sourceRows = [input(4, '初始请求'), terminal(5, displayedModel)];
+  const sourceRows = [input(4, '初始请求'), terminal(5, sourceModel)];
   const state = { keep, goal: '总目标\n\n【详细说明】', keepUpdatedAt: 'stored', role: 'reviewer', board: 'board.md' };
-  const job = core.issueAppCompactJob({ conversationId: sourceId, state, transcript: { lastStepIndex: 4 }, continuePrompt, env });
+  const job = core.issueAppCompactJob({
+    conversationId: sourceId, state, transcript: { lastStepIndex: 4 }, continuePrompt, env, nowMs: now,
+  });
   const key = { conversationId: sourceId, ticket: job.ticket, env };
   const readJob = () => core.readAppCompactJob(key);
   const run = (evidence = {}) => resumeInNewConversation({
-    ...key, state: { keep: '传参中的陈旧 keep' },
-    evidence: { owner, authorizeWrite: () => true, ...evidence },
+    ...key, evidence: { owner, timing, authorizeWrite: () => true, ...evidence },
   });
-  const prompt = core.buildAppHandoverPrompt({ job });
-
-  function write(id, rows) {
+  const tick = (ms, evidence) => {
+    now += ms;
+    return run(evidence);
+  };
+  const write = (id, rows) => {
     const file = path.join(home, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8');
     return file;
-  }
-  function addTarget(body, rows) {
+  };
+  const addTarget = (body, id = targetId) => {
     const target = {
-      id: targetId,
-      metadata: { projectId, tags: body.tags },
-      annotations: { title: body.title },
-      state: { runState: 'RUN_STATE_RUNNING' },
+      id, metadata: { projectId: body.projectId, tags: body.tags },
+      annotations: { title: body.title, archived: false }, state: { runState: idle },
     };
-    conversations.set(targetId, target);
-    if (rows) write(targetId, rows);
+    conversations.set(id, target);
     return target;
-  }
+  };
+  const reply = (response, body, status = 200) => {
+    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  };
   const writes = () => visits.filter(({ method }) =>
     ['CreateConversation', 'UpdateConversation', 'SendUserCascadeMessage'].includes(method));
-
-  function reply(response, body, status = 200) {
-    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
-  }
+  const methods = () => writes().map(({ method }) => method);
+  let fixtureError;
   const server = http.createServer(async (request, response) => {
     try {
       const chunks = [];
@@ -86,7 +86,7 @@ async function fixture(t, { projectId = 'source-project', selector = model, disp
       visits.push({ method, body });
       assert.equal(request.headers['x-antigravity-csrf-token'], 'test-token');
       if (handlers[method]) {
-        handlers[method](body, response);
+        await handlers[method](body, response);
       } else if (method === 'GetConversation') {
         const conversation = conversations.get(body.conversationId);
         if (conversation) reply(response, { conversation });
@@ -94,18 +94,21 @@ async function fixture(t, { projectId = 'source-project', selector = model, disp
       } else if (method === 'ListConversations') {
         reply(response, { conversations: [...conversations.values()] });
       } else if (method === 'CreateConversation') {
-        reply(response, { conversation: addTarget(body, [input(0, body.prompt[0].text), terminal(1, displayedModel)]) });
-      } else if (method === 'UpdateConversation') {
-        Object.assign(source.annotations, body.annotations);
-        reply(response, {});
+        assert.ok(!Object.hasOwn(body, 'prompt'));
+        reply(response, { conversation: addTarget(body) });
       } else if (method === 'SendUserCascadeMessage') {
+        write(body.cascadeId, [input(0, body.items[0].text), terminal(1, sourceModel)]);
+        reply(response, {});
+      } else if (method === 'UpdateConversation') {
+        assert.equal(body.conversationId, sourceId);
+        Object.assign(source.annotations, body.annotations);
         reply(response, {});
       } else {
         assert.fail(`Unexpected fixture method ${method}`);
       }
     } catch (error) {
-      response.destroy();
       fixtureError = error;
+      response.destroy();
     }
   });
   server.listen(0, '127.0.0.1');
@@ -115,520 +118,503 @@ async function fixture(t, { projectId = 'source-project', selector = model, disp
   env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${server.address().port}`;
   write(sourceId, sourceRows);
   if (claim) assert.equal(core.claimAppCompactJob({ ...key, owner }).status, 'ok');
-  return { addTarget, conversations, env, handlers, job, key, prompt, readJob, reply, run, source, sourceRows, state, visits, write, writes };
+  return {
+    addTarget, conversations, env, handlers, job, key, readJob, reply, run, tick, timing,
+    source, sourceRows, state, visits, write, writes, methods,
+    prompt: attemptNo => core.buildAppHandoverPrompt({ job, attemptNo }),
+  };
 }
 
-async function runInExitingWorker(f) {
+async function runInExitingWorker(f, count, advance = 0) {
   const script = `
-    import { claimAppCompactJob } from ${JSON.stringify(new URL('../src/core.mjs', import.meta.url).href)};
+    import { claimAppCompactJob, createAppCompactOwner } from ${JSON.stringify(new URL('../src/core.mjs', import.meta.url).href)};
     import { resumeInNewConversation } from ${JSON.stringify(new URL('../src/app-handover.mjs', import.meta.url).href)};
-    const owner = { pid: process.pid, instanceId: 'first-process' };
-    const key = { conversationId: 'source', ticket: process.argv[1], owner, env: process.env };
-    if (claimAppCompactJob(key).status !== 'ok') process.exit(2);
-    const run = () => resumeInNewConversation({ ...key, evidence: { owner, authorizeWrite: () => true } });
-    console.log(JSON.stringify([await run(), await run()]));
+    const owner = createAppCompactOwner();
+    const key = { conversationId: 'source', ticket: process.argv[1], env: process.env };
+    if (claimAppCompactJob({...key, owner}).status !== 'ok') process.exit(2);
+    const timing = {...${JSON.stringify(clock)}, nowMs: () => Number(process.argv[2])};
+    const results = [];
+    for (let index = 0; index < ${count}; index++) {
+      results.push(await resumeInNewConversation({...key, evidence:{owner,timing,authorizeWrite:()=>true}}));
+    }
+    console.log(JSON.stringify(results));
   `;
-  const result = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, f.job.ticket],
+  const result = await promisify(execFile)(process.execPath,
+    ['--input-type=module', '-e', script, f.job.ticket, String(f.timing.nowMs() + advance)],
     { env: { ...process.env, ...f.env }, timeout: 5000 });
   return JSON.parse(result.stdout);
 }
 
-test('persists intent before creation, copies the full native prompt and marks only the source title', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  const file = core.saveSessionState(sourceId, { keep: '源状态保留', pendingContinuePrompt: '源状态指令' }, f.env);
-  const before = fs.readFileSync(file, 'utf8');
+async function createAndSelect(f) {
+  assert.equal((await f.run()).reason, 'creation_confirmed');
+  assert.equal((await f.run()).reason, 'target_selected');
+}
+
+async function reachTarget(f) {
+  await createAndSelect(f);
+  assert.equal((await f.run()).reason, 'target_turn_pending');
+}
+
+test('an empty creation is followed by a fenced task prompt and a verified source title mark', async t => {
+  const f = await fixture(t, { selector: undefined });
+  delete f.source.metadata.model;
+  const sourceFile = core.saveSessionState(sourceId, { keep: '原状态' }, f.env);
+  const before = fs.readFileSync(sourceFile, 'utf8');
   f.handlers.CreateConversation = (body, response) => {
     const intent = f.readJob().createIntent;
+    assert.equal(intent.mode, 'empty');
     assert.equal(intent.opRef, f.job.opRef);
-    assert.equal(intent.stage, 'submitted');
-    assert.equal(intent.projectId, f.source.metadata.projectId);
-    assert.equal(intent.tag, `compact-switch-${f.job.opRef}`);
-    f.reply(response, { conversation: f.addTarget(body, [input(0, f.prompt), terminal(1)]) });
+    assert.equal(intent.attempts[0].outcome, 'unknown');
+    assert.deepEqual(body, { projectId, model: 'flash_lite', title: sourceTitle + '（续）', tags: [intent.tag] });
+    f.reply(response, { conversation: f.addTarget(body) });
   };
+  f.handlers.SendUserCascadeMessage = (body, response) => {
+    assert.equal(f.readJob().executionConversationId, targetId);
+    assert.equal(f.readJob().targetAttempt.attempts[0].count, 1);
+    assert.equal(f.readJob().newConversationId, undefined);
+    assert.equal(f.source.annotations.title, sourceTitle);
+    assert.equal(body.cascadeId, targetId);
+    assert.deepEqual(body.items, [{ text: f.prompt(1) }]);
+    assert.equal(body.items[0].text.split(keep).length, 2);
+    assert.ok(body.items[0].text.endsWith(continuePrompt));
+    assert.ok(!body.items[0].text.includes(f.job.ticket));
+    f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+    f.reply(response, {});
+  };
+  await reachTarget(f);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes(), [
-    { method: 'CreateConversation', body: {
-      projectId: 'source-project', title: sourceTitle + '（续）', model,
-      tags: [`compact-switch-${f.job.opRef}`], prompt: [{ text: f.prompt }],
-    } },
-    { method: 'UpdateConversation', body: { conversationId: sourceId, annotations: { title: sourceTitle + '（已交接）' } } },
-  ]);
-  assert.equal(Buffer.from(f.prompt.split(`\n${core.KEEP_MARK}\n`)[1].split('\n\n【压缩前预设')[0]).toString('hex'),
-    Buffer.from(keep).toString('hex'));
-  assert.ok(f.prompt.endsWith(continuePrompt));
-  assert.ok(!f.prompt.includes(f.job.ticket));
-  assert.equal(f.readJob().newConversationId, targetId);
-  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
+  assert.equal(f.source.annotations.title, sourceTitle + '（已交接）');
+  assert.equal(f.source.annotations.pinned, true);
+  assert.equal(f.source.annotations.archived, false);
+  assert.equal(fs.readFileSync(sourceFile, 'utf8'), before);
   const next = core.loadSessionState(targetId, f.env);
   for (const [key, value] of Object.entries(f.state)) assert.equal(next[key], value);
   assert.equal(next.appHandover.opRef, f.job.opRef);
-  assert.equal(next.pendingHandoverCleanup, undefined);
-  assert.equal(f.source.annotations.pinned, true);
-  assert.equal(f.source.annotations.archived, false);
+  assert.ok(next.appHandover.firstPromptDeliveredAtMs > 0);
 });
 
-test('target hook can bind and start before a lost response while the transcript is still being written', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.CreateConversation = (body, response) => {
-    const target = f.addTarget(body);
-    target.metadata.tags = [];
-    assert.deepEqual(core.evaluateHookPayload({
-      conversationId: targetId, lastUserInput: body.prompt[0].text, hookEventName: 'PreInvocation',
-    }, f.env), {});
-    const state = core.loadSessionState(targetId, f.env);
-    state.keep = '目标的新 keep';
-    state.goal = '目标已接新任务';
-    core.saveSessionState(targetId, state, f.env);
-    target.annotations.title = '用户为目标改的新标题';
-    response.destroy();
-  };
-  assert.equal((await f.run()).status, 'waiting');
-  assert.equal(f.readJob().newConversationId, targetId);
-  assert.equal((await f.run()).reason, 'target_prompt_pending');
-  f.write(targetId, [input(0, f.prompt), terminal(1), input(2, '新任务')]);
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  const state = core.loadSessionState(targetId, f.env);
-  assert.equal(state.keep, '目标的新 keep');
-  assert.equal(state.goal, '目标已接新任务');
-  assert.equal(f.conversations.get(targetId).annotations.title, '用户为目标改的新标题');
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-  assert.ok(!f.visits.some(({ method }) => method === 'ListConversations'));
-});
-
-test('a restarted owner waits through delayed tag visibility and binds only the matching source-project first turn', { timeout: 10000 }, async t => {
-  const f = await fixture(t, { claim: false });
-  const tag = `compact-switch-${f.job.opRef}`;
-  let bodyForTarget;
-  f.handlers.CreateConversation = (body, response) => {
-    bodyForTarget = body;
-    response.destroy();
-  };
-  f.conversations.set('other-project', { id: 'other-project', metadata: { projectId: 'other', tags: [tag] } });
-  f.conversations.set('other-tag', { id: 'other-tag', metadata: { ...f.source.metadata, tags: [tag + '-other'] } });
-  const old = await runInExitingWorker(f);
-  assert.deepEqual(old.map(result => result.reason), ['creation_unconfirmed', 'creation_unconfirmed']);
-  assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
-  f.handlers.ListConversations = (_body, response) => f.reply(response, {}, 401);
-  assert.equal((await f.run()).reason, 'permission_denied');
-  delete f.handlers.ListConversations;
-  assert.equal((await f.run()).reason, 'creation_unconfirmed');
-  f.addTarget(bodyForTarget, [input(0, f.prompt.replace(keep, '被修改的 keep')), terminal(1)]);
-  const target = f.conversations.get(targetId);
-  f.handlers.GetConversation = (body, response) => {
-    const conversation = f.conversations.get(body.conversationId);
-    f.reply(response, { conversation: body.conversationId === targetId
-      ? { ...conversation, metadata: { ...target.metadata, tags: [] } }
-      : conversation });
-  };
-  assert.equal((await f.run()).reason, 'target_tag_unconfirmed');
-  delete f.handlers.GetConversation;
-  assert.equal((await f.run()).reason, 'target_prompt_mismatch');
-  assert.equal(f.readJob().newConversationId, undefined);
-  f.write(targetId, [input(0, f.prompt), terminal(1, 'different-model')]);
-  assert.equal((await f.run()).reason, 'target_model_mismatch');
-  f.write(targetId, [input(0, f.prompt), terminal(1)]);
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-  assert.ok(!f.visits.some(({ body }) => ['other-project', 'other-tag'].includes(body.conversationId)));
-});
-
-test('the first target prompt needs a started turn and same-model proof before the next user input', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.CreateConversation = (body, response) => {
-    const target = f.addTarget(body, [input(0, f.prompt)]);
-    target.state.runState = idle;
-    target.metadata.model = model;
-    f.reply(response, { conversation: target });
-  };
-  assert.equal((await f.run()).reason, 'target_turn_pending');
-  const target = f.conversations.get(targetId);
-  target.state.runState = 'RUN_STATE_RUNNING';
-  assert.equal((await f.run()).reason, 'target_model_unconfirmed');
-  const next = { ...input(2, '新任务'), source: 'OTHER_USER_INPUT' };
-  f.write(targetId, [input(0, f.prompt), next, terminal(3)]);
-  assert.equal((await f.run()).reason, 'target_turn_pending');
-  f.write(targetId, [next, input(3, f.prompt), terminal(4)]);
-  assert.equal((await f.run()).reason, 'target_prompt_mismatch');
-  f.write(targetId, [{ ...input(0, f.prompt), turn_id: 'first-turn' }, { ...terminal(1), turn_id: 'other-turn' }]);
-  assert.equal((await f.run()).reason, 'target_model_unconfirmed');
-  f.write(targetId, [input(0, f.prompt), terminal(1, 'different-model'), next, terminal(3)]);
-  assert.equal((await f.run()).reason, 'target_model_mismatch');
-  assert.equal(f.readJob().newConversationId, undefined);
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-  f.write(targetId, [input(0, f.prompt), terminal(1), next, terminal(3, 'different-model')]);
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-});
-
-test('a definite model rejection can only switch to the proven equivalent selector', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.CreateConversation = (body, response) => {
-    if (body.model === model) f.reply(response, { message: 'Unsupported model' }, 400);
-    else f.reply(response, { conversation: f.addTarget(body, [input(0, f.prompt), terminal(1)]) });
-  };
-  assert.equal((await f.run()).reason, 'model_rejected');
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  const creates = f.writes().filter(({ method }) => method === 'CreateConversation');
-  assert.deepEqual(creates.map(({ body }) => body.model), [model, 'flash_lite']);
-  assert.ok(creates.every(({ body }) => body.projectId === f.source.metadata.projectId));
-  assert.deepEqual(creates[0].body.tags, creates[1].body.tags);
-});
-
-test('the observed host metadata without a model selector uses the verified flash_lite alias', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  delete f.source.metadata.model;
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.equal(f.writes()[0].body.model, 'flash_lite');
-});
-
-test('a host without selectors tries the exact other model evidenced by the source transcript', { timeout: 10000 }, async t => {
-  const originalModel = 'recorded-model-exact-id';
-  const f = await fixture(t, { displayedModel: originalModel });
-  delete f.source.metadata.model;
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.equal(f.writes()[0].body.model, originalModel);
-});
-
-test('a rejected original model leaves the full job for the sidecar source wake', { timeout: 10000 }, async t => {
-  const originalModel = 'previous-but-unavailable';
-  const f = await fixture(t, { selector: originalModel, displayedModel: originalModel });
-  f.handlers.CreateConversation = (_body, response) => f.reply(response, { message: 'model is not available' }, 400);
-  assert.equal((await f.run()).reason, 'model_rejected');
-  assert.equal((await f.run()).reason, 'source_model_unavailable');
-  assert.equal((await f.run()).reason, 'source_model_unavailable');
-  assert.equal(f.readJob().createIntent.reason, 'source_model_unavailable');
-  assert.equal(f.readJob().createIntent.stage, 'model_unavailable');
-  assert.deepEqual(f.readJob().state, f.job.state);
-  assert.equal(f.readJob().finishedAtMs, undefined);
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-  assert.equal(f.source.annotations.title, sourceTitle);
-});
-
-test('an existing delegated wake is observed without repeating its write', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
-    createIntent: { opRef: f.job.opRef, stage: 'model_unavailable', wake: { sentAfter: 5 } },
-  }) });
-  const text = core.appCompactResumeText({ opRef: f.job.opRef, purpose: 'source_model_unavailable' });
-  assert.equal((await f.run()).reason, 'source_wake_pending');
-  f.write(sourceId, [...f.sourceRows, input(7, text)]);
-  assert.equal((await f.run()).reason, 'source_wake_pending');
-  f.source.state.runState = 'RUN_STATE_RUNNING';
-  f.write(sourceId, [...f.sourceRows, input(7, text), { ...input(8, 'unrelated input'), source: 'SYSTEM_SDK' }, terminal(9)]);
-  assert.equal((await f.run()).reason, 'source_wake_pending');
-  f.write(sourceId, [...f.sourceRows, input(7, text), terminal(8)]);
-  assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_wake_observed' });
-  assert.deepEqual(f.writes(), []);
-});
-
-test('source marking retries a known failure and only appends its marker once', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.UpdateConversation = (_body, response) => f.reply(response, { code: 'resource_exhausted' }, 429);
-  assert.equal((await f.run()).status, 'waiting');
-  assert.equal(f.readJob().newConversationId, targetId);
-  delete f.handlers.UpdateConversation;
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.equal(f.source.annotations.title, sourceTitle + '（已交接）');
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation', 'UpdateConversation']);
-});
-
-test('a source title edited after a failed mark is preserved on retry', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.UpdateConversation = (_body, response) => f.reply(response, {}, 503);
-  assert.equal((await f.run()).status, 'waiting');
-  f.source.annotations.title = '原会话的新用户标题';
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.equal(f.source.annotations.title, '原会话的新用户标题');
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-});
-
-test('an uncertain source mark reconciles the late title without sending another write', { timeout: 10000 }, async t => {
-  for (const reply of [(f, response) => f.reply(response, {}, 503), (_f, response) => response.destroy()]) {
+test('steps 0 and 2 cannot confirm the first target turn while step 1 is missing', async t => {
+  for (const userTakesOver of [false, true]) await t.test(String(userTakesOver), async t => {
     const f = await fixture(t);
-    let annotations;
-    f.handlers.UpdateConversation = (body, response) => {
-      annotations = body.annotations;
-      reply(f, response);
+    f.handlers.SendUserCascadeMessage = (_body, response) => {
+      f.write(targetId, [input(0, f.prompt(1)), terminal(2)]);
+      f.reply(response, {});
     };
-    assert.equal((await f.run()).reason, 'source_title_pending');
+    await reachTarget(f);
+    assert.equal((await f.run()).reason, 'target_steps_unconfirmed');
+    assert.equal(f.readJob().newConversationId, undefined);
+    assert.equal(f.source.annotations.title, sourceTitle);
+    const step = userTakesOver ? input(1, '另一个原生输入', 'SYSTEM_SDK') :
+      { step_index: 1, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'DONE' };
+    f.write(targetId, [input(0, f.prompt(1)), terminal(2), step]);
+    const result = await f.run();
+    assert.equal(result.status, userTakesOver ? 'superseded' : 'completed');
+    assert.equal(f.methods().includes('UpdateConversation'), !userTakesOver);
+    assert.equal(f.methods().filter(method => method === 'SendUserCascadeMessage').length, 1);
+  });
+});
+
+test('permanent target gaps exhaust the anomaly budget with no retry or source title write', async t => {
+  const f = await fixture(t);
+  f.handlers.SendUserCascadeMessage = (_body, response) => {
+    f.write(targetId, [input(0, f.prompt(1)), terminal(2)]);
+    f.reply(response, {});
+  };
+  await reachTarget(f);
+  assert.equal((await f.run()).abnormal, true);
+  assert.equal((await f.tick(400)).reason, 'target_steps_unconfirmed');
+  assert.deepEqual(await f.tick(200), {
+    status: 'exhausted', reason: 'target_steps_unconfirmed', newConversationId: targetId,
+  });
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage']);
+});
+
+test('same-model proof excludes a foreign native turn and a different model', async t => {
+  const f = await fixture(t);
+  await reachTarget(f);
+  f.write(targetId, [
+    { ...input(0, f.prompt(1)), turn_id: 'owned' },
+    { ...terminal(1), turn_id: 'foreign' },
+  ]);
+  assert.equal((await f.run()).status, 'waiting');
+  assert.equal(f.readJob().newConversationId, undefined);
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1, 'other-model')]);
+  assert.equal((await f.run()).reason, 'target_model_mismatch');
+  assert.equal(f.source.annotations.title, sourceTitle);
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+  assert.equal((await f.run()).status, 'completed');
+});
+
+test('definite rejection traverses a 1,001-item project after restart and a transient page error', async t => {
+  const f = await fixture(t, { claim: false });
+  const items = Array.from({ length: 1001 }, (_, i) => ({ id: `other-${i}`, metadata: { projectId, tags: [] } }));
+  const pages = [];
+  let rateLimited = true;
+  f.handlers.ListConversations = ({ pageToken, pageSize }, response) => {
+    assert.equal(pageSize, 100);
+    const page = Number(pageToken ?? 0);
+    pages.push(page);
+    if (rateLimited && page === 10) return f.reply(response, {}, 429);
+    const end = (page + 1) * pageSize;
+    f.reply(response, {
+      conversations: items.slice(page * pageSize, end),
+      ...(end < items.length ? { nextPageToken: String(page + 1) } : {}),
+    });
+  };
+  f.handlers.CreateConversation = (_body, response) => f.reply(response, { code: 'resource_exhausted' }, 429);
+  assert.equal((await runInExitingWorker(f, 1))[0].reason, 'rate_limited');
+  assert.equal((await runInExitingWorker(f, 2, 120))[1].reason, 'creation_scan_unavailable');
+  assert.deepEqual(pages, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.equal(f.readJob().createIntent.scan.nextPageToken, '10');
+  assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
+  rateLimited = false;
+  delete f.handlers.CreateConversation;
+  assert.equal((await f.tick(120)).reason, 'creation_confirmed');
+  assert.equal(pages.at(-1), 10);
+  assert.equal(pages.length, 12);
+  assert.equal((await f.run()).reason, 'creation_scan_pending');
+  assert.equal((await f.run()).reason, 'target_selected');
+  assert.equal((await f.run()).reason, 'target_turn_pending');
+  assert.equal((await f.run()).status, 'completed');
+  assert.deepEqual(f.methods(), ['CreateConversation', 'CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
+});
+
+test('the second empty scan must reach its last page before a creation can be repeated', async t => {
+  const f = await fixture(t);
+  let createRequest;
+  f.handlers.CreateConversation = (body, response) => {
+    createRequest = body;
+    response.destroy();
+  };
+  let publish = false;
+  const pages = [];
+  f.handlers.ListConversations = ({ pageToken }, response) => {
+    const page = +(pageToken ?? 0);
+    pages.push(page);
+    const conversations = page === 10 && publish ? [f.addTarget(createRequest)] : [];
+    f.reply(response, { conversations, ...(page < 10 ? { nextPageToken: String(page + 1) } : {}) });
+  };
+  assert.equal((await f.run()).reason, 'creation_unconfirmed');
+  assert.equal((await f.run()).reason, 'creation_scan_pending');
+  assert.equal((await f.run()).reason, 'creation_visibility_wait');
+  assert.equal(f.readJob().createIntent.scan.emptyAtMs, f.timing.nowMs());
+  assert.equal((await f.tick(119)).reason, 'creation_visibility_wait');
+  assert.equal(pages.length, 11);
+  publish = true;
+  assert.equal((await f.tick(1)).reason, 'creation_scan_pending');
+  assert.equal((await f.run()).reason, 'target_selected');
+  assert.equal(pages.length, 22);
+  assert.equal(pages.at(-1), 10);
+  assert.equal((await f.run()).reason, 'target_turn_pending');
+  assert.equal((await f.run()).status, 'completed');
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
+});
+
+test('cursor loops cannot produce an empty scan, a replacement, or a source wake', async t => {
+  const f = await fixture(t);
+  f.handlers.CreateConversation = (_body, response) => response.destroy();
+  f.handlers.ListConversations = (_body, response) => f.reply(response, { conversations: [], nextPageToken: 'loop' });
+  assert.equal((await f.run()).reason, 'creation_unconfirmed');
+  assert.equal((await f.run()).reason, 'creation_scan_incomplete');
+  assert.equal(f.readJob().createIntent.scan.emptyAtMs, null);
+  assert.equal((await f.tick(599)).reason, 'creation_scan_incomplete');
+  assert.deepEqual(await f.tick(1), { status: 'exhausted', reason: 'creation_scan_incomplete' });
+  assert.deepEqual(f.methods(), ['CreateConversation']);
+});
+
+test('two empty candidates, including a late first response, get exactly one task destination', async t => {
+  const f = await fixture(t);
+  let original;
+  f.handlers.CreateConversation = (body, response) => {
+    assert.equal(body.prompt, undefined);
+    if (!original) {
+      original = body;
+      response.destroy();
+    } else {
+      f.addTarget(original, 'late-first');
+      f.reply(response, { conversation: f.addTarget(body) });
+    }
+  };
+  assert.equal((await f.run()).reason, 'creation_unconfirmed');
+  assert.equal((await f.run()).reason, 'creation_visibility_wait');
+  assert.equal((await f.tick(120)).reason, 'creation_confirmed');
+  const selected = await Promise.all([f.run(), f.run()]);
+  assert.equal(selected.filter(result => result.reason === 'target_selected').length, 1);
+  assert.deepEqual(f.readJob().createIntent.extraTargetIds, ['late-first']);
+  await Promise.all([f.run(), f.run()]);
+  assert.equal((await f.run()).status, 'completed');
+  assert.deepEqual(f.writes().filter(({ method }) => method === 'SendUserCascadeMessage')
+    .map(({ body }) => body.cascadeId), [targetId]);
+  assert.equal(core.readAppCompactTranscript({ conversationId: 'late-first', env: f.env }).missing, true);
+  assert.equal(core.loadSessionState('late-first', f.env).appHandover, undefined);
+});
+
+test('a competing source selection wins the ticket lock before target selection can send', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.run()).reason, 'creation_confirmed');
+  f.handlers.GetConversation = ({ conversationId }, response) => {
+    if (conversationId === targetId) {
+      assert.equal(core.updateAppCompactJob({ ...f.key, owner, update: () => ({ phase: 'source_wake' }) }).status, 'ok');
+      assert.equal(core.selectAppCompactExecution({ ...f.key, owner, executionConversationId: sourceId }).status, 'ok');
+    }
+    f.reply(response, { conversation: f.conversations.get(conversationId) });
+  };
+  assert.equal((await f.run()).reason, 'execution_conflict');
+  assert.deepEqual(await f.run(), { status: 'exhausted', reason: 'execution_already_selected' });
+  assert.equal(f.readJob().executionConversationId, sourceId);
+  assert.deepEqual(f.methods(), ['CreateConversation']);
+});
+
+test('creating twice without a target delegates wake only after two complete scans per unknown write', async t => {
+  const f = await fixture(t);
+  f.handlers.CreateConversation = (_body, response) => response.destroy();
+  assert.equal((await f.run()).reason, 'creation_unconfirmed');
+  assert.equal((await f.run()).reason, 'creation_visibility_wait');
+  assert.equal((await f.tick(120)).reason, 'creation_unconfirmed');
+  assert.equal((await f.run()).reason, 'creation_visibility_wait');
+  assert.equal((await f.tick(119)).reason, 'creation_visibility_wait');
+  f.source.state.runState = running;
+  assert.equal((await f.tick(1)).reason, 'source_not_idle');
+  f.source.state.runState = idle;
+  assert.deepEqual(await f.run(), { status: 'exhausted', reason: 'source_model_unavailable' });
+  assert.equal(f.readJob().executionConversationId, undefined);
+  assert.equal(f.visits.filter(({ method }) => method === 'ListConversations').length, 4);
+  assert.deepEqual(f.methods(), ['CreateConversation', 'CreateConversation']);
+});
+
+test('a locked target survives owner exit and a lost first prompt response', async t => {
+  const f = await fixture(t, { claim: false });
+  f.handlers.SendUserCascadeMessage = (body, response) => {
+    assert.equal(body.cascadeId, targetId);
+    assert.equal(f.readJob().executionConversationId, targetId);
+    assert.equal(f.readJob().deliveryIssued.target, 1);
+    f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+    response.destroy();
+  };
+  const old = await runInExitingWorker(f, 3);
+  assert.deepEqual(old.map(result => result.reason), ['creation_confirmed', 'target_selected', 'target_turn_pending']);
+  assert.equal(f.readJob().targetAttempt.attempts[0].outcome, 'unknown');
+  assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
+  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
+  assert.equal(f.readJob().targetAttempt.count, 1);
+});
+
+test('target retries use separate body markers, bounded backoffs, and independently observed silence', async t => {
+  const f = await fixture(t);
+  f.handlers.SendUserCascadeMessage = (_body, response) => response.destroy();
+  await reachTarget(f);
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  assert.equal((await f.tick(120)).reason, 'target_retry_wait'); // observation gap resets silence
+  for (const advance of [60, 59]) assert.equal((await f.tick(advance)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(1)).reason, 'target_turn_pending');
+  assert.equal(f.readJob().targetAttempt.count, 2);
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  for (const advance of [60, 60, 60, 59]) assert.equal((await f.tick(advance)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(1)).reason, 'target_turn_pending');
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  assert.deepEqual(await f.tick(60), {
+    status: 'exhausted', reason: 'target_delivery_exhausted', newConversationId: targetId,
+  });
+  assert.deepEqual(f.writes().filter(({ method }) => method === 'SendUserCascadeMessage').map(({ body }) => body),
+    [1, 2, 3].map(attempt => ({ cascadeId: targetId, items: [{ text: f.prompt(attempt) }] })));
+});
+
+test('a low-index native status change starts a new target quiet window', async t => {
+  const f = await fixture(t);
+  const trail = { step_index: 1, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'DONE' };
+  const first = input(0, f.prompt(1));
+  f.handlers.SendUserCascadeMessage = (_body, response) => {
+    f.write(targetId, [{ ...first, status: 'REJECTED' }, trail]);
+    response.destroy();
+  };
+  await reachTarget(f);
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  f.write(targetId, [first, trail]);
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_turn_pending');
+  assert.equal(f.writes().filter(({ method }) => method === 'SendUserCascadeMessage').length, 2);
+});
+
+test('the first source title update and its retry stay bounded after target proof', async t => {
+  for (const changedByUser of [false, true]) await t.test(String(changedByUser), async t => {
+    const f = await fixture(t);
+    f.handlers.UpdateConversation = (_body, response) => response.destroy();
+    await reachTarget(f);
     assert.equal((await f.run()).reason, 'source_title_pending');
     assert.equal(f.readJob().newConversationId, targetId);
-    Object.assign(f.source.annotations, annotations);
-    assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-    assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-  }
+    assert.equal((await f.tick(119)).reason, 'source_title_pending');
+    if (changedByUser) f.source.annotations.title = '用户另改标题';
+    assert.equal((await f.tick(1)).reason, changedByUser ? 'source_title_changed' : 'source_title_pending');
+    if (!changedByUser) {
+      assert.equal((await f.tick(120)).reason, 'source_title_unconfirmed');
+      assert.equal(f.source.annotations.title, sourceTitle);
+    } else {
+      assert.equal(f.source.annotations.title, '用户另改标题');
+    }
+    assert.equal(f.methods().filter(method => method === 'UpdateConversation').length, changedByUser ? 1 : 2);
+    assert.equal(f.methods().filter(method => method === 'SendUserCascadeMessage').length, 1);
+  });
 });
 
-test('a rejected write never switches selectors or sends a fallback on authentication failure or an unrelated 400', { timeout: 10000 }, async t => {
-  for (const [code, message] of [[403, 'Unsupported model'], [400, 'Malformed request']]) {
-    await t.test(String(code), async t => {
-      const f = await fixture(t);
-      f.handlers.CreateConversation = (_body, response) => f.reply(response, { message }, code);
-      assert.equal((await f.run()).reason, 'creation_unconfirmed');
-      assert.equal((await f.run()).reason, 'creation_unconfirmed');
-      assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-    });
-  }
-});
-
-test('a new authorized worker can recover a creation rejected by the old authorization', { timeout: 10000 }, async t => {
-  for (const code of [401, 403]) {
-    await t.test(String(code), async t => {
-      const f = await fixture(t, { claim: false });
-      f.handlers.CreateConversation = (_body, response) => f.reply(response, {
-        code: code === 401 ? 'unauthenticated' : 'permission_denied',
-      }, code);
-      const old = await runInExitingWorker(f);
-      assert.deepEqual(old.map(result => result.reason), ['permission_denied', 'permission_denied']);
-      assert.equal(f.readJob().createIntent.rejectedBy, 'first-process');
-      assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-
-      assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
-      delete f.handlers.CreateConversation;
-      assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-      assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-      assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'CreateConversation', 'UpdateConversation']);
-      assert.deepEqual(f.writes()[0].body.tags, f.writes()[1].body.tags);
-    });
-  }
-});
-
-test('a verified creation limit retries after backoff with the same ticket and marker', { timeout: 10000 }, async t => {
+test('an uncertain title response that lands late is reconciled by readback', async t => {
   const f = await fixture(t);
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
-  f.handlers.CreateConversation = (_body, response) => f.reply(response, { code: 'resource_exhausted' }, 429);
-  assert.equal((await f.run()).reason, 'creation_rate_limited');
-  const first = f.readJob().createIntent;
-  assert.ok(first.retryAtMs > now);
-  now = first.retryAtMs - 1;
-  assert.equal((await f.run()).reason, 'creation_rate_limited');
-  assert.equal(f.writes().length, 1);
-  now += 1;
-  f.handlers.ListConversations = (_body, response) => f.reply(response, { nextPageToken: 'incomplete' });
-  assert.equal((await f.run()).reason, 'creation_unconfirmed');
-  assert.equal(f.writes().length, 1);
-  delete f.handlers.ListConversations;
-  assert.equal((await f.run()).reason, 'creation_rate_limited');
-  const second = f.readJob().createIntent;
-  assert.ok(second.retryAtMs - now > first.rateLimitDelayMs);
-  now = second.retryAtMs;
-  delete f.handlers.CreateConversation;
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), [
-    'CreateConversation', 'CreateConversation', 'CreateConversation', 'UpdateConversation',
-  ]);
-  assert.ok(f.writes().slice(0, 3).every(({ body }) => body.tags[0] === first.tag));
-});
-
-test('an ambiguous 429 reconciles the unique tag and does not create again', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  let createBody;
-  f.handlers.CreateConversation = (body, response) => {
-    createBody = body;
-    f.reply(response, { message: 'Unconfirmed' }, 429);
+  let annotations;
+  f.handlers.UpdateConversation = (body, response) => {
+    annotations = body.annotations;
+    response.destroy();
   };
-  assert.equal((await f.run()).reason, 'creation_unconfirmed');
-  assert.equal((await f.run()).reason, 'creation_unconfirmed');
-  assert.equal(f.readJob().createIntent.stage, 'submitted');
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-  f.addTarget(createBody, [input(0, f.prompt), terminal(1)]);
-  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+  await reachTarget(f);
+  assert.equal((await f.run()).reason, 'source_title_pending');
+  Object.assign(f.source.annotations, annotations);
+  assert.deepEqual(await f.tick(120), { status: 'completed', newConversationId: targetId });
+  assert.equal(f.methods().filter(method => method === 'UpdateConversation').length, 1);
 });
 
-test('creation checks live write authorization after reading the source', { timeout: 10000 }, async t => {
+test('before target dispatch and source title marking, refresh user takeover and live authority', async t => {
   const f = await fixture(t);
-  let authorized = true;
-  f.handlers.GetConversation = (_body, response) => {
-    authorized = false;
-    f.reply(response, { conversation: f.source });
-  };
-  assert.equal((await f.run({ authorizeWrite: () => authorized })).reason, 'write_unauthorized');
-  delete f.handlers.GetConversation;
-  assert.equal((await f.run({ authorizeWrite: undefined })).reason, 'write_unauthorized');
-  assert.equal((await f.run({ authorizeWrite: async () => true })).reason, 'write_unauthorized');
-  assert.equal(f.readJob().createIntent.stage, 'ready');
-  assert.deepEqual(f.writes(), []);
-
-  authorized = true;
-  assert.deepEqual(await f.run({ authorizeWrite: () => authorized }), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-});
-
-test('marking rechecks authorization after reading both conversations', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  let authorized = true;
-  let sourceReads = 0;
+  await createAndSelect(f);
+  let allowed = false;
+  assert.equal((await f.run({ authorizeWrite: () => allowed })).reason, 'write_unauthorized');
+  assert.equal(f.readJob().targetAttempt, undefined);
+  allowed = true;
+  assert.equal((await f.run({ authorizeWrite: () => allowed })).reason, 'target_turn_pending');
+  const target = f.conversations.get(targetId);
   f.handlers.GetConversation = (body, response) => {
-    if (body.conversationId === sourceId && ++sourceReads === 2) authorized = false;
-    f.reply(response, { conversation: f.conversations.get(body.conversationId) });
+    if (body.conversationId === targetId && f.readJob().newConversationId) {
+      f.source.annotations.title = '读完目标后才改';
+    }
+    f.reply(response, { conversation: body.conversationId === targetId ? target : f.source });
   };
-  assert.equal((await f.run({ authorizeWrite: () => authorized })).reason, 'write_unauthorized');
-  assert.equal(f.readJob().newConversationId, targetId);
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
-  assert.equal(f.source.annotations.title, sourceTitle);
-
-  delete f.handlers.GetConversation;
-  authorized = true;
-  assert.deepEqual(await f.run({ authorizeWrite: () => authorized }), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+  assert.equal((await f.run()).reason, 'source_title_changed');
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage']);
 });
 
-test('a foreign, busy, cancelled, unowned or replaced source ticket cannot write', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  f.handlers.GetConversation = (_body, response) => f.reply(response, {}, 404);
-  assert.equal((await f.run()).reason, 'conversation_unavailable');
-  delete f.handlers.GetConversation;
-  f.source.state.runState = 'RUN_STATE_RUNNING';
-  assert.equal((await f.run()).reason, 'source_not_idle');
-  f.source.state.runState = 'RUN_STATE_CANCELLING';
-  assert.equal((await f.run()).status, 'superseded');
-  assert.equal((await resumeInNewConversation({ ...f.key, evidence: { owner: { ...owner, instanceId: 'other' } } })).reason,
-    'not_owner');
-  core.issueAppCompactJob({ conversationId: sourceId, state: f.state, env: f.env });
-  assert.equal((await f.run()).status, 'superseded');
-  assert.deepEqual(f.writes(), []);
-});
-
-test('a new user turn observed after target creation stops marking the old source', { timeout: 10000 }, async t => {
+test('source input posted after empty creation prevents locking a target or sending a task', async t => {
   const f = await fixture(t);
   f.handlers.CreateConversation = (body, response) => {
-    const target = f.addTarget(body, [input(0, f.prompt), terminal(1)]);
-    f.write(sourceId, [...f.sourceRows, input(6, '新用户的工作')]);
-    f.reply(response, { conversation: target });
+    f.write(sourceId, [...f.sourceRows, input(6, '用户已接手')]);
+    f.reply(response, { conversation: f.addTarget(body) });
   };
+  assert.equal((await f.run()).reason, 'creation_confirmed');
   assert.deepEqual(await f.run(), { status: 'superseded', reason: 'source_user_input' });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation']);
+  assert.equal(f.readJob().executionConversationId, undefined);
+  assert.deepEqual(f.methods(), ['CreateConversation']);
+});
+
+test('title marking waits for both conversations to leave busy state after a proven target turn', async t => {
+  const f = await fixture(t);
+  await reachTarget(f);
+  const target = f.conversations.get(targetId);
+  target.state.runState = running;
+  f.write(targetId, [input(0, f.prompt(1)), { ...terminal(1), status: 'RUNNING' }]);
+  assert.equal((await f.run()).reason, 'target_not_idle');
+  assert.equal(f.readJob().newConversationId, targetId);
   assert.equal(f.source.annotations.title, sourceTitle);
-  assert.equal(f.readJob().createIntent.responseId, targetId);
+  target.state.runState = idle;
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+  assert.equal((await f.run()).status, 'completed');
 });
 
-test('a late native checkpoint or in-place resume wins before a new conversation is created', { timeout: 10000 }, async t => {
+function writeLegacyJob(f, intent, fields) {
+  const file = path.join(core.appCompactDirectory(f.env), `${sourceId}.${f.job.ticket}.json`);
+  const { routingPolicy, ...legacy } = f.readJob();
+  core.writeJsonAtomically(file, {
+    ...legacy, ...fields, phase: 'handover',
+    createIntent: {
+      opRef: f.job.opRef, tag: `compact-switch-${f.job.opRef}`, stage: 'submitted',
+      projectId, sourceTitle, sourceModel: model, model, ...intent,
+    },
+  });
+}
+
+test('legacy submitted work already carried its body and can only be confirmed on its original target', async t => {
   const f = await fixture(t);
-  const update = patch => core.updateAppCompactJob({ ...f.key, owner, update: () => patch });
-  const afterCompact = [...f.sourceRows, input(6, '/compact'), input(7, '/compact')];
-  update({ compactAttempt: { count: 2, firstWatermark: 5, watermark: 6 } });
-  f.write(sourceId, [...afterCompact, { step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' }]);
-  assert.equal((await f.run()).reason, 'source_checkpoint_observed');
-  assert.equal(f.readJob().createIntent, undefined);
-  update({ resumeAttempt: { firstWatermark: 8, watermark: 8, purpose: 'resume' } });
-  const text = core.appCompactResumeText({ opRef: f.job.opRef });
-  f.write(sourceId, [...afterCompact, { step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' }, input(9, text)]);
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  f.write(sourceId, [...afterCompact, { step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' },
-    input(9, text), terminal(10)]);
-  assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
+  writeLegacyJob(f, { responseId: targetId });
+  f.addTarget({ projectId, title: '旧版目标', tags: [] });
+  f.write(targetId, [input(0, f.prompt()), terminal(2)]);
+  assert.equal((await f.run()).reason, 'target_steps_unconfirmed');
+  assert.equal(f.readJob().newConversationId, undefined);
   assert.deepEqual(f.writes(), []);
-});
-
-test('the fallback rejects stale or contradictory exhaustion evidence for the same resume', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  const update = patch => core.updateAppCompactJob({ ...f.key, owner, update: () => patch });
-  const text = core.appCompactResumeText({ opRef: f.job.opRef });
-  const observedAtMs = Date.now();
-  const copies = [...f.sourceRows, input(6, text), input(7, text)];
-  update({ resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 3 } });
-  f.write(sourceId, copies);
-  assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_resume_unconfirmed' });
-
-  update({ resumeExhausted: { stepIndex: 7, observedAtMs, basis: 'not_delivered' } });
-  f.write(sourceId, [...copies, input(8, text)]);
-  assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_resume_unconfirmed' });
-  assert.equal(f.readJob().createIntent, undefined);
-  assert.deepEqual(f.writes(), []);
-
-  update({ resumeExhausted: { stepIndex: 8, observedAtMs: observedAtMs + 1, basis: 'not_delivered' } });
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  update({ resumeExhausted: {
-    stepIndex: 8, observedAtMs: observedAtMs + 1, basis: 'turn_failed', inputStepIndexes: [6, 7, 8],
-  } });
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  f.write(sourceId, [...f.sourceRows, ...[6, 7, 8].map(step => ({ ...input(step, text), status: 'FAILED' }))]);
+  f.write(targetId, [input(0, f.prompt()), terminal(1)]);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+  assert.deepEqual(f.methods(), ['UpdateConversation']);
 });
 
-test('a quiet source with no input still needs a definitive resume delivery failure', { timeout: 10000 }, async t => {
+test('an older early hook binding and source title do not prove target model ownership', async t => {
   const f = await fixture(t);
-  const attempt = { count: 4, firstWatermark: 5, watermark: 5, purpose: 'resume' };
-  const update = (outcome, deliveryPolicy) => core.updateAppCompactJob({ ...f.key, owner, update: () => ({
-    resumeAttempt: { ...attempt, outcome, deliveryPolicy },
-    resumeExhausted: { stepIndex: 5, observedAtMs: Date.now(), basis: 'not_delivered' },
-  }) });
-  update('unknown');
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  assert.deepEqual(f.writes(), []);
-  update('rejected', 1);
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  assert.deepEqual(f.writes(), []);
-  update('rejected', 2);
+  writeLegacyJob(f, {}, { newConversationId: targetId });
+  f.source.annotations.title += '（已交接）';
+  f.addTarget({ projectId, title: '旧版目标', tags: [] });
+  f.write(targetId, [input(0, f.prompt()), terminal(2)]);
+  assert.equal((await f.run()).reason, 'target_steps_unconfirmed');
+  assert.equal(f.readJob().handoverProgress.verifiedTargetAtMs, undefined);
+  f.write(targetId, [input(0, f.prompt()), terminal(1)]);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
-  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
-});
-
-test('a model turn that started before a repeated resume takes precedence over exhaustion and further inputs', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
-    resumeAttempt: { firstWatermark: 5, watermark: 8, purpose: 'resume', count: 4 },
-    resumeExhausted: { stepIndex: 9, observedAtMs: Date.now() },
-  }) });
-  const text = core.appCompactResumeText({ opRef: f.job.opRef });
-  f.write(sourceId, [...f.sourceRows, input(6, text), terminal(7), input(9, text), input(10, '用户继续新工作')]);
-  assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
+  assert.ok(f.readJob().handoverProgress.verifiedTargetAtMs > 0);
   assert.deepEqual(f.writes(), []);
 });
 
-test('a repeated resume needs a scoped planner step even when the conversation is running', { timeout: 10000 }, async t => {
-  const f = await fixture(t);
-  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
-    resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 4 },
-    resumeExhausted: { stepIndex: 8, observedAtMs: Date.now() },
-  }) });
-  const text = core.appCompactResumeText({ opRef: f.job.opRef });
-  const copies = [...f.sourceRows, input(6, text), input(8, text)];
-  f.source.state.runState = 'RUN_STATE_RUNNING';
-  f.write(sourceId, copies);
-  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
-  f.write(sourceId, [...copies, { ...terminal(9), status: 'RUNNING' }]);
-  assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
-
-  f.source.state.runState = idle;
-  const otherRef = f.job.opRef[0] === '0' ? '1'.repeat(32) : '0'.repeat(32);
-  f.write(sourceId, [...copies, input(9, core.appCompactResumeText({ opRef: otherRef })), terminal(10)]);
-  assert.deepEqual(await f.run(), { status: 'superseded', reason: 'source_user_input' });
+test('unresolved legacy creation crosses restart without creating a target or waking the source', async t => {
+  const f = await fixture(t, { claim: false });
+  writeLegacyJob(f);
+  assert.equal((await runInExitingWorker(f, 1))[0].reason, 'legacy_creation_unconfirmed');
+  assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
+  assert.deepEqual(await f.tick(600), { status: 'exhausted', reason: 'legacy_creation_unconfirmed' });
   assert.deepEqual(f.writes(), []);
 });
 
-test('an unresolved project or incomplete transcript yields no new conversation', { timeout: 10000 }, async t => {
+test('definite model rejection can retry the proven alias only after an empty scan and backoff', async t => {
   const f = await fixture(t);
-  const projectId = f.source.metadata.projectId;
-  delete f.source.metadata.projectId;
-  assert.equal((await f.run()).reason, 'source_project_unconfirmed');
-  f.source.metadata.projectId = projectId;
-  const transcriptPath = f.write(sourceId, f.sourceRows);
-  fs.appendFileSync(transcriptPath, '{"step_index":');
-  assert.equal((await f.run()).reason, 'source_transcript_unavailable');
-  assert.deepEqual(f.writes(), []);
+  f.handlers.CreateConversation = (body, response) => {
+    assert.equal(body.model, model);
+    f.reply(response, { message: 'model is not available' }, 400);
+  };
+  assert.equal((await f.run()).reason, 'model_rejected');
+  assert.equal((await f.tick(119)).reason, 'creation_visibility_wait');
+  delete f.handlers.CreateConversation;
+  assert.equal((await f.tick(1)).reason, 'creation_confirmed');
+  assert.deepEqual(f.writes().map(({ body }) => body.model), [model, 'flash_lite']);
 });
 
-test('a source without a project or proven model keeps its work for the sidecar wake', { timeout: 10000 }, async t => {
-  for (const [label, options, intentReason] of [
-    ['empty project', { projectId: null }, 'source_project_unavailable'],
-    ['missing model evidence', { displayedModel: null }, 'source_model_unconfirmed'],
-    ['selector and model conflict', { selector: 'different-model' }, 'source_model_unconfirmed'],
-  ]) {
-    await t.test(label, async t => {
-      const f = await fixture(t, options);
-      assert.equal((await f.run()).reason, 'source_model_unavailable');
-      assert.equal((await f.run()).reason, 'source_model_unavailable');
-      assert.equal(f.readJob().createIntent.reason, intentReason);
-      assert.equal(f.readJob().createIntent.stage, 'model_unavailable');
-      assert.deepEqual(f.readJob().state, f.job.state);
-      assert.equal(f.readJob().finishedAtMs, undefined);
-      assert.deepEqual(f.writes(), []);
-    });
-  }
+test('lack of a supported project or model never creates a different destination', async t => {
+  for (const reason of ['project', 'model']) await t.test(reason, async t => {
+    const f = await fixture(t);
+    if (reason === 'project') f.source.metadata.projectId = null;
+    else f.source.metadata.model = 'other-model';
+    assert.deepEqual(await f.run(), { status: 'exhausted', reason: 'source_model_unavailable' });
+    assert.deepEqual(f.writes(), []);
+  });
+});
+
+test('a hard stage deadline spans owner takeover even during an otherwise expected quiet window', async t => {
+  const f = await fixture(t, { claim: false });
+  f.handlers.CreateConversation = (_body, response) => response.destroy();
+  const old = await runInExitingWorker(f, 2);
+  assert.deepEqual(old.map(result => result.reason), ['creation_unconfirmed', 'creation_visibility_wait']);
+  assert.equal(core.claimAppCompactJob({ ...f.key, owner }).status, 'ok');
+  const visits = f.visits.length;
+  assert.deepEqual(await f.tick(1200), { status: 'exhausted', reason: 'creation_visibility_wait' });
+  assert.equal(f.visits.length, visits);
+});
+
+test('cross-ticket release requires each potentially delivered target marker or authoritative archival', async t => {
+  const f = await fixture(t);
+  f.handlers.SendUserCascadeMessage = (_body, response) => response.destroy();
+  await reachTarget(f);
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_turn_pending');
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+  const resolve = () => readAppCompactTargetResolution({ job: f.readJob(), env: f.env });
+  assert.equal((await resolve()).reason, 'target_delivery_unconfirmed');
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1), input(2, f.prompt(2)), terminal(3)]);
+  assert.equal((await resolve()).status, 'settled');
+  f.write(targetId, [input(0, f.prompt(1)), terminal(1)]);
+  f.conversations.get(targetId).annotations.archived = true;
+  assert.deepEqual(await resolve(), { status: 'settled', reason: 'target_archived', newConversationId: targetId });
 });
