@@ -110,8 +110,15 @@ function removeTemporary(file) {
 // actual displaced file in the same operation. No config bytes enter argv/output.
 function replaceWindows(tmp, target, backup) {
   const script = '$ErrorActionPreference="Stop"; [System.IO.File]::Replace($env:CS_REPLACE_SOURCE,$env:CS_REPLACE_TARGET,$env:CS_REPLACE_BACKUP,$false)';
-  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-    env: { ...process.env, CS_REPLACE_SOURCE: tmp, CS_REPLACE_TARGET: target, CS_REPLACE_BACKUP: backup },
+  const systemRoot = process.env.SystemRoot;
+  const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    env: {
+      SystemRoot: systemRoot,
+      CS_REPLACE_SOURCE: tmp,
+      CS_REPLACE_TARGET: target,
+      CS_REPLACE_BACKUP: backup,
+    },
     stdio: 'ignore', timeout: 15000, windowsHide: true,
   });
   if (result.error || result.status !== 0) throw new Error('Atomic config replacement failed; retained backups may be inspected');
