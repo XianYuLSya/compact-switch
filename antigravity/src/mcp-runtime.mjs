@@ -160,6 +160,7 @@ const appReasonLabel = {
   ticket_deadline: '整张工作单已到时限',
   phase_deadline: '当前阶段已到时限',
   no_progress: '当前阶段连续核对未取得进展',
+  prior_source_delivery: '旧票投递已到达此会话，当前工作单已停止',
   prior_target_unresolved: '旧票的接续会话尚未确认结束',
   resumed_by_source_wake: '已确认原会话唤醒并起新一轮',
   source_wake_exhausted: '原会话唤醒已达重试上限',
@@ -396,17 +397,22 @@ export function createMcpRuntime(core, {
     };
   }
 
+  const appNow = appTiming.nowMs ?? Date.now;
+
   function settleReceipt(key, reason) {
-    const result = core.settleAppCompactReceipt({ ...key, reason });
-    if (result.job?.receiptConfirmedAtMs != null || result.job?.phase === 'completed' ||
-      (result.status === 'not_required' && result.job.acceptedAtMs !== undefined)) return {};
-    if (!result.job) return { reason: 'superseded' };
-    return { reason: result.job.finishedAtMs !== undefined ? result.job.reason || result.job.phase : reason || 'executor_not_ready' };
+    const result = core.settleAppCompactReceipt({ ...key, reason, nowMs: appNow() });
+    const { status, job } = result;
+    if ((status === 'ok' && job.receiptConfirmedAtMs != null) ||
+        (status === 'finished' && job.phase === 'completed') ||
+        (status === 'not_required' && job.acceptedAtMs !== undefined)) return {};
+    if (status === 'pending' && reason === undefined) return undefined;
+    if (!job) return { reason: 'superseded' };
+    return { reason: job.finishedAtMs !== undefined ? job.reason || job.phase : reason || 'executor_not_ready' };
   }
 
   async function awaitAppReceipt(key, access) {
     const directory = core.appCompactDirectory(env);
-    const start = Date.now();
+    const start = appNow();
     const deadline = start + appTiming.coldMs;
     const host = readAppCompactHost(directory);
     const warmUntil = Math.min(deadline, start + (host?.generation && appCompactPidIsAlive(host.pid) ? appTiming.warmMs : 0));
@@ -414,12 +420,13 @@ export function createMcpRuntime(core, {
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
-      if (job.receiptConfirmedAtMs != null || job.phase === 'completed') return {};
-      if (job.finishedAtMs !== undefined) return { reason: job.reason || job.phase };
-      if (job.acceptedAtMs !== undefined) return settleReceipt(key);
+      if (job.acceptedAtMs !== undefined || job.receiptConfirmedAtMs != null || job.finishedAtMs !== undefined) {
+        const receipt = settleReceipt(key);
+        if (receipt) return receipt;
+      }
       const currentAccess = appCompactAccess(core, env, pluginRoot);
       if (currentAccess.reason) return settleReceipt(key, currentAccess.reason);
-      const now = Date.now();
+      const now = appNow();
       if (now >= deadline) return settleReceipt(key, job.reason === 'permission_denied' ? job.reason : 'executor_not_ready');
       if (!consideredRevival && now >= warmUntil && job.reason !== 'permission_denied') {
         consideredRevival = true;
@@ -442,7 +449,7 @@ export function createMcpRuntime(core, {
   async function askHostToCheckPriorTarget(job, access) {
     if (access.reason) return false;
     const key = { conversationId: job.conversationId, ticket: job.ticket, env };
-    const now = Date.now();
+    const now = appNow();
     const result = core.maintainAppCompactJob({
       ...key, nowMs: now, notify: true, update: latest => {
         if (latest.targetExecutionSettledAtMs == null) {
@@ -455,7 +462,7 @@ export function createMcpRuntime(core, {
     for (;;) {
       const latest = core.readAppCompactJob(key);
       if (!latest || latest.targetExecutionSettledAtMs != null) return true;
-      const remaining = deadline - Date.now();
+      const remaining = deadline - appNow();
       if (remaining <= 0) return false;
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, remaining)));
     }
@@ -475,7 +482,7 @@ export function createMcpRuntime(core, {
       state.autoGoal ||= transcript.firstUserRequest || undefined;
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
       const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
-      const nowMs = Math.max(Date.now(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
+      const nowMs = Math.max(appNow(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
       state.keep = keep;
       state.keepUpdatedAt = new Date(nowMs).toISOString();
       state.lastStaleKeepWarnTokens = 0;
@@ -500,7 +507,7 @@ export function createMcpRuntime(core, {
     }
     if (job.issueBlockedReason) {
       const targetId = job.newConversationId || (job.executionConversationId !== conversationId ? job.executionConversationId : undefined) ||
-        job.createIntent?.responseId;
+        job.verifiedLegacyTargetId || job.createIntent?.responseId;
       const reason = job.issueBlockedReason;
       const text = `${unavailable}。旧票的接续会话${targetId ? ` ${targetId}` : ''}尚未确认结束。`;
       const reply = appReply(false, { ...detail, reason, priorPhase: job.phase, priorReason: job.reason, targetId });
@@ -510,7 +517,6 @@ export function createMcpRuntime(core, {
     const key = { conversationId, ticket: job.ticket, env };
     try {
       const access = appCompactAccess(core, env, pluginRoot);
-      if (access.reason && job.receiptConfirmedAtMs != null) return appReply(false, { ...detail, reason: access.reason });
       const { reason } = access.reason ? settleReceipt(key, access.reason) : await awaitAppReceipt(key, access);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) });
     } catch {
@@ -534,7 +540,7 @@ export function createMcpRuntime(core, {
     const statuses = [...new Set([job?.reason, access.reason])].filter(Boolean)
       .map(code => appReasonLabel[code] ?? '宿主结果尚未确认');
     const target = job?.newConversationId || (job?.executionConversationId !== conversationId ? job?.executionConversationId : undefined) ||
-      (job?.routingPolicy !== 3 ? job?.createIntent?.responseId : undefined);
+      (job?.routingPolicy !== 3 ? job?.verifiedLegacyTargetId || job?.createIntent?.responseId : undefined);
     const attempts = job && [
       ['压缩', job.compactAttempt?.count], ['原地续跑', job.resumeAttempt?.count],
       ['原会话唤醒', job.sourceWakeAttempt?.count ?? (job.createIntent?.wake ? 1 : 0)],
