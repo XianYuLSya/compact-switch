@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,9 +10,9 @@ import {
 const pluginRoot = path.resolve(import.meta.dirname, '..');
 const pointerSuffix = '.current.json';
 const idle = 'RUN_STATE_IDLE';
-const running = 'RUN_STATE_RUNNING';
 const cancelling = 'RUN_STATE_CANCELLING';
-const cancelled = /^(?:TURN_ABORTED|TASK_ABORTED|CANCELLED|CANCELED|FAILED|ERROR|ABORTED)$/;
+const cancelled = /^(?:TURN_ABORTED|TASK_ABORTED|USER_CANCELED|USER_CANCELLED|CANCELLED|CANCELED|ABORTED)$/;
+const failed = /^(?:TURN_FAILED|TURN_REJECTED|FAILED|REJECTED|ERROR)$/;
 const unauthorized = error => [401, 403].includes(error?.statusCode);
 const timings = {
   pollMs: 250,
@@ -61,22 +60,30 @@ function observeJob(job, transcript, runState) {
     const text = core.appCompactResumeText({ opRef: job.opRef, purpose: attempt.purpose });
     return inputs.filter(step => step.stepIndex > attempt.firstWatermark && step.text === text).slice(0, attempt.count);
   }).sort((a, b) => a.stepIndex - b.stepIndex);
-  const resumeInput = resumeInputs.at(-1);
   const otherInput = inputs.find(step => !compactInputs.includes(step) && !resumeInputs.includes(step));
-  const aborted = steps.some(step => !['CHECKPOINT', 'USER_INPUT'].includes(step.type) &&
+  const turns = resumeInputs.map(input => {
+    const nextInput = inputs.find(step => step.stepIndex > input.stepIndex);
+    const later = steps.filter(step => step.stepIndex > input.stepIndex &&
+      (!nextInput || step.stepIndex < nextInput.stepIndex));
+    const sourceWake = wakeAttempt && input.text === core.appCompactResumeText({
+      opRef: job.opRef, purpose: 'source_model_unavailable',
+    });
+    const stop = (sourceWake ? job.sourceWakeStop : job.resumeStop);
+    const stopOutcome = stop?.stepIndex === input.stepIndex ? stop.outcome : undefined;
+    const planner = later.filter(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
+    const started = planner.some(step => /^(?:DONE|COMPLETED|SUCCESS|OK)$/.test(step.status));
+    const aborted = stopOutcome === 'cancelled' || cancelled.test(input.status) ||
+      later.some(step => cancelled.test(step.type) || (step.type !== 'CHECKPOINT' && cancelled.test(step.status)));
+    const rejected = !started && runState === idle && (stopOutcome === 'failed' ||
+      (planner.every(step => failed.test(step.status)) && (failed.test(input.status) || planner.length > 0 ||
+        later.some(step => /^(?:TURN_FAILED|TURN_REJECTED)$/.test(step.type)))));
+    return { input, sourceWake, started, aborted, rejected };
+  });
+  const aborted = turns.some(turn => turn.aborted) || steps.some(step => !['CHECKPOINT', 'USER_INPUT'].includes(step.type) &&
     (cancelled.test(step.type) || cancelled.test(step.status)));
-  const plannerInput = resumeInputs.find(input => input.status === 'DONE' &&
-    (!otherInput || otherInput.stepIndex > input.stepIndex) &&
-    steps.some(step => step.stepIndex > input.stepIndex &&
-      (!otherInput || step.stepIndex < otherInput.stepIndex) && step.type === 'PLANNER_RESPONSE' &&
-      step.source === 'MODEL' && !cancelled.test(step.status)));
-  const activeInput = runState === running && !otherInput && resumeInput?.status === 'DONE' &&
-    inputs.at(-1) === resumeInput ? resumeInput : undefined;
-  const startedInput = plannerInput || activeInput;
-  const turnPurpose = startedInput && (wakeAttempt &&
-    startedInput.text === core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable' })
-    ? 'source_model_unavailable' : 'resume');
-  return { checkpoint, resumeInput, turnPurpose, otherInput, aborted };
+  const resumed = turns.filter(turn => !turn.sourceWake);
+  const wakes = turns.filter(turn => turn.sourceWake);
+  return { checkpoint, otherInput, aborted, resumed, wakes };
 }
 
 function attemptOutcome(error) {
@@ -121,7 +128,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
 
   const directory = core.appCompactDirectory(env);
   const hostFile = path.join(directory, 'host.json');
-  const owner = { pid: process.pid, instanceId: randomUUID() };
+  const owner = core.createAppCompactOwner();
   const jobs = new Map();
   const active = new Set();
   let closed = false;
@@ -148,7 +155,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   function canWrite(key) {
     if (closed || access().reason) return false;
     const job = core.readAppCompactJob(key);
-    if (!job) return false;
+    if (!job || job.finishedAtMs !== undefined || job.owner?.instanceId !== owner.instanceId) return false;
     const state = stateFor(job);
     return appCompactStateMatches(state, job) && !state.paused;
   }
@@ -160,6 +167,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       count: (previous?.count ?? 0) + 1,
       firstWatermark: previous?.firstWatermark ?? watermark,
       watermark, sentAtMs, outcome: 'unknown',
+      ...(kind !== 'compactAttempt' ? { deliveryPolicy: 1 } : {}),
       ...(purpose ? { purpose } : {}),
     };
     const interval = kind === 'compactAttempt' ? timing.compactWindowMs :
@@ -171,7 +179,11 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     let result;
     let outcome;
     try {
-      result = kind === 'compactAttempt' ? await sendCompact(key) : await sendResume({ ...key, purpose });
+      const authorizedKey = { ...key, authorizeWrite: () => canWrite(key) };
+      result = kind === 'compactAttempt' ? await sendCompact(authorizedKey) : await sendResume({ ...authorizedKey, purpose });
+      if (result?.status === 'write_unauthorized') {
+        return wait(key, timing.unavailablePollMs, 'write_unauthorized', { [kind]: { ...attempt, outcome: 'not_sent' } });
+      }
       if (result?.status !== 'ok') return;
       outcome = 'submitted';
     } catch (err) {
@@ -196,6 +208,42 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       quiet: { stepIndex: transcript.lastStepIndex, atMs: now, label, instanceId: owner.instanceId },
     });
     return false;
+  }
+
+  function retryOrReconcile(key, job, kind, turns, transcript, idleDelay) {
+    const wake = kind === 'sourceWakeAttempt';
+    const purpose = wake ? 'source_model_unavailable' : 'resume';
+    const attempt = job[kind];
+    if (!attempt && !(wake && job.createIntent?.wake)) {
+      return send(key, job, kind, transcript.lastStepIndex, purpose);
+    }
+    // A pre-upgrade retry may have followed an ambiguous write. A later
+    // connection refusal by itself says nothing about those earlier writes.
+    const unaccounted = attempt?.count > 1 && attempt.deliveryPolicy !== 1 && turns.length < attempt.count;
+    const missing = !turns.length && !unaccounted && ['not_sent', 'rejected'].includes(attempt?.outcome);
+    const rejected = turns.length > 0 && !unaccounted && turns.every(turn => turn.rejected);
+    const pending = Date.now() < (attempt?.observeUntilMs ?? 0);
+    if (missing || (rejected && !wake)) {
+      if (pending) return wait(key, idleDelay, missing ? 'waiting_for_resume_input' : 'waiting_for_new_turn', { quiet: null });
+      if (!quietEnough(key, job, transcript, `${purpose}:${missing ? 'not_delivered' : 'turn_failed'}`)) return timing.quietMs;
+      if (missing && (wake || attempt.count <= timing.resumeBackoffsMs.length)) {
+        return send(key, job, kind, transcript.lastStepIndex, purpose);
+      }
+      if (patch(key, {
+        phase: 'handover', quiet: null,
+        resumeExhausted: {
+          stepIndex: transcript.lastStepIndex, observedAtMs: Date.now(), basis: missing ? 'not_delivered' : 'turn_failed',
+          ...(rejected ? { inputStepIndexes: turns.map(turn => turn.input.stepIndex) } : {}),
+        },
+      }).status !== 'ok') return;
+      return timing.pollMs;
+    }
+    // An idle read and a quiet transcript are not acknowledgments. Keep the
+    // work order and reconcile late host evidence without issuing another write.
+    const reason = rejected ? 'source_wake_turn_failed' : turns.length
+      ? (pending ? 'waiting_for_new_turn' : 'resume_turn_unresolved')
+      : (pending ? 'resume_delivery_unconfirmed' : 'resume_delivery_unresolved');
+    return wait(key, pending ? idleDelay : timing.unavailablePollMs, reason, { quiet: null });
   }
 
   async function step(conversationId, idleDelay) {
@@ -249,18 +297,18 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     const canObserve = transcript.complete && transcript.lastStepIndex >= Math.max(job.armedAtStepIndex,
       job.compactAttempt?.watermark ?? -1, job.resumeAttempt?.watermark ?? -1,
       job.sourceWakeAttempt?.watermark ?? -1, job.checkpointStepIndex ?? -1);
-    if (canObserve && observed.turnPurpose) {
-      if (observed.turnPurpose === 'source_model_unavailable') {
-        return wait(key, timing.unavailablePollMs, 'source_model_unavailable', {
-          phase: 'source_wake', sourceWakeObserved: true,
-        });
-      }
-      finish(key, 'completed', 'resumed_in_place');
-      return;
-    }
     if (canObserve && (observed.otherInput || observed.aborted)) {
       finish(key, 'cancelled', observed.otherInput ? 'user_intervened' : 'turn_aborted');
       return;
+    }
+    if (canObserve && observed.resumed.some(turn => turn.started)) {
+      finish(key, 'completed', 'resumed_in_place');
+      return;
+    }
+    if (canObserve && observed.wakes.some(turn => turn.started)) {
+      return wait(key, timing.unavailablePollMs, 'source_model_unavailable', {
+        phase: 'source_wake', sourceWakeObserved: true,
+      });
     }
     if (job.acceptedInstanceId !== owner.instanceId) {
       const r = patch(key, {
@@ -275,7 +323,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       return wait(key, timing.unavailablePollMs, 'source_model_unavailable');
     }
     if (!canObserve || runState !== idle) {
-      return wait(key, idleDelay, canObserve ? 'waiting_for_idle' : 'waiting_for_transcript', { quiet: null });
+      const reason = !canObserve ? 'waiting_for_transcript' : (observed.resumed.length || observed.wakes.length)
+        ? 'waiting_for_new_turn' : 'waiting_for_idle';
+      return wait(key, idleDelay, reason, { quiet: null });
     }
 
     const { checkpoint } = observed;
@@ -304,42 +354,27 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       // Check both original-conversation signals afresh before the fallback.
       return timing.pollMs;
     }
-    if (job.phase === 'resume' || job.phase === 'source_wake') {
-      const kind = job.phase === 'resume' ? 'resumeAttempt' : 'sourceWakeAttempt';
-      const attempt = job[kind];
-      const purpose = job.phase === 'source_wake' ? 'source_model_unavailable' : 'resume';
-      if (!attempt) return send(key, job, kind, transcript.lastStepIndex, purpose);
-      if (Date.now() < attempt.observeUntilMs) {
-        const reason = observed.resumeInput ? 'waiting_for_new_turn' :
-          attempt.outcome === 'unknown' ? 'resume_delivery_unconfirmed' : 'waiting_for_resume_input';
-        return wait(key, idleDelay, reason, { quiet: null });
+    if (job.phase === 'resume') return retryOrReconcile(key, job, 'resumeAttempt', observed.resumed, transcript, idleDelay);
+    if (job.phase === 'source_wake') {
+      // A rejected source turn cannot authorize a wake if a late copy is now
+      // present or has lost its terminal evidence.
+      if (job.resumeAttempt && !resumeProofStillApplies(job, observed.resumed)) {
+        const reason = observed.resumed.length ? 'resume_turn_unresolved' : 'resume_delivery_unresolved';
+        return wait(key, timing.unavailablePollMs, reason, { quiet: null });
       }
-      // An unchanged native transcript and two fresh IDLE reads establish that
-      // no turn started. Recheck all copies of this operation reference.
-      if (!quietEnough(key, job, transcript, `${purpose}:${observed.resumeInput?.stepIndex ?? -1}`)) return timing.quietMs;
-      if (attempt.count <= timing.resumeBackoffsMs.length) {
-        return send(key, job, kind, transcript.lastStepIndex, purpose);
-      }
-      if (job.phase === 'source_wake') return wait(key, timing.unavailablePollMs, 'source_model_unavailable');
-      if (patch(key, {
-        phase: 'handover', quiet: null,
-        resumeExhausted: { stepIndex: transcript.lastStepIndex, observedAtMs: Date.now() },
-      }).status !== 'ok') return;
-      return timing.pollMs;
+      return retryOrReconcile(key, job, 'sourceWakeAttempt', observed.wakes, transcript, idleDelay);
     }
     if (job.phase === 'handover' && canWrite(key)) {
-      // A late write may appear between the last retry and creation. Confirm
-      // the new transcript boundary before giving the handover a fresh proof.
-      if (job.resumeExhausted && !job.createIntent?.wake &&
-        transcript.lastStepIndex > job.resumeExhausted.stepIndex) {
-        if (!quietEnough(key, job, transcript, 'handover')) return timing.quietMs;
-        if (patch(key, {
-          resumeExhausted: { stepIndex: transcript.lastStepIndex, observedAtMs: Date.now() }, quiet: null,
-        }).status !== 'ok') return;
+      if (job.resumeAttempt && !resumeProofStillApplies(job, observed.resumed)) {
+        // Legacy proofs based on elapsed time need a fresh positive decision.
+        if (!job.createIntent) return retryOrReconcile(key, job, 'resumeAttempt', observed.resumed, transcript, idleDelay);
+        const reason = observed.resumed.length ? 'resume_turn_unresolved' : 'resume_delivery_unresolved';
+        return wait(key, timing.unavailablePollMs, reason, { quiet: null });
       }
       try {
         const result = await resumeInNewConversation({
-          conversationId, ticket: job.ticket, state: job.state, evidence: { owner, transcript, conversation }, env,
+          conversationId, ticket: job.ticket, state: job.state,
+          evidence: { owner, transcript, conversation, authorizeWrite: () => canWrite(key) }, env,
         });
         if (result.status === 'superseded') {
           finish(key, 'cancelled', result.reason === 'source_cancelled' ? 'turn_aborted' : 'user_intervened');
@@ -366,6 +401,13 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
           unauthorized(err) ? { permissionDeniedBy: owner.instanceId } : {});
       }
     }
+  }
+
+  function resumeProofStillApplies(job, turns) {
+    const proof = job.resumeExhausted;
+    if (proof?.basis === 'not_delivered') return !turns.length;
+    return proof?.basis === 'turn_failed' && turns.length === proof.inputStepIndexes?.length &&
+      turns.every((turn, index) => turn.rejected && turn.input.stepIndex === proof.inputStepIndexes[index]);
   }
 
   function wake(conversationId) {

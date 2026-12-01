@@ -218,9 +218,9 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
     checkpoint(6),
     { ...explicit(7, resume), source: 'SYSTEM_SDK' },
     explicit(8, nativePrompt(resume)),
-    { ...terminal(9), tool_calls: [{}] },
-    terminal(10),
-    { ...explicit(11, '用户插话'), conversation_id: 'source' },
+    { ...terminal(9), tool_calls: [{}], model: 'gemini-3.5-flash-lite' },
+    { ...terminal(10), model: 'gemini-3.5-flash-lite' },
+    { ...explicit(11, '用户插话'), conversation_id: 'source', model: 'gemini-3.5-flash-lite' },
   ]);
   const observed = core.readAppCompactTranscript(options);
   assert.equal(observed.complete, true);
@@ -233,6 +233,8 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
     [8, 'USER_INPUT', 'DONE'], [9, 'PLANNER_RESPONSE', 'DONE'], [10, 'PLANNER_RESPONSE', 'DONE'], [11, 'USER_INPUT', 'DONE'],
   ]);
   assert.deepEqual(observed.explicitInputs.map(step => step.text), ['/compact', resume, '用户插话']);
+  assert.deepEqual(observed.steps.filter(step => step.model).map(({ stepIndex, model }) => [stepIndex, model]),
+    [[9, 'gemini-3.5-flash-lite'], [10, 'gemini-3.5-flash-lite']]);
   fs.appendFileSync(file, JSON.stringify({ ...explicit(12, '错误会话'), conversationId: 'other' }) + '\n{"step_index":');
   const partial = core.readAppCompactTranscript({ ...options, afterStepIndex: 11 });
   assert.equal(partial.complete, false);
@@ -419,10 +421,15 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   const options = credentialsFor(job, env);
   assert.equal((await core.sendAppCompact(options)).status, 'not_owner');
   assert.equal(core.claimAppCompactJob(options).status, 'ok');
-  assert.equal((await core.sendAppCompact({ ...options, url: '/something', text: 'arbitrary' })).status, 'ok');
-  assert.equal((await core.sendAppCompactResume({ ...options, text: 'arbitrary', opRef: job.ticket })).status, 'ok');
-  assert.equal((await core.sendAppCompactResume({ ...options, purpose: 'source_model_unavailable' })).status, 'ok');
-  await assert.rejects(core.sendAppCompactResume({ ...options, purpose: 'arbitrary' }), /resume purpose/);
+  assert.equal((await core.sendAppCompact(options)).status, 'write_unauthorized');
+  assert.equal((await core.sendAppCompactResume({ ...options, authorizeWrite: async () => true })).status, 'write_unauthorized');
+  assert.equal((await core.sendAppCompact({ ...options, authorizeWrite: () => false })).status, 'write_unauthorized');
+  assert.equal((await core.sendAppCompactResume({ ...options, authorizeWrite: () => false })).status, 'write_unauthorized');
+  const authorized = { ...options, authorizeWrite: () => true };
+  assert.equal((await core.sendAppCompact({ ...authorized, url: '/something', text: 'arbitrary' })).status, 'ok');
+  assert.equal((await core.sendAppCompactResume({ ...authorized, text: 'arbitrary', opRef: job.ticket })).status, 'ok');
+  assert.equal((await core.sendAppCompactResume({ ...authorized, purpose: 'source_model_unavailable' })).status, 'ok');
+  await assert.rejects(core.sendAppCompactResume({ ...authorized, purpose: 'arbitrary' }), /resume purpose/);
   assert.deepEqual((await core.getAppCompactConversation(options)).metadata, { projectId: 'real-project', model: 'real-model' });
   await assert.rejects(core.getAppCompactConversation({ conversationId: 'wrong', env }), /different or missing ID/);
   await assert.rejects(core.getAppCompactConversation({ conversationId: 'denied', env }), err => {
@@ -431,9 +438,9 @@ test('fixed loopback RPC writes require the current owner and use the verified R
     return true;
   });
   for (const address of [`http://${addr}/redirect`, `http://user@${addr}`, 'https://example.invalid:3456']) {
-    await assert.rejects(core.sendAppCompact({ ...options, env: { ...env, ANTIGRAVITY_LS_ADDRESS: address } }), /loopback/);
+    await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_LS_ADDRESS: address } }), /loopback/);
   }
-  await assert.rejects(core.sendAppCompact({ ...options, env: { ...env, ANTIGRAVITY_CSRF_TOKEN: undefined } }), /credentials/);
+  await assert.rejects(core.sendAppCompact({ ...authorized, env: { ...env, ANTIGRAVITY_CSRF_TOKEN: undefined } }), /credentials/);
   issue(env);
   assert.equal((await core.sendAppCompactResume(options)).status, 'superseded');
   assert.equal(requests.length, 6);

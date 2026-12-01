@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
@@ -38,6 +39,7 @@ async function until(check, timeout = 4500) {
 }
 
 async function fixture(t) {
+  core.createAppCompactOwner();
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-app-'));
   const closers = [];
   t.after(async () => {
@@ -50,7 +52,7 @@ async function fixture(t) {
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
   const runtime = createMcpRuntime(core, {
-    env, argv: [], cwd: homeDir, appTiming: { warmMs: 100, coldMs: 500, readMs: 8 },
+    env, argv: [], cwd: homeDir, appTiming: { warmMs: 100, coldMs: 1800, readMs: 8 },
   });
   const config = path.join(homeDir, '.gemini', 'config', 'config.json');
   const directory = core.appCompactDirectory(env);
@@ -67,9 +69,9 @@ async function fixture(t) {
     fs.appendFileSync(file, JSON.stringify({ step_index, conversation_id: id, created_at: Date.now(), ...event }) + '\n');
     return step_index;
   };
-  const user = (id, content) => add(id, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content });
+  const user = (id, content, status = 'DONE') => add(id, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status, content });
   const model = (id, pending = false) => add(id, {
-    source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'flash_lite',
     ...(pending ? { tool_calls: [{ name: 'compact_switch_compact' }] } : {}),
   });
   const checkpoint = id => add(id, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE' });
@@ -94,6 +96,7 @@ test('App-only installation and static card preserve the exact gate and legacy c
   assert.equal(manifest.command, fs.realpathSync(process.execPath));
   assert.deepEqual(manifest.args, [path.join(f.installed.targetRoot, 'bin', 'app-auto-compact.mjs')]);
   assert.equal(manifest.restart_policy, 'on-failure');
+  assert.match(read(path.join(f.installed.targetRoot, 'hooks.json'))['compact-switch-guard'].Stop[0].command, /--event Stop$/);
   assert.equal(read(f.config).sidecars['compact-switch/app-auto-compact'].enabled, true);
   for (const item of ['.local', '.codex', '.agents']) assert.equal(fs.existsSync(path.join(f.homeDir, item)), false);
   assert.equal(f.startAppAutoCompactWorker({ env: f.env }).reason, 'missing_host_environment');
@@ -179,6 +182,31 @@ test('a historical handshake with a dead PID retains support without acknowledgi
   assert.equal(f.job().acceptedInstanceId, worker.owner.instanceId);
 });
 
+test('a reused live PID cannot acknowledge the old owner or block a durable ticket takeover', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const unrelated = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+    cwd: f.homeDir, env: { ...process.env, ...f.env }, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
+  });
+  const exited = once(unrelated, 'exit');
+  f.closers.push(async () => { unrelated.stdin.end(); await exited; });
+  const attempt = f.compact(owned);
+  const job = f.job();
+  const owner = { ...core.createAppCompactOwner(), pid: unrelated.pid };
+  assert.equal(core.appCompactOwnerIsCurrent(owner), false);
+  const file = path.join(core.appCompactDirectory(f.env), `${owned}.${job.ticket}.json`);
+  core.writeJsonAtomically(file, {
+    ...job, owner, claimedAtMs: job.createdAtMs, acceptedAtMs: job.createdAtMs, acceptedInstanceId: owner.instanceId,
+  });
+  assert.equal((await attempt).content[0].text, unavailable);
+  const worker = f.start({ getConversation: async () => ({ id: owned, state: { runState: running } }) });
+  await until(() => f.job().acceptedInstanceId === worker.owner.instanceId, 8000);
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  assert.equal(f.job().ticket, job.ticket);
+  assert.deepEqual(f.job().owner, worker.owner);
+  assert.equal(unrelated.exitCode, null);
+});
+
 test('exclusive native target waits for terminal and checkpoint plus IDLE, then restores exact bytes once', async t => {
   const f = await fixture(t);
   const other = 'native-b';
@@ -208,7 +236,7 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   const second = f.start({ getConversation: run(other), sendCompact, sendResume });
   f.env.ANTIGRAVITY_CONVERSATION_ID = other;
   const results = await Promise.all([
-    f.runtime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, conversationId: other }, request(owned)),
+    f.runtime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, conversationId: other }, request(owned), ui),
     f.compact(other, { keep: '隔离另一个窗口' }),
   ]);
   assert.deepEqual(results.map(r => r.content[0].text), [queued, queued]);
@@ -282,8 +310,8 @@ test('late resume receipt after a lost response never sends twice, and user inte
   assert.equal(f.job().owner.instanceId, worker.owner.instanceId);
 });
 
-test('ambiguous or stagnant resume retries reuse one operation reference and eventually progress', async t => {
-  await t.test('lost delivery can retry, an active turn stops further sends', async t => {
+test('resume retries only proven non-delivery and reconciles ambiguous or stalled attempts', async t => {
+  await t.test('proven non-delivery can retry after fresh reads, an active turn stops further sends', async t => {
     const f = await fixture(t);
     f.seed(owned);
     const messages = [];
@@ -301,7 +329,7 @@ test('ambiguous or stagnant resume retries reuse one operation reference and eve
         messages.push(text);
         if (messages.length === 1) {
           failedReads = true;
-          throw Object.assign(new Error('lost reply'), { code: 'ECONNRESET' });
+          throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
         }
         f.user(owned, text);
         runState = running;
@@ -314,13 +342,44 @@ test('ambiguous or stagnant resume retries reuse one operation reference and eve
     await sleep(110);
     assert.equal(messages.length, 1);
     failedReads = false;
+    await until(() => runState === running && f.job().reason === 'waiting_for_new_turn');
+    await sleep(120);
+    assert.equal(messages.length, 2);
+    f.model(owned);
     await until(() => f.job().phase === 'completed');
     assert.equal(messages.length, 2);
     assert.equal(new Set(messages).size, 1);
     assert.equal(f.job().resumeAttempt.count, 2);
   });
 
-  await t.test('a submitted USER_INPUT with no model eventually falls back', async t => {
+  await t.test('ambiguous transport never retries or launches a second conversation before a late model', async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    let sends = 0;
+    let handovers = 0;
+    f.start({
+      timing: { ...timing, resumeBackoffsMs: [45, 65, 85] },
+      getConversation: async () => ({ id: owned, state: { runState: idle } }),
+      sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+      sendResume: async () => {
+        sends++;
+        throw Object.assign(new Error('socket reset after potential delivery'), { code: 'ECONNRESET' });
+      },
+      resumeInNewConversation: async () => { handovers++; return { status: 'waiting' }; },
+    });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    f.model(owned);
+    await until(() => f.job().reason === 'resume_delivery_unresolved');
+    await sleep(200);
+    f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef }));
+    await until(() => f.job().reason === 'resume_turn_unresolved');
+    await sleep(200);
+    f.model(owned);
+    await until(() => f.job().phase === 'completed');
+    assert.deepEqual([sends, handovers], [1, 0]);
+  });
+
+  await t.test('a landed USER_INPUT with no terminal outcome remains durable and respects intervention', async t => {
     const f = await fixture(t);
     f.seed(owned);
     const messages = [];
@@ -342,15 +401,15 @@ test('ambiguous or stagnant resume retries reuse one operation reference and eve
     });
     assert.equal((await f.compact(owned)).content[0].text, queued);
     f.model(owned);
-    await until(() => f.job().reason === 'test_waiting');
-    assert.equal(messages.length, 4);
-    assert.equal(new Set(messages).size, 1);
-    assert.equal(f.job().resumeAttempt.count, 4);
-    assert.equal(handovers, 1);
+    await until(() => f.job().reason === 'resume_turn_unresolved');
+    await sleep(240);
+    assert.equal(messages.length, 1);
+    assert.equal(f.job().resumeAttempt.count, 1);
+    assert.equal(handovers, 0);
     f.user(owned, '用户已接手');
     await until(() => f.job().phase === 'cancelled');
-    assert.equal(messages.length, 4);
-    assert.equal(handovers, 1);
+    assert.equal(messages.length, 1);
+    assert.equal(handovers, 0);
   });
 });
 
@@ -372,6 +431,7 @@ test('two proven compact misses call the frozen handover once; transient read fa
       assert.equal(ticket, f.job().ticket);
       assert.equal(state.keep, keep);
       assert.equal(evidence.conversation.id, owned);
+      assert.equal(evidence.authorizeWrite(), true);
       const key = { conversationId, ticket, owner: evidence.owner, env };
       core.updateAppCompactJob({ ...key, update: () => ({ createIntent: { opRef: f.job().opRef, stage: 'submitted' } }) });
       assert.equal(core.bindAppHandoverTarget({ ...key, newConversationId: 'next-native' }).status, 'ok');
@@ -391,20 +451,68 @@ test('two proven compact misses call the frozen handover once; transient read fa
   assert.equal(f.job().newConversationId, 'next-native');
 });
 
+test('an installed Stop hook supplies scoped terminal evidence without another source write', async t => {
+  for (const terminationReason of ['ERROR', 'USER_CANCELED']) await t.test(terminationReason, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    let writes = 0;
+    let handovers = 0;
+    let delivered;
+    f.start({
+      getConversation: async () => ({ id: owned, state: { runState: idle } }),
+      sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+      sendResume: async ({ purpose }) => {
+        writes++;
+        const text = core.appCompactResumeText({ opRef: f.job().opRef, purpose });
+        delivered = { text, stepIndex: f.user(owned, text) };
+        return { status: 'ok' };
+      },
+      resumeInNewConversation: async () => {
+        handovers++;
+        assert.deepEqual(f.job().resumeExhausted.inputStepIndexes, [delivered.stepIndex]);
+        return { status: 'completed', newConversationId: 'successor' };
+      },
+    });
+    await f.compact(owned);
+    f.model(owned);
+    await until(() => f.job().reason === 'resume_turn_unresolved');
+    const transcriptPath = core.readAppCompactTranscript({ conversationId: owned, env: f.env }).path;
+    const hook = fields => execFileSync(process.execPath,
+      [path.join(f.installed.targetRoot, 'hooks', 'hook-runner.mjs'), '--event', 'Stop'], {
+        input: JSON.stringify({ conversationId: owned, transcriptPath, lastUserInput: delivered.text, fullyIdle: true,
+          terminationReason, ...fields }),
+        encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot, ...f.env },
+        cwd: f.homeDir, timeout: 4000, windowsHide: true,
+      }).trim();
+    assert.equal(hook({ fullyIdle: false }), '{}');
+    assert.equal(hook({ transcriptPath: path.join(f.homeDir, 'other.jsonl') }), '{}');
+    assert.equal(hook({ lastUserInput: 'ordinary user message' }), '{}');
+    assert.equal(f.job().resumeStop, undefined);
+    assert.equal(hook({}), '{}');
+    const cancelled = terminationReason === 'USER_CANCELED';
+    await until(() => f.job().phase === (cancelled ? 'cancelled' : 'completed'));
+    assert.equal(f.job().resumeStop.outcome, cancelled ? 'cancelled' : 'failed');
+    assert.deepEqual([writes, handovers], [1, cancelled ? 0 : 1]);
+  });
+});
+
 test('source model rejection wakes the original context once and retains the recoverable work order', async t => {
   const f = await fixture(t);
   f.seed(owned);
   const wakes = [];
   let handovers = 0;
   f.start({
+    timing: { ...timing, resumeBackoffsMs: [15, 20, 25] },
     getConversation: async () => ({ id: owned, state: { runState: idle } }),
     sendCompact: async () => ({ status: 'ok' }),
     resumeInNewConversation: async () => {
       handovers++;
       return { status: 'waiting', reason: 'source_model_unavailable' };
     },
-    sendResume: async ({ purpose }) => {
+    sendResume: async ({ purpose, authorizeWrite }) => {
+      assert.equal(authorizeWrite(), true);
       wakes.push(purpose);
+      if (wakes.length <= 4) throw rpc(429);
       f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }));
       f.model(owned);
       return { status: 'ok' };
@@ -415,13 +523,13 @@ test('source model rejection wakes the original context once and retains the rec
   await until(() => f.job().sourceWakeObserved);
   await sleep(100);
   assert.equal(handovers, 1);
-  assert.deepEqual(wakes, ['source_model_unavailable']);
+  assert.deepEqual(wakes, Array(5).fill('source_model_unavailable'));
   assert.equal(f.job().phase, 'source_wake');
   assert.equal(f.job().finishedAtMs, undefined);
-  assert.equal(f.job().sourceWakeAttempt.count, 1);
+  assert.equal(f.job().sourceWakeAttempt.count, 5);
 });
 
-test('integrated handover creates one successor after stagnant same-reference user steps', async t => {
+test('integrated handover creates one successor after a natively rejected source user step', async t => {
   const f = await fixture(t);
   if (!fs.existsSync(path.join(f.installed.targetRoot, 'src', 'app-handover.mjs'))) {
     t.skip('B handover module is not present in the standalone A branch');
@@ -446,7 +554,7 @@ test('integrated handover creates one successor after stagnant same-reference us
       creates.push(body);
       successor.metadata.tags = body.tags;
       f.user(target, body.prompt[0].text);
-      f.model(target);
+      f.add(target, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'flash_lite' });
       res.end(JSON.stringify({ conversation: successor }));
     } else if (method === 'UpdateConversation') {
       updates.push(body);
@@ -465,7 +573,7 @@ test('integrated handover creates one successor after stagnant same-reference us
     timing: { ...timing, resumeBackoffsMs: [45, 65, 85] },
     sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
     sendResume: async ({ purpose }) => {
-      f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }));
+      f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }), 'REJECTED');
       return { status: 'ok' };
     },
   });
@@ -476,7 +584,8 @@ test('integrated handover creates one successor after stagnant same-reference us
     return job.finishedAtMs !== undefined && job;
   });
   assert.equal(finished.phase, 'completed', finished.reason);
-  assert.equal(f.job().resumeAttempt.count, 4);
+  assert.equal(f.job().resumeAttempt.count, 1);
+  assert.equal(f.job().resumeExhausted.basis, 'turn_failed');
   assert.equal(f.job().newConversationId, target);
   assert.equal(creates.length, 1);
   assert.equal(creates[0].projectId, projectId);
@@ -534,8 +643,25 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
     return { child, exited };
   };
   const first = start();
-  await until(() => fs.existsSync(f.hostFile) && read(f.hostFile).pid === first.child.pid);
-  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await until(() => fs.existsSync(f.hostFile) && read(f.hostFile).pid === first.child.pid, 8000);
+  const mcp = spawn(process.execPath, [f.installed.mcpServerPath], {
+    cwd: f.homeDir, env: childEnv, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+  });
+  const mcpExit = once(mcp, 'exit');
+  f.closers.push(async () => { mcp.stdin.end(); await mcpExit; });
+  const lines = createInterface({ input: mcp.stdout });
+  const mcpRequest = async (id, method, params) => {
+    const reply = once(lines, 'line', { signal: AbortSignal.timeout(10000) });
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    return JSON.parse((await reply)[0]).result;
+  };
+  await mcpRequest(1, 'initialize', { capabilities: { extensions: {
+    'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+  } } });
+  const reply = await mcpRequest(2, 'tools/call', {
+    name: 'compact_switch_compact', ...request(owned).params, arguments: { keep, continuePrompt, goal },
+  });
+  assert.equal(reply.content[0].text, queued, reply.structuredContent.reason);
   f.model(owned);
   await until(() => compactSocket);
   assert.equal(f.job().compactAttempt.outcome, 'unknown');
@@ -544,7 +670,7 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
   await first.exited;
   const second = start();
   state = idle;
-  await until(() => f.job().phase === 'completed');
+  await until(() => f.job().phase === 'completed', 8000);
   assert.equal(f.job().ticket, ticket);
   assert.equal(f.job().owner.pid, second.child.pid);
   assert.deepEqual(posts, [
