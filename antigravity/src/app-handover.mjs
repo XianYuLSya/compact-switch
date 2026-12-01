@@ -1,0 +1,384 @@
+import {
+  appCompactResumeText,
+  bindAppHandoverTarget,
+  buildAppHandoverPrompt,
+  getAppCompactConversation,
+  isSafeConversationId,
+  parseLoopbackLsAddress,
+  postConversationService,
+  readAppCompactTranscript,
+  runAppCompactJobEffect,
+  sendAppCompactResume,
+  updateAppCompactJob,
+} from './core.mjs';
+
+const HANDOVER_MARK = '（已交接）';
+const MODEL_UNAVAILABLE = 'source_model_unavailable';
+const FLASH_LITE_SELECTOR = 'flash_lite';
+const FLASH_LITE_MODEL = 'gemini-3.5-flash-lite';
+
+const waiting = reason => ({ status: 'waiting', reason });
+const completed = (newConversationId, reason) => ({
+  status: 'completed',
+  ...(newConversationId ? { newConversationId } : {}),
+  ...(reason ? { reason } : {}),
+});
+
+function fenced(result) {
+  return result.status === 'superseded' || result.status === 'finished'
+    ? { status: 'superseded', reason: result.status }
+    : waiting(result.status);
+}
+
+function rpcReason(error, reason) {
+  if (error.statusCode === 401 || error.statusCode === 403) return 'permission_denied';
+  if (error.statusCode === 404) return 'conversation_unavailable';
+  return reason;
+}
+
+function notSent(error) {
+  return ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error.code);
+}
+
+function conversationRpc(key, method, body) {
+  // The shared client also serves the legacy CLI. For App, only accept the
+  // bare loopback origin and credentials the host passed to this instance.
+  parseLoopbackLsAddress(key.env.ANTIGRAVITY_LS_ADDRESS, { originOnly: true });
+  return postConversationService(method, body, key.env);
+}
+
+function projectOf(conversation) {
+  const id = conversation?.metadata?.projectId;
+  if (id === null || id === '') return null;
+  return typeof id === 'string' && id.trim() === id && id ? id : undefined;
+}
+
+function titleOf(conversation) {
+  const title = conversation.annotations?.title || conversation.state?.summary;
+  return typeof title === 'string' && title.trim() ? title : undefined;
+}
+
+function selectorOf(conversation, transcript) {
+  const selector = conversation.metadata?.modelSelector ?? conversation.metadata?.model;
+  if (typeof selector === 'string' && selector.trim() === selector && selector) return selector;
+  // This pair was verified against the model recorded in an actual App run.
+  return transcript.model === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : transcript.model;
+}
+
+function effectiveModel(model) {
+  return model === FLASH_LITE_SELECTOR ? FLASH_LITE_MODEL : model;
+}
+
+function rejectedModel(error) {
+  if (error.statusCode !== 400) return false;
+  const body = error.message.split(' HTTP 400: ')[1];
+  let message = body;
+  try {
+    message = JSON.parse(body)?.message;
+  } catch {
+    // Some host versions use a plain text error body.
+  }
+  return typeof message === 'string' &&
+    /\b(?:(?:unknown|invalid|unsupported|unavailable|unrecognized|disabled) model\b|model\b[^\r\n]{0,100}\b(?:not found|not supported|not available|unavailable|unsupported|invalid|disabled)\b)/i.test(message);
+}
+
+function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
+  const transcript = readAppCompactTranscript({
+    conversationId: job.conversationId, afterStepIndex: job.armedAtStepIndex, env,
+  });
+  const compact = job.compactAttempt;
+  const resume = job.resumeAttempt;
+  const wake = job.createIntent?.wake;
+  if (!transcript.complete || transcript.lastStepIndex < Math.max(
+    job.armedAtStepIndex, compact?.watermark ?? -1, resume?.watermark ?? -1, wake?.sentAfter ?? -1,
+  )) return { result: waiting('source_transcript_unavailable') };
+
+  const steps = transcript.steps.filter(step => job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs);
+  const resumeText = resume && appCompactResumeText({ opRef: job.opRef, purpose: resume.purpose });
+  const wakeText = appCompactResumeText({ opRef: job.opRef, purpose: MODEL_UNAVAILABLE });
+  const compactInputs = [];
+  let resumeInput;
+  let wakeInput;
+  for (const input of steps.filter(step => step.text !== undefined)) {
+    if (input.text === '/compact' && input.stepIndex > compact?.firstWatermark &&
+      compactInputs.length < compact.count) {
+      compactInputs.push(input);
+    } else if (input.text === resumeText && input.stepIndex > resume.firstWatermark && !resumeInput) {
+      resumeInput = input;
+    } else if (input.text === wakeText && input.stepIndex > wake?.sentAfter && !wakeInput) {
+      wakeInput = input;
+    } else {
+      return { result: { status: 'superseded', reason: 'source_user_input' } };
+    }
+  }
+
+  const state = conversation.state?.runState;
+  if (state === 'RUN_STATE_CANCELLING' ||
+    transcript.lifecycleEvents.some(event => event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
+      (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs))) {
+    return { result: { status: 'superseded', reason: 'source_cancelled' } };
+  }
+  const continuing = wakeInput ?? resumeInput;
+  if (continuing) {
+    const started = continuing.status === 'DONE' && (state === 'RUN_STATE_RUNNING' || steps.some(step =>
+      step.stepIndex > continuing.stepIndex && step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL'));
+    if (wakeInput) return { result: waiting(started ? 'source_wake_observed' : 'source_wake_pending') };
+    return { result: started ? completed(undefined, 'source_resumed') : waiting('source_resume_unconfirmed') };
+  }
+  if (state !== 'RUN_STATE_IDLE' || !steps.some(step => step.stepIndex === transcript.terminalStepIndex)) {
+    return { result: waiting('source_not_idle') };
+  }
+  if (checkCheckpoint && !job.resumeAttempt && steps.some(step => step.type === 'CHECKPOINT' &&
+    step.source === 'SYSTEM' && step.status === 'DONE' && compactInputs.some(input => input.stepIndex < step.stepIndex))) {
+    return { result: waiting('source_checkpoint_observed') };
+  }
+  return { transcript };
+}
+
+function writeIntent(key, before, patch) {
+  let changed = false;
+  const result = updateAppCompactJob({
+    ...key,
+    update: job => {
+      const current = job.createIntent;
+      if (job.newConversationId || current?.stage !== before?.stage || current?.model !== before?.model ||
+        current?.responseId !== before?.responseId || current?.wake?.sentAfter !== before?.wake?.sentAfter) return;
+      changed = true;
+      return { createIntent: patch ? { ...current, ...patch } : undefined };
+    },
+  });
+  if (result.status !== 'ok') return fenced(result);
+  return changed ? undefined : waiting('handover_progress_changed');
+}
+
+async function findTaggedTarget(key, intent) {
+  const candidates = new Set();
+  let pageToken;
+  const pages = new Set();
+  do {
+    const response = await conversationRpc(key, 'ListConversations', {
+      includeArchived: true,
+      pageSize: 100,
+      projectId: intent.projectId,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    for (const item of response?.conversations ?? []) {
+      const conversation = item?.conversation ?? item;
+      const tags = conversation?.metadata?.tags;
+      if (isSafeConversationId(conversation?.id) && conversation.id !== key.conversationId &&
+        projectOf(conversation) === intent.projectId && Array.isArray(tags) && tags.includes(intent.tag)) {
+        candidates.add(conversation.id);
+      }
+    }
+    pageToken = response?.nextPageToken;
+    if (!pageToken) break;
+    if (typeof pageToken !== 'string' || pages.has(pageToken) || pages.size >= 9) return undefined;
+    pages.add(pageToken);
+  } while (candidates.size < 2);
+  return candidates.size === 1 ? [...candidates][0] : undefined;
+}
+
+async function finishTarget(key, job, newConversationId, fromTag = false) {
+  const intent = job.createIntent;
+  const target = await getAppCompactConversation({ ...key, conversationId: newConversationId });
+  if (projectOf(target) !== intent.projectId) return waiting('target_project_unconfirmed');
+  if (fromTag && !(Array.isArray(target.metadata?.tags) && target.metadata.tags.includes(intent.tag))) {
+    return waiting('target_tag_unconfirmed');
+  }
+
+  const transcript = readAppCompactTranscript({ conversationId: newConversationId, env: key.env });
+  if (!transcript.complete || !transcript.firstExplicitInput) return waiting('target_prompt_pending');
+  if (transcript.firstExplicitInput.text !== buildAppHandoverPrompt({ job }).trim()) {
+    return waiting('target_prompt_mismatch');
+  }
+  const targetModel = effectiveModel(transcript.model ?? selectorOf(target, transcript));
+  if (!targetModel) return waiting('target_model_unconfirmed');
+  if (targetModel !== effectiveModel(intent.sourceModel)) return waiting('target_model_mismatch');
+
+  const source = await getAppCompactConversation(key);
+  if (projectOf(source) !== intent.projectId) return waiting('source_project_unconfirmed');
+  const binding = runAppCompactJobEffect({
+    ...key,
+    run: current => sourceEvidence(current, source, key.env).result,
+  });
+  if (binding.status !== 'ok') return fenced(binding);
+  if (binding.value) return binding.value;
+
+  const bound = bindAppHandoverTarget({ ...key, newConversationId });
+  if (bound.status !== 'ok') return fenced(bound);
+  const title = titleOf(source);
+  if (!title) return waiting('source_title_unavailable');
+  if (title.endsWith(HANDOVER_MARK) || title !== intent.sourceTitle) return completed(newConversationId);
+
+  const effect = runAppCompactJobEffect({
+    ...key,
+    run: current => {
+      const { result } = sourceEvidence(current, source, key.env);
+      if (result) return { blocked: result };
+      if (current.newConversationId !== newConversationId) return { blocked: waiting('target_conflict') };
+      return { request: conversationRpc(key, 'UpdateConversation', {
+        conversationId: key.conversationId,
+        annotations: { title: title + HANDOVER_MARK },
+      }) };
+    },
+  });
+  if (effect.status !== 'ok') return fenced(effect);
+  if (effect.value.blocked) return effect.value.blocked;
+  await effect.value.request;
+  const reread = await getAppCompactConversation(key);
+  const checked = runAppCompactJobEffect({
+    ...key,
+    run: current => sourceEvidence(current, reread, key.env).result,
+  });
+  if (checked.status !== 'ok') return fenced(checked);
+  if (checked.value) return checked.value;
+  const updatedTitle = titleOf(reread);
+  return updatedTitle && updatedTitle !== title ? completed(newConversationId) : waiting('source_title_pending');
+}
+
+async function wakeSource(key, job, source, transcript) {
+  const intent = job.createIntent;
+  if (intent.wake) return waiting('source_wake_pending');
+  const recorded = { sentAfter: transcript.lastStepIndex };
+  const preparation = writeIntent(key, intent, { wake: recorded });
+  if (preparation) return preparation;
+  const check = runAppCompactJobEffect({
+    ...key,
+    run: current => current.newConversationId
+      ? waiting('handover_progress_changed')
+      : sourceEvidence(current, source, key.env).result,
+  });
+  if (check.status !== 'ok') return fenced(check);
+  if (check.value) {
+    return writeIntent(key, { ...intent, wake: recorded }, { wake: undefined }) ?? check.value;
+  }
+  try {
+    const result = await sendAppCompactResume({ ...key, purpose: MODEL_UNAVAILABLE });
+    return result.status === 'ok' ? waiting('source_wake_pending') : fenced(result);
+  } catch (error) {
+    if (notSent(error)) {
+      const reset = writeIntent(key, { ...intent, wake: recorded }, { wake: undefined });
+      if (reset) return reset;
+    }
+    return waiting(rpcReason(error, 'source_wake_pending'));
+  }
+}
+
+async function createTarget(key, job, source) {
+  const intent = job.createIntent;
+  const preparation = writeIntent(key, intent, { stage: 'submitted' });
+  if (preparation) return preparation;
+  const submitted = { ...intent, stage: 'submitted' };
+  const effect = runAppCompactJobEffect({
+    ...key,
+    run: current => {
+      if (current.newConversationId) return { blocked: waiting('handover_progress_changed') };
+      const { result } = sourceEvidence(current, source, key.env, true);
+      if (result) return { blocked: result };
+      return { request: conversationRpc(key, 'CreateConversation', {
+        projectId: intent.projectId,
+        title: intent.sourceTitle + '（续）',
+        model: intent.model,
+        tags: [intent.tag],
+        prompt: [{ text: buildAppHandoverPrompt({ job: current }) }],
+      }) };
+    },
+  });
+  if (effect.status !== 'ok') return fenced(effect);
+  if (!effect.value.request) {
+    const { blocked } = effect.value;
+    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : { stage: 'ready' };
+    return writeIntent(key, submitted, reset) ?? blocked;
+  }
+  let response;
+  try {
+    response = await effect.value.request;
+  } catch (error) {
+    const reason = rpcReason(error, 'creation_unconfirmed');
+    if (notSent(error)) return writeIntent(key, submitted, { stage: 'ready' }) ?? waiting('creation_not_sent');
+    if (rejectedModel(error)) {
+      return writeIntent(key, submitted, { stage: 'model_rejected' }) ?? waiting('model_rejected');
+    }
+    if (reason === 'permission_denied' || error.statusCode === 400) {
+      return writeIntent(key, submitted, { stage: 'rejected', reason }) ?? waiting(reason);
+    }
+    return waiting(reason);
+  }
+  const id = response?.conversation?.id ?? response?.id;
+  if (!isSafeConversationId(id) || id === key.conversationId) return waiting('creation_unconfirmed');
+  const recorded = writeIntent(key, submitted, { responseId: id });
+  if (recorded?.status === 'superseded') return recorded;
+  const current = runAppCompactJobEffect({ ...key, run: active => active });
+  if (current.status !== 'ok') return fenced(current);
+  if (current.value.newConversationId && current.value.newConversationId !== id) return waiting('target_conflict');
+  return finishTarget(key, current.value, id);
+}
+
+export async function resumeInNewConversation({ conversationId, ticket, evidence, env = process.env }) {
+  const key = { conversationId, ticket, owner: evidence?.owner, env };
+  if (key.owner?.pid !== process.pid || !key.owner.instanceId) return waiting('not_owner');
+  const current = runAppCompactJobEffect({ ...key, run: job => job });
+  if (current.status !== 'ok') return fenced(current);
+  const job = current.value;
+  const intent = job.createIntent;
+  try {
+    const source = await getAppCompactConversation(key);
+    const existing = job.newConversationId ?? intent?.responseId;
+    const mayCreate = !existing && (!intent || ['ready', 'model_rejected'].includes(intent.stage));
+    const { transcript, result } = sourceEvidence(job, source, env, mayCreate);
+    if (result) {
+      if (result.reason === 'source_checkpoint_observed' && intent) {
+        return writeIntent(key, intent, undefined) ?? result;
+      }
+      return result;
+    }
+    if (existing) return await finishTarget(key, job, existing);
+    if (intent?.stage === 'submitted') {
+      const id = await findTaggedTarget(key, intent);
+      return id ? await finishTarget(key, job, id, true) : waiting('creation_unconfirmed');
+    }
+    if (intent?.stage === 'rejected') return waiting(intent.reason);
+    if (intent?.stage === 'model_unavailable') return await wakeSource(key, job, source, transcript);
+
+    const projectId = projectOf(source);
+    if (projectId === undefined || (intent && projectId !== intent.projectId)) return waiting('source_project_unconfirmed');
+    // The host assigns a project when projectId is omitted. A confirmed empty
+    // project needs a host-supported way to preserve it before we can create.
+    if (projectId === null) return waiting('source_project_unavailable');
+    const selector = selectorOf(source, transcript);
+    const sourceModel = transcript.model ?? selector;
+    const sourceTitle = titleOf(source);
+    if (!selector || effectiveModel(selector) !== effectiveModel(sourceModel)) {
+      return waiting('source_model_unconfirmed');
+    }
+    if (!sourceTitle) return waiting('source_title_unavailable');
+    if (!intent) {
+      const prepared = {
+        opRef: job.opRef, tag: `compact-switch-${job.opRef}`, stage: 'ready',
+        projectId, sourceTitle, sourceModel, model: selector,
+      };
+      const error = writeIntent(key, undefined, prepared);
+      if (error) return error;
+      return await createTarget(key, { ...job, createIntent: prepared }, source);
+    }
+    if (effectiveModel(sourceModel) !== effectiveModel(intent.sourceModel)) return waiting('source_model_changed');
+    if (intent.stage === 'ready') return await createTarget(key, job, source);
+    if (intent.stage === 'model_rejected') {
+      // Retry only across the proven pair and at most once.
+      const alias = intent.model === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : FLASH_LITE_MODEL;
+      if (!intent.aliasTried && effectiveModel(intent.model) === FLASH_LITE_MODEL &&
+        effectiveModel(sourceModel) === FLASH_LITE_MODEL) {
+        const next = { ...intent, stage: 'ready', model: alias, aliasTried: true };
+        const error = writeIntent(key, intent, next);
+        if (error) return error;
+        return await createTarget(key, { ...job, createIntent: next }, source);
+      }
+      const error = writeIntent(key, intent, { stage: 'model_unavailable', reason: MODEL_UNAVAILABLE });
+      if (error) return error;
+      return await wakeSource(key, { ...job, createIntent: { ...intent, stage: 'model_unavailable' } }, source, transcript);
+    }
+    return waiting('creation_unconfirmed');
+  } catch (error) {
+    return waiting(rpcReason(error, 'handover_rpc_unavailable'));
+  }
+}
