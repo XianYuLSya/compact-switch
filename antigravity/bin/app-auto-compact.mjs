@@ -12,6 +12,7 @@ const pluginRoot = path.resolve(import.meta.dirname, '..');
 const pointerSuffix = '.current.json';
 const idle = 'RUN_STATE_IDLE';
 const running = 'RUN_STATE_RUNNING';
+const cancelling = 'RUN_STATE_CANCELLING';
 const cancelled = /^(?:TURN_ABORTED|TASK_ABORTED|CANCELLED|CANCELED|FAILED|ERROR|ABORTED)$/;
 const unauthorized = error => [401, 403].includes(error?.statusCode);
 const timings = {
@@ -238,8 +239,12 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       finish(key, 'cancelled', state.paused ? 'paused' : 'recovery_state_changed');
       return;
     }
-    const transcript = readTranscript({ conversationId, env });
     const runState = conversation.state?.runState;
+    if (runState === cancelling) {
+      finish(key, 'cancelled', 'turn_aborted');
+      return;
+    }
+    const transcript = readTranscript({ conversationId, env });
     const observed = observeJob(job, transcript, runState);
     const canObserve = transcript.complete && transcript.lastStepIndex >= Math.max(job.armedAtStepIndex,
       job.compactAttempt?.watermark ?? -1, job.resumeAttempt?.watermark ?? -1,

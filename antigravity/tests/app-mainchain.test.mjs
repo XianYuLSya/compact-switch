@@ -467,7 +467,11 @@ test('integrated handover creates one successor after stagnant same-reference us
   });
   assert.equal((await f.compact(owned)).content[0].text, queued);
   f.model(owned);
-  await until(() => f.job().phase === 'completed');
+  const finished = await until(() => {
+    const job = f.job();
+    return job.finishedAtMs !== undefined && job;
+  });
+  assert.equal(finished.phase, 'completed', finished.reason);
   assert.equal(f.job().resumeAttempt.count, 4);
   assert.equal(f.job().newConversationId, target);
   assert.equal(creates.length, 1);
