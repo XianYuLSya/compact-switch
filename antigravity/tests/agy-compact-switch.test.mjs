@@ -3133,10 +3133,39 @@ test('handover owner-<32hex> matches FutureAide calling-context, titles incremen
 
   assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar'), { baseName: 'Foo Bar', seq: 1 });
   assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar 2'), { baseName: 'Foo Bar', seq: 2 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar 99'), { baseName: 'Foo Bar', seq: 99 });
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Foo Bar 100'), { baseName: 'Foo Bar 100', seq: 1 });
   assert.deepEqual(core.parseConversationBaseNameAndSeq('[续] [续] [续] Foo Bar'), { baseName: 'Foo Bar', seq: 1 });
   assert.deepEqual(core.parseConversationBaseNameAndSeq('📬 [续] Foo Bar 4'), { baseName: 'Foo Bar', seq: 4 });
   assert.deepEqual(core.parseConversationBaseNameAndSeq('2026'), { baseName: '2026', seq: 1 });
   assert.deepEqual(core.parseConversationBaseNameAndSeq('2026 3'), { baseName: '2026', seq: 3 });
+
+  // Only trailing 2..99 (no leading zero) counts as handover sequence:
+  // Fix Bug 2026 -> Fix Bug 2026 2 -> Fix Bug 2026 3; Sprint 1 -> Sprint 1 2 -> Sprint 1 3; Issue 02 -> Issue 02 2
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Fix Bug 2026'), { baseName: 'Fix Bug 2026', seq: 1 });
+  assert.equal(core.nextConversationTitle('Fix Bug 2026'), 'Fix Bug 2026 2');
+  assert.equal(core.nextConversationTitle('Fix Bug 2026 2'), 'Fix Bug 2026 3');
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Sprint 1'), { baseName: 'Sprint 1', seq: 1 });
+  assert.equal(core.nextConversationTitle('Sprint 1'), 'Sprint 1 2');
+  assert.equal(core.nextConversationTitle('Sprint 1 2'), 'Sprint 1 3');
+  assert.deepEqual(core.parseConversationBaseNameAndSeq('Issue 02'), { baseName: 'Issue 02', seq: 1 });
+  assert.equal(core.nextConversationTitle('Issue 02'), 'Issue 02 2');
+
+  // Sub-millisecond nanosecond deterministic string comparison (.slice(0, 9).padEnd(9, '0'))
+  assert.equal(
+    core.compareConversationCreateTimeDesc(
+      { metadata: { createTime: '2026-12-01T06:30:00.500123456Z' } },
+      { metadata: { createTime: '2026-12-01T06:30:00.5009Z' } }
+    ) > 0,
+    true
+  );
+  assert.equal(
+    core.compareConversationCreateTimeDesc(
+      { metadata: { createTime: '2026-12-01T06:30:00.500900000999Z' } },
+      { metadata: { createTime: '2026-12-01T06:30:00.5009Z' } }
+    ),
+    0
+  );
 
   let title = 'Foo Bar';
   const chainTitles = [title];
@@ -3404,4 +3433,200 @@ test('5-generation handover chain C1->C2->C3->C4->C5 silently archives predecess
     env: daemonEnv,
   });
   assert.equal(repeatDel.ok, true);
+});
+
+test('reconcileHandoverConversations refuses to archive/delete RUNNING source, never archives other unarchived idle same-baseName chats, protects Fix Bug 2025 / Sprint 2, and skips pendingHandoverCleanup on keep', async (t) => {
+  const tmp = testDirectory(t, 'cs-safety-guards-');
+  const convStore = new Map();
+  const mutateRequests = [];
+  let seqClock = 0;
+  const mkTime = () => `2026-12-01T08:00:00.100${String(++seqClock).padStart(6, '0')}Z`;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      const reply = (code, payload) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.url.endsWith('/UpdateConversation') || req.url.endsWith('/DeleteConversation')) {
+        mutateRequests.push({ url: req.url, body });
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) return reply(404, { code: 'not_found' });
+        return reply(200, structuredClone(rec));
+      }
+      if (req.url === '/product.v1.ConversationService/UpdateConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) return reply(404, { code: 'not_found' });
+        rec.annotations = { ...(rec.annotations || {}), ...(body.annotations || {}) };
+        return reply(200, structuredClone(rec));
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        const all = [...convStore.values()].filter((c) => body.includeArchived || !c.annotations?.archived);
+        return reply(200, { conversations: structuredClone(all) });
+      }
+      if (req.url === '/product.v1.ConversationService/DeleteConversation') {
+        const rec = convStore.get(body.conversationId);
+        if (!rec) return reply(404, { code: 'not_found' });
+        convStore.delete(body.conversationId);
+        return reply(200, {});
+      }
+      return reply(404, {});
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const env = {
+    ...fixtureEnv,
+    USERPROFILE: tmp,
+    HOME: tmp,
+    COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
+    COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON: '1',
+    ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+    ANTIGRAVITY_CSRF_TOKEN: 'csrf-guard',
+    ANTIGRAVITY_PROJECT_ID: 'outside-of-project',
+  };
+
+  // 1) [Blocker 1]: Source still RUN_STATE_RUNNING -> MUST NOT archive/delete and MUST preserve pendingHandoverCleanup!
+  convStore.set('SRC_RUN', {
+    id: 'SRC_RUN',
+    metadata: { createTime: mkTime(), projectId: 'outside-of-project' },
+    annotations: { title: 'Running Source' },
+    state: { runState: 'RUN_STATE_RUNNING' },
+  });
+  convStore.set('DST_LIVE', {
+    id: 'DST_LIVE',
+    metadata: { createTime: mkTime(), projectId: 'outside-of-project' },
+    annotations: { title: 'Running Source 2' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  const dstState = loadSessionState('DST_LIVE', env);
+  dstState.pendingHandoverCleanup = { fromConversationId: 'SRC_RUN', cleanupOld: 'archive', maxArchived: 3 };
+  saveSessionState('DST_LIVE', dstState, env);
+
+  for (const mode of ['archive', 'delete']) {
+    const blocked = await core.reconcileHandoverConversations({
+      fromConversationId: 'SRC_RUN',
+      toConversationId: 'DST_LIVE',
+      cleanupOld: mode,
+      waitForTargetAliveMs: 60,
+      pollIntervalMs: 20,
+      env,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'source_still_running');
+    assert.equal(mutateRequests.length, 0, 'Must emit zero Update/Delete requests while source is RUNNING');
+    assert.ok(loadSessionState('DST_LIVE', env).pendingHandoverCleanup, 'Must preserve pendingHandoverCleanup for retry');
+  }
+
+  // Once SRC_RUN finishes its turn within the full waitForTargetAliveMs budget, reconciliation succeeds
+  setTimeout(() => {
+    const rec = convStore.get('SRC_RUN');
+    if (rec) rec.state.runState = 'RUN_STATE_IDLE';
+  }, 50).unref();
+  const afterIdle = await core.reconcileHandoverConversations({
+    fromConversationId: 'SRC_RUN',
+    toConversationId: 'DST_LIVE',
+    cleanupOld: 'archive',
+    waitForTargetAliveMs: 400,
+    pollIntervalMs: 25,
+    env,
+  });
+  assert.equal(afterIdle.ok, true);
+  assert.equal(convStore.get('SRC_RUN')?.annotations?.archived, true);
+  assert.equal(loadSessionState('DST_LIVE', env).pendingHandoverCleanup, undefined);
+
+  // 2) [Blocker 2 & Blocker 3]:
+  //    - Unarchived idle session in SAME project (`UNARCHIVED_SIBLING`, same baseName!) MUST NEVER be archived or deleted!
+  //    - Archived `Fix Bug 2025` & `Sprint 2` MUST NEVER be touched by `Fix Bug 2026` / `Sprint 1` 5-gen handover chains!
+  convStore.set('UNARCHIVED_SIBLING', {
+    id: 'UNARCHIVED_SIBLING',
+    metadata: { createTime: '2026-10-01T00:00:00.000000001Z', projectId: 'outside-of-project' },
+    annotations: { title: 'Fix Bug 2026' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  convStore.set('FIX_2025_ARCHIVED', {
+    id: 'FIX_2025_ARCHIVED',
+    metadata: { createTime: '2026-09-01T00:00:00.000000001Z', projectId: 'outside-of-project' },
+    annotations: { title: 'Fix Bug 2025', archived: true },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  convStore.set('SPRINT_2_ARCHIVED', {
+    id: 'SPRINT_2_ARCHIVED',
+    metadata: { createTime: '2026-09-01T00:00:00.000000002Z', projectId: 'outside-of-project' },
+    annotations: { title: 'Sprint 2', archived: true },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+
+  for (const [prefix, rootTitle] of [
+    ['FB', 'Fix Bug 2026'],
+    ['SP', 'Sprint 1'],
+  ]) {
+    let prevTitle = rootTitle;
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `${prefix}_${i}`;
+      const curTitle = i === 1 ? rootTitle : core.nextConversationTitle(prevTitle);
+      prevTitle = curTitle;
+      convStore.set(id, {
+        id,
+        metadata: { createTime: mkTime(), projectId: 'outside-of-project' },
+        annotations: { title: curTitle },
+        state: { runState: 'RUN_STATE_IDLE' },
+      });
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      const res = await core.reconcileHandoverConversations({
+        fromConversationId: `${prefix}_${i}`,
+        toConversationId: `${prefix}_${i + 1}`,
+        cleanupOld: 'archive',
+        maxArchived: 3,
+        env,
+      });
+      assert.equal(res.ok, true);
+    }
+    assert.equal(convStore.has(`${prefix}_1`), false, `${prefix}_1 must be pruned as 4th archived`);
+    assert.equal(convStore.get(`${prefix}_2`)?.annotations?.archived, true);
+    assert.equal(convStore.get(`${prefix}_3`)?.annotations?.archived, true);
+    assert.equal(convStore.get(`${prefix}_4`)?.annotations?.archived, true);
+    assert.equal(Boolean(convStore.get(`${prefix}_5`)?.annotations?.archived), false);
+    assert.equal(convStore.get(`${prefix}_5`)?.annotations?.title, `${rootTitle} 5`);
+  }
+
+  assert.equal(convStore.has('UNARCHIVED_SIBLING'), true, 'Unarchived idle sibling must never be deleted');
+  assert.equal(
+    Boolean(convStore.get('UNARCHIVED_SIBLING')?.annotations?.archived),
+    false,
+    'Unarchived idle sibling with same baseName must NEVER be auto-archived'
+  );
+  assert.equal(convStore.has('FIX_2025_ARCHIVED'), true, 'Fix Bug 2025 must never match Fix Bug 2026');
+  assert.equal(convStore.has('SPRINT_2_ARCHIVED'), true, 'Sprint 2 must never match Sprint 1');
+
+  // 3) [Cleanup polish]: cleanupOld="keep" skips writing pendingHandoverCleanup in hook inheritance & clears stale keep flag
+  const keepSrc = loadSessionState('KEEP_SRC', env);
+  keepSrc.goal = '保留旧窗不归档';
+  keepSrc.keep = '继续执行';
+  keepSrc.pendingHandoverOptions = { cleanupOld: 'keep', maxArchived: 3 };
+  saveSessionState('KEEP_SRC', keepSrc, env);
+  const keepPrompt = core.buildHandoverPrompt({ conversationId: 'KEEP_SRC', state: keepSrc, env });
+  evaluateHookPayload(
+    { hookEventName: 'PreInvocation', conversationId: 'KEEP_DST', lastUserInput: keepPrompt },
+    env
+  );
+  assert.equal(loadSessionState('KEEP_DST', env).pendingHandoverCleanup, undefined);
+
+  const staleKeepDst = loadSessionState('KEEP_DST_STALE', env);
+  staleKeepDst.pendingHandoverCleanup = { fromConversationId: 'KEEP_SRC', cleanupOld: 'keep', maxArchived: 3 };
+  saveSessionState('KEEP_DST_STALE', staleKeepDst, env);
+  evaluateHookPayload(
+    { hookEventName: 'PreInvocation', conversationId: 'KEEP_DST_STALE', lastUserInput: '继续' },
+    env
+  );
+  assert.equal(loadSessionState('KEEP_DST_STALE', env).pendingHandoverCleanup, undefined);
 });

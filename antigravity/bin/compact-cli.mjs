@@ -171,7 +171,6 @@ if (opts.cmd === 'restore' || opts.restore) {
     transcript,
     title: opts.title,
     model: opts.model,
-    archiveCurrent: Boolean(opts.archiveCurrent),
     cleanupOld: cleanOpts.cleanupOld,
     maxArchived: cleanOpts.maxArchived,
     env: process.env,

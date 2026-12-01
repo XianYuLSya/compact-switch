@@ -43,8 +43,9 @@ export function antigravityOwnerIdFor(conversationId) {
 /**
   * Parse `<baseName>` and 1-based handover sequence number from a raw conversation title:
   * - Strips legacy `📬` and repeated `[续]` prefixes
-  * - Recognizes trailing `<space><positiveInt>`: `Foo Bar` -> `{ baseName: 'Foo Bar', seq: 1 }`,
-  *   `Foo Bar 2` -> `{ baseName: 'Foo Bar', seq: 2 }`
+  * - Recognizes trailing `<space><2..99>` (no leading zeros) as a handover sequence number:
+  *   `Foo Bar` -> `{ baseName: 'Foo Bar', seq: 1 }`, `Foo Bar 2` -> `{ baseName: 'Foo Bar', seq: 2 }`,
+  *   while `Fix Bug 2026` -> `{ baseName: 'Fix Bug 2026', seq: 1 }` and `Sprint 1` -> `{ baseName: 'Sprint 1', seq: 1 }`.
   */
 export function parseConversationBaseNameAndSeq(rawTitle) {
   if (typeof rawTitle !== 'string') return { baseName: '', seq: 1 };
@@ -56,10 +57,10 @@ export function parseConversationBaseNameAndSeq(rawTitle) {
   if (!stripped || HANDOVER_PROMPT_HEADER_RE.test(stripped)) {
     return { baseName: '', seq: 1 };
   }
-  const m = /^(.*\S)\s+([1-9]\d*)$/.exec(stripped);
+  const m = /^(.*\S)\s+([2-9]|[1-9]\d)$/.exec(stripped);
   if (m) {
     const seqNum = Number.parseInt(m[2], 10);
-    if (Number.isSafeInteger(seqNum) && seqNum >= 1) {
+    if (seqNum >= 2 && seqNum <= 99) {
       return { baseName: m[1].trim(), seq: seqNum };
     }
   }
@@ -1931,14 +1932,17 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
       }
       if (!state.pendingHandoverCleanup) {
         const opts = sourceState.pendingHandoverOptions || {};
-        state.pendingHandoverCleanup = {
-          fromConversationId: handoverSourceId,
-          cleanupOld: opts.cleanupOld === 'delete' || opts.cleanupOld === 'keep' ? opts.cleanupOld : 'archive',
-          maxArchived:
-            Number.isInteger(opts.maxArchived) && opts.maxArchived >= 0
-              ? opts.maxArchived
-              : DEFAULT_MAX_ARCHIVED_HANDOVERS,
-        };
+        const nextMode = opts.cleanupOld === 'delete' || opts.cleanupOld === 'keep' ? opts.cleanupOld : 'archive';
+        if (nextMode !== 'keep') {
+          state.pendingHandoverCleanup = {
+            fromConversationId: handoverSourceId,
+            cleanupOld: nextMode,
+            maxArchived:
+              Number.isInteger(opts.maxArchived) && opts.maxArchived >= 0
+                ? opts.maxArchived
+                : DEFAULT_MAX_ARCHIVED_HANDOVERS,
+          };
+        }
       }
     } else if (!state.pendingHandoverCleanup) {
       state.pendingHandoverCleanup = {
@@ -1965,6 +1969,11 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   if (rawHookEvent && !/^pre[_-]?invocation$/i.test(rawHookEvent)) {
     if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
     return {};
+  }
+
+  if (state.pendingHandoverCleanup?.cleanupOld === 'keep') {
+    delete state.pendingHandoverCleanup;
+    dirty = true;
   }
 
   if (
@@ -2329,9 +2338,9 @@ export function compareConversationCreateTimeDesc(a, b) {
   const finB = Number.isFinite(msB);
   if (finA && finB) {
     if (msB !== msA) return msB - msA;
-    const fracA = (tA.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0');
-    const fracB = (tB.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0');
-    if (fracB !== fracA) return fracB.localeCompare(fracA);
+    const fracA = (tA.match(/\.(\d+)/)?.[1] || '').slice(0, 9).padEnd(9, '0');
+    const fracB = (tB.match(/\.(\d+)/)?.[1] || '').slice(0, 9).padEnd(9, '0');
+    if (fracB !== fracA) return fracB > fracA ? 1 : -1;
   } else if (finB !== finA) {
     return finB ? 1 : -1;
   }
@@ -2391,11 +2400,11 @@ export function spawnDetachedHandoverReconciler({
 
 /**
   * Silent, idempotent post-handover conversation reconciliation:
-  * 1) Confirms successor `toConversationId` (when given) is alive before touching predecessors.
+  * 1) Confirms successor `toConversationId` (when given) is alive and `fromConversationId` is no longer `RUN_STATE_RUNNING`
+  *    before touching any conversation.
   * 2) Assigns `<baseName> <nextSeq>` title to `toConversationId` if it was created untitled via `target: "new"`.
-  * 3) Archives (default) or deletes (`cleanupOld === "delete"`) the predecessor session(s) in the same `projectId`
-  *    and same `<baseName>`, strictly excluding `toConversationId` and any unrelated `RUN_STATE_RUNNING` session.
-  * 4) Within the same `projectId`, retains the newest `maxArchived` (default 3) archived conversations sharing `<baseName>`
+  * 3) Archives (default) or deletes (`cleanupOld === "delete"`) ONLY the explicit predecessor `fromConversationId`.
+  * 4) Within the same `projectId`, retains the newest `maxArchived` (default 3) already-archived conversations sharing `<baseName>`
   *    (sorted by `metadata.createTime` descending) and deletes older archived ones + their local session files.
   */
 export async function reconcileHandoverConversations({
@@ -2464,7 +2473,7 @@ export async function reconcileHandoverConversations({
   let fromConv = null;
   if (cleanFrom) {
     const fromDeadline =
-      waitForTargetAliveMs > 0 ? Date.now() + Math.min(Number(waitForTargetAliveMs) || 0, 6000) : 0;
+      waitForTargetAliveMs > 0 ? Date.now() + Math.max(0, Number(waitForTargetAliveMs) || 0) : 0;
     for (;;) {
       try {
         const res = await postConversationService('GetConversation', { conversationId: cleanFrom }, env);
@@ -2480,6 +2489,15 @@ export async function reconcileHandoverConversations({
         break;
       }
       await sleepAsync(Math.max(20, pollIntervalMs));
+    }
+    if (fromConv?.state?.runState === 'RUN_STATE_RUNNING') {
+      return {
+        ok: false,
+        reason: 'source_still_running',
+        archivedIds: [],
+        deletedIds: [],
+        keptArchivedIds: [],
+      };
     }
   }
 
@@ -2587,32 +2605,6 @@ export async function reconcileHandoverConversations({
         annotations: { ...(tracked.annotations || {}), archived: true },
       });
     }
-
-    if (effectiveProjectId && baseName) {
-      for (const [id, c] of byId.entries()) {
-        if (id === cleanTo || id === cleanFrom) continue;
-        if (c?.annotations?.archived === true) continue;
-        if (c?.state?.runState === 'RUN_STATE_RUNNING') continue;
-        if (parseConversationBaseNameAndSeq(convRawTitle(c)).baseName !== baseName) continue;
-        if (
-          toConv?.metadata?.createTime &&
-          c?.metadata?.createTime &&
-          compareConversationCreateTimeDesc(toConv, c) > 0
-        ) {
-          continue;
-        }
-        await postConversationService(
-          'UpdateConversation',
-          { conversationId: id, annotations: { archived: true } },
-          env
-        );
-        byId.set(id, {
-          ...c,
-          annotations: { ...(c.annotations || {}), archived: true },
-        });
-        archivedIds.push(id);
-      }
-    }
   }
 
   let keptArchivedIds = [];
@@ -2661,7 +2653,6 @@ export async function performProactiveHandover({
   transcript,
   title,
   model,
-  archiveCurrent = false,
   cleanupOld = 'archive',
   maxArchived = DEFAULT_MAX_ARCHIVED_HANDOVERS,
   spawnReconciler,
@@ -2762,13 +2753,6 @@ export async function performProactiveHandover({
       env,
       'antigravity'
     );
-  }
-  if (archiveCurrent && conversationId && normalizedCleanup.cleanupOld === 'archive') {
-    await postConversationService(
-      'UpdateConversation',
-      { conversationId, annotations: { archived: true } },
-      env
-    ).catch(() => {});
   }
 
   let reconciler = { spawned: false };
