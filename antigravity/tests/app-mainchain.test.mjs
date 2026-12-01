@@ -417,6 +417,66 @@ test('source model rejection wakes the original context once and retains the rec
   assert.equal(f.job().sourceWakeAttempt.count, 1);
 });
 
+test('integrated handover creates one successor after stagnant same-reference user steps', async t => {
+  const f = await fixture(t);
+  if (!fs.existsSync(path.join(f.installed.targetRoot, 'src', 'app-handover.mjs'))) {
+    t.skip('B handover module is not present in the standalone A branch');
+    return;
+  }
+  f.seed(owned);
+  const target = 'new-native';
+  const projectId = 'test-project';
+  const source = { id: owned, annotations: { title: '测试源窗口' }, state: { runState: idle },
+    metadata: { projectId, modelSelector: 'flash_lite' } };
+  const successor = { id: target, state: { runState: running }, metadata: { projectId, modelSelector: 'flash_lite' } };
+  const creates = [];
+  const updates = [];
+  const server = http.createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    const body = JSON.parse(Buffer.concat(parts));
+    const method = req.url.split('/').at(-1);
+    if (method === 'GetConversation') {
+      res.end(JSON.stringify({ conversation: body.conversationId === owned ? source : successor }));
+    } else if (method === 'CreateConversation') {
+      creates.push(body);
+      successor.metadata.tags = body.tags;
+      f.user(target, body.prompt[0].text);
+      f.model(target);
+      res.end(JSON.stringify({ conversation: successor }));
+    } else if (method === 'UpdateConversation') {
+      updates.push(body);
+      source.annotations = body.annotations;
+      res.end(JSON.stringify({ conversation: source }));
+    } else {
+      res.statusCode = 404;
+      res.end('{}');
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  f.closers.push(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  Object.assign(f.env, { ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.address().port}`, ANTIGRAVITY_CSRF_TOKEN: 'fixture-only' });
+  f.start({
+    timing: { ...timing, resumeBackoffsMs: [45, 65, 85] },
+    sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+    sendResume: async ({ purpose }) => {
+      f.user(owned, core.appCompactResumeText({ opRef: f.job().opRef, purpose }));
+      return { status: 'ok' };
+    },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().phase === 'completed');
+  assert.equal(f.job().resumeAttempt.count, 4);
+  assert.equal(f.job().newConversationId, target);
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].projectId, projectId);
+  assert.equal(creates[0].model, 'flash_lite');
+  assert.equal(creates[0].prompt[0].text.split(keep).length - 1, 1);
+  assert.deepEqual(updates, [{ conversationId: owned, annotations: { title: '测试源窗口（已交接）' } }]);
+});
+
 test('actual installed worker reclaims a dead PID using its durable attempt and exact native wire shapes', async t => {
   const f = await fixture(t);
   f.seed(owned);

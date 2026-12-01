@@ -52,7 +52,11 @@ function observeJob(job, transcript, runState) {
   const checkpoint = [...steps].reverse().find(step => step.type === 'CHECKPOINT' &&
     step.status === 'DONE' && step.source === 'SYSTEM' &&
     compactInputs.some(input => input.stepIndex < step.stepIndex));
-  const resumeInputs = [job.resumeAttempt, job.sourceWakeAttempt].filter(Boolean).flatMap(attempt => {
+  const delegatedWake = job.createIntent?.wake;
+  const wakeAttempt = job.sourceWakeAttempt ?? (delegatedWake && {
+    count: 1, firstWatermark: delegatedWake.sentAfter, purpose: 'source_model_unavailable',
+  });
+  const resumeInputs = [job.resumeAttempt, wakeAttempt].filter(Boolean).flatMap(attempt => {
     const text = core.appCompactResumeText({ opRef: job.opRef, purpose: attempt.purpose });
     return inputs.filter(step => step.stepIndex > attempt.firstWatermark && step.text === text).slice(0, attempt.count);
   }).sort((a, b) => a.stepIndex - b.stepIndex);
@@ -68,7 +72,7 @@ function observeJob(job, transcript, runState) {
   const activeInput = runState === running && !otherInput && resumeInput?.status === 'DONE' &&
     inputs.at(-1) === resumeInput ? resumeInput : undefined;
   const startedInput = plannerInput || activeInput;
-  const turnPurpose = startedInput && (job.sourceWakeAttempt &&
+  const turnPurpose = startedInput && (wakeAttempt &&
     startedInput.text === core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable' })
     ? 'source_model_unavailable' : 'resume');
   return { checkpoint, resumeInput, turnPurpose, otherInput, aborted };
@@ -242,7 +246,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       job.sourceWakeAttempt?.watermark ?? -1, job.checkpointStepIndex ?? -1);
     if (canObserve && observed.turnPurpose) {
       if (observed.turnPurpose === 'source_model_unavailable') {
-        return wait(key, timing.unavailablePollMs, 'source_model_unavailable', { sourceWakeObserved: true });
+        return wait(key, timing.unavailablePollMs, 'source_model_unavailable', {
+          phase: 'source_wake', sourceWakeObserved: true,
+        });
       }
       finish(key, 'completed', 'resumed_in_place');
       return;
@@ -310,17 +316,32 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         return send(key, job, kind, transcript.lastStepIndex, purpose);
       }
       if (job.phase === 'source_wake') return wait(key, timing.unavailablePollMs, 'source_model_unavailable');
-      if (patch(key, { phase: 'handover', quiet: null }).status !== 'ok') return;
+      if (patch(key, {
+        phase: 'handover', quiet: null,
+        resumeExhausted: { stepIndex: transcript.lastStepIndex, observedAtMs: Date.now() },
+      }).status !== 'ok') return;
       return timing.pollMs;
     }
     if (job.phase === 'handover' && canWrite(key)) {
+      // A late write may appear between the last retry and creation. Confirm
+      // the new transcript boundary before giving the handover a fresh proof.
+      if (job.resumeExhausted && !job.createIntent?.wake &&
+        transcript.lastStepIndex > job.resumeExhausted.stepIndex) {
+        if (!quietEnough(key, job, transcript, 'handover')) return timing.quietMs;
+        if (patch(key, {
+          resumeExhausted: { stepIndex: transcript.lastStepIndex, observedAtMs: Date.now() }, quiet: null,
+        }).status !== 'ok') return;
+      }
       try {
         const result = await resumeInNewConversation({
           conversationId, ticket: job.ticket, state: job.state, evidence: { owner, transcript, conversation }, env,
         });
-        if (result.status === 'superseded') return;
+        if (result.status === 'superseded') {
+          finish(key, 'cancelled', result.reason === 'source_cancelled' ? 'turn_aborted' : 'user_intervened');
+          return;
+        }
         if (result.status === 'completed') {
-          finish(key, 'completed', 'resumed_in_new_conversation');
+          finish(key, 'completed', result.newConversationId ? 'resumed_in_new_conversation' : 'resumed_in_place');
           return;
         }
         if (result.reason === 'source_model_unavailable') {
@@ -328,6 +349,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         }
         if (result.reason === 'permission_denied') {
           return wait(key, timing.unavailablePollMs, result.reason, { permissionDeniedBy: owner.instanceId });
+        }
+        if (['source_checkpoint_observed', 'source_wake_pending', 'source_resume_unconfirmed'].includes(result.reason)) {
+          return wait(key, idleDelay, result.reason);
         }
         // A collaborator may return diagnostic text. Persist only a short code.
         const reason = /^[a-z_]{1,60}$/.test(result.reason || '') ? result.reason : 'waiting_for_handover';
