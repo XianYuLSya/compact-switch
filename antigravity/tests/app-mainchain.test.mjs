@@ -969,6 +969,53 @@ test('an abandoned unconfirmed receipt expires without a task write', async t =>
   assert.equal(writes, 0);
 });
 
+test('MCP waking before the worker declines an expired initial receipt without host writes', async t => {
+  const receiptDeadlineMs = 120_000;
+  let clockOffset = 0;
+  let f;
+  f = await fixture(t, { nowMs: () => {
+    const job = f?.job();
+    if (!clockOffset && job?.acceptedAtMs !== undefined && job.receiptConfirmedAtMs === undefined) {
+      clockOffset = receiptDeadlineMs + 1000;
+    }
+    return Date.now() + clockOffset;
+  } });
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  h.source.state.runState = running;
+  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+    if (items[0].text) {
+      f.user(owned, items[0].text);
+      f.model(owned);
+    } else {
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+    }
+    h.reply(response, 200, {});
+  };
+  f.start({ timing: { ...timing, nowMs: () => Date.now() + clockOffset, pollMs: 60,
+    anomalyBudgetMs: 360_000, phaseDeadlineMs: 720_000, receiptDeadlineMs, pickupDeadlineMs: 360_000,
+  } });
+
+  const reply = await f.compact(owned);
+  const atReply = f.job();
+  h.source.state.runState = idle;
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  await sleep(120);
+
+  assert.ok(atReply.acceptedAtMs < atReply.createdAtMs + receiptDeadlineMs);
+  assert.equal(reply.content[0].text, unavailable);
+  assert.equal(reply.structuredContent.appStatus, 'unavailable');
+  assert.equal(reply.structuredContent.reason, 'receipt_expired');
+  assert.equal(atReply.phase, 'cancelled');
+  assert.equal(atReply.reason, 'receipt_expired');
+  assert.ok(atReply.finishedAtMs >= atReply.createdAtMs + receiptDeadlineMs);
+  assert.equal(atReply.receiptConfirmedAtMs, undefined);
+  assert.equal(f.job().workStartedAtMs, undefined);
+  assert.deepEqual(h.calls.filter(({ method }) => ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation'].includes(method)), []);
+});
+
 test('a confirmed ticket that loses its worker before pickup ages out across restart', async t => {
   const f = await fixture(t);
   f.seed(owned);

@@ -141,6 +141,37 @@ test('receipt settlement fences late acceptance and allows a confirmed owner to 
   assert.equal(core.runAppCompactJobEffect({ ...secondKey, run: () => 'started' }).value, 'started');
 });
 
+test('receipt confirmation is accepted before its deadline and closed at its deadline', t => {
+  const env = fixture(t);
+  const createdAtMs = Date.now();
+  const deadline = createdAtMs + 120_000;
+  const accepted = conversationId => {
+    const job = issue(env, { conversationId, nowMs: createdAtMs, receiptRequired: true });
+    const key = credentialsFor(job, env);
+    assert.equal(core.claimAppCompactJob(key).status, 'ok');
+    assert.equal(core.updateAppCompactJob({ ...key, nowMs: createdAtMs + 1,
+      update: () => ({ acceptedAtMs: createdAtMs + 1 }),
+    }).status, 'ok');
+    return key;
+  };
+
+  const before = accepted('before-receipt-deadline');
+  const confirmed = core.settleAppCompactReceipt({ ...before, nowMs: deadline - 1 });
+  assert.equal(confirmed.status, 'ok');
+  assert.equal(confirmed.job.receiptConfirmedAtMs, deadline - 1);
+  assert.deepEqual(core.settleAppCompactReceipt({ ...before, nowMs: deadline, deny: true, reason: 'disabled' }), confirmed);
+
+  const at = accepted('at-receipt-deadline');
+  const expired = core.settleAppCompactReceipt({ ...at, nowMs: deadline });
+  assert.equal(expired.status, 'finished');
+  assert.equal(expired.job.phase, 'cancelled');
+  assert.equal(expired.job.reason, 'receipt_expired');
+  assert.equal(expired.job.finishedAtMs, deadline);
+  assert.equal(expired.job.receiptConfirmedAtMs, undefined);
+  assert.deepEqual(core.readAppCompactJob(at), expired.job);
+  assert.equal(core.runAppCompactJobEffect({ ...at, run: assert.fail }).status, 'finished');
+});
+
 test('issuing after the hard deadline retires the confirmed ticket before deciding admission', t => {
   const env = fixture(t);
   const nowMs = Date.now();

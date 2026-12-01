@@ -400,7 +400,7 @@ export function createMcpRuntime(core, {
   const appNow = appTiming.nowMs ?? Date.now;
 
   function settleReceipt(key, reason) {
-    const result = core.settleAppCompactReceipt({ ...key, reason, nowMs: appNow() });
+    const result = core.settleAppCompactReceipt({ ...key, reason, now: appNow });
     const { status, job } = result;
     if ((status === 'ok' && job.receiptConfirmedAtMs != null) ||
         (status === 'finished' && job.phase === 'completed') ||

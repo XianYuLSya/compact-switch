@@ -902,20 +902,24 @@ function withCurrentAppJob({ conversationId, ticket, env }, run) {
 }
 
 export function settleAppCompactReceipt({ conversationId, ticket, reason, deny = false, verifyOwner = false,
-  env = process.env, nowMs = Date.now() }) {
+  env = process.env, nowMs, now = Date.now }) {
   const paths = appJobPaths(conversationId, env);
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
     if (job.finishedAtMs !== undefined) return { status: 'finished', job };
     if (job.receiptConfirmedAtMs !== undefined) return { status: 'ok', job };
     if (!job.receiptRequired) return { status: 'not_required', job };
-    const accepted = !deny && job.acceptedAtMs !== undefined && (!verifyOwner ||
-      job.acceptedInstanceId === job.owner?.instanceId && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true);
-    if (!accepted && !reason) return { status: 'pending', job };
-    const next = accepted ? { ...job, receiptConfirmedAtMs: nowMs, updatedAtMs: nowMs } :
-      { ...job, phase: 'cancelled', reason, finishedAtMs: nowMs, updatedAtMs: nowMs };
+    const settledAtMs = nowMs ?? now();
+    let next = expireAppAdmission(job, settledAtMs, {});
+    if (next === job) {
+      const accepted = !deny && job.acceptedAtMs !== undefined && (!verifyOwner ||
+        job.acceptedInstanceId === job.owner?.instanceId && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true);
+      if (!accepted && !reason) return { status: 'pending', job };
+      next = accepted ? { ...job, receiptConfirmedAtMs: settledAtMs, updatedAtMs: settledAtMs } :
+        { ...job, phase: 'cancelled', reason, finishedAtMs: settledAtMs, updatedAtMs: settledAtMs };
+    }
     save(next);
     writeJsonAtomically(paths.current, { conversationId, ticket });
-    return { status: accepted ? 'ok' : 'finished', job: next };
+    return { status: next.finishedAtMs === undefined ? 'ok' : 'finished', job: next };
   });
 }
 
