@@ -22,8 +22,11 @@ export const STALE_KEEP_MAX_AGE_MS = 3600000;
 export const WARN_STEP_DELTA_TOKENS = 80000;
 export const DEFAULT_TICKET_TTL_MS = 120000;
 export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
+export const APP_COMPACT_SIDECAR_ID = 'app-auto-compact';
 
 const HANDOVER_PROMPT_HEADER_RE = /^【压缩开关\s*·\s*主动换新接力会话】/;
+const APP_HANDOVER_HEADER = '【压缩开关 · 自动换新接续会话】';
+const APP_JOB_ID_RE = /^[0-9a-f]{32}$/;
 const LEGACY_TITLE_PREFIX_RE = /^(?:(?:📬\s*)|(?:\[续\]\s*))+/u;
 
 /**
@@ -76,6 +79,7 @@ export function nextConversationTitle(rawTitle, minSeq = 2) {
 
 export function extractHandoverSourceId(rawText) {
   if (typeof rawText !== 'string') return undefined;
+  if (appPromptText(rawText).startsWith(APP_HANDOVER_HEADER)) return undefined;
   const m = rawText.match(/【压缩开关\s*·\s*主动换新接力会话】（接棒自原会话\s*`([A-Za-z0-9._-]+)`）/);
   return m && isSafeConversationId(m[1]) ? m[1] : undefined;
 }
@@ -453,6 +457,214 @@ function sleepSync(ms) {
   Atomics.wait(atomics, 0, 0, ms);
 }
 
+export function appCompactDirectory(env = process.env) {
+  return path.join(resolveStateRoot(env, 'antigravity'), 'app-compact');
+}
+
+// Use the install destination at install time and the running MCP plugin's
+// own install root during recovery. The working directory is the user's project.
+export function appCompactManifestPath(pluginRoot) {
+  return path.join(pluginRoot, 'sidecars', APP_COMPACT_SIDECAR_ID, 'sidecar.json');
+}
+
+function isAppConversationId(id) {
+  return isSafeConversationId(id) && !id.endsWith('.') && id !== 'default-session' && id !== 'codex-default' &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id);
+}
+
+function appJobPaths(conversationId, env) {
+  if (!isAppConversationId(conversationId)) throw new TypeError('Invalid App conversation ID');
+  const dir = appCompactDirectory(env);
+  const locks = path.join(dir, '.locks');
+  return {
+    current: path.join(dir, `${conversationId}.current.json`),
+    job: ticket => path.join(dir, `${conversationId}.${ticket}.json`),
+    locks,
+    lock: path.join(locks, conversationId),
+  };
+}
+
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // Failure to establish identity or liveness is not evidence of exit.
+    return err.code !== 'ESRCH';
+  }
+}
+
+function removeAppLock(dir, member) {
+  if (member) fs.rmSync(path.join(dir, member), { force: true });
+  try {
+    fs.rmdirSync(dir);
+  } catch (err) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err;
+  }
+}
+
+function withAppJobLock(paths, env, run) {
+  fs.mkdirSync(paths.locks, { recursive: true });
+  const candidate = fs.mkdtempSync(path.join(paths.locks, '.candidate-'));
+  const member = `${process.pid}-${crypto.randomUUID()}`;
+  const deadline = Date.now() + lockConfig(env).timeout;
+  let acquired = false;
+  try {
+    fs.writeFileSync(path.join(candidate, member), '');
+    for (;;) {
+      try {
+        // Publish a nonempty directory in one operation. An existing nonempty
+        // directory cannot be replaced, including when its owner is suspended.
+        fs.renameSync(candidate, paths.lock);
+        acquired = true;
+        break;
+      } catch (err) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+        let members;
+        try {
+          members = fs.readdirSync(paths.lock);
+        } catch (readErr) {
+          if (readErr.code !== 'ENOENT') throw readErr;
+        }
+        if (members?.length === 0) removeAppLock(paths.lock);
+        if (members?.length === 1) {
+          const pid = Number(/^(\d+)-[0-9a-f-]{36}$/.exec(members[0])?.[1]);
+          if (Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff && !processIsAlive(pid)) {
+            // Remove only this generation's unique member. rmdir cannot remove
+            // a replacement generation published by another contender.
+            removeAppLock(paths.lock, members[0]);
+          }
+        }
+        if (Date.now() >= deadline) throw new Error('Timed out acquiring App compact job lock', { cause: err });
+        sleepSync(5);
+      }
+    }
+    return run();
+  } finally {
+    removeAppLock(acquired ? paths.lock : candidate, member);
+  }
+}
+
+function readAppJobJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return undefined;
+  }
+}
+
+export function readAppCompactJob({ conversationId, ticket, env = process.env }) {
+  const paths = appJobPaths(conversationId, env);
+  const current = readAppJobJson(paths.current);
+  if (!current || (ticket !== undefined && current.ticket !== ticket)) return undefined;
+  if (current.conversationId !== conversationId || !APP_JOB_ID_RE.test(current.ticket)) {
+    throw new Error('Invalid current App compact job');
+  }
+  const job = readAppJobJson(paths.job(current.ticket));
+  if (job?.version !== 1 || job.conversationId !== conversationId || job.ticket !== current.ticket) {
+    throw new Error('Missing or invalid current App compact job');
+  }
+  // A pointer replaced while we were reading refers to a different job.
+  return readAppJobJson(paths.current)?.ticket === job.ticket ? job : undefined;
+}
+
+const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'keep', 'keepUpdatedAt', 'role', 'board'];
+
+export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, env = process.env, nowMs = Date.now() }) {
+  if (typeof state?.keep !== 'string' || !state.keep.trim()) throw new TypeError('App compact job requires keep');
+  const paths = appJobPaths(conversationId, env);
+  const job = {
+    version: 1,
+    conversationId,
+    ticket: crypto.randomBytes(16).toString('hex'),
+    opRef: crypto.randomBytes(16).toString('hex'),
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+    armedAtStepIndex: transcript?.lastStepIndex ?? -1,
+    state: {
+      ...Object.fromEntries(APP_RECOVERY_FIELDS.filter(key => state[key] !== undefined).map(key => [key, state[key]])),
+      continuePrompt: continuePrompt ?? state.pendingContinuePrompt,
+    },
+    phase: 'pending',
+    owner: null,
+  };
+  return withAppJobLock(paths, env, () => {
+    writeJsonAtomically(paths.job(job.ticket), job);
+    // The pointer is the commit record. Watch its publication as well as job files.
+    writeJsonAtomically(paths.current, { conversationId, ticket: job.ticket });
+    return job;
+  });
+}
+
+function sameAppJobOwner(a, b) {
+  return Boolean(a && b && a.pid === b.pid && a.instanceId === b.instanceId);
+}
+
+function isLocalAppJobOwner(owner) {
+  return owner?.pid === process.pid && typeof owner.instanceId === 'string' && Boolean(owner.instanceId);
+}
+
+function withCurrentAppJob({ conversationId, ticket, env }, run) {
+  if (!APP_JOB_ID_RE.test(ticket)) throw new TypeError('Invalid App compact ticket');
+  const paths = appJobPaths(conversationId, env);
+  return withAppJobLock(paths, env, () => {
+    const job = readAppCompactJob({ conversationId, ticket, env });
+    if (!job) return { status: 'superseded' };
+    return run(job, next => writeJsonAtomically(paths.job(job.ticket), next));
+  });
+}
+
+export function claimAppCompactJob({ conversationId, ticket, owner, env = process.env, nowMs = Date.now() }) {
+  if (!isLocalAppJobOwner(owner)) throw new TypeError('Invalid local App compact owner');
+  return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
+    if (job.finishedAtMs !== undefined) return { status: 'finished', job };
+    if (sameAppJobOwner(job.owner, owner)) return { status: 'ok', job };
+    if (job.owner && processIsAlive(job.owner.pid)) return { status: 'busy', job };
+    const next = {
+      ...job,
+      owner: { pid: owner.pid, instanceId: owner.instanceId },
+      claimedAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    save(next);
+    return { status: 'ok', job: next };
+  });
+}
+
+function appJobWriteStatus(job, owner) {
+  if (job.finishedAtMs !== undefined) return 'finished';
+  if (!owner && !job.owner) return 'ok';
+  return isLocalAppJobOwner(owner) && sameAppJobOwner(job.owner, owner) ? 'ok' : 'not_owner';
+}
+
+export function updateAppCompactJob({ conversationId, ticket, owner, update, env = process.env, nowMs = Date.now() }) {
+  return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
+    const status = appJobWriteStatus(job, owner);
+    if (status !== 'ok') return { status, job };
+    const patch = update(structuredClone(job));
+    if (patch === undefined) return { status, job };
+    if (!patch || Object.getPrototypeOf(patch) !== Object.prototype) throw new TypeError('Expected a synchronous App job patch');
+    const next = { ...job, ...patch, updatedAtMs: nowMs };
+    for (const key of ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'armedAtStepIndex', 'state',
+      'owner', 'claimedAtMs', 'newConversationId']) {
+      next[key] = job[key];
+    }
+    save(next);
+    return { status, job: next };
+  });
+}
+
+// Start a single RPC synchronously from run(). Await the returned value outside
+// the lock, then use updateAppCompactJob to fence any response against a new ticket.
+export function runAppCompactJobEffect({ conversationId, ticket, owner, run, env = process.env }) {
+  if (!isLocalAppJobOwner(owner)) throw new TypeError('Invalid local App compact owner');
+  return withCurrentAppJob({ conversationId, ticket, env }, job => {
+    const status = appJobWriteStatus(job, owner);
+    return status === 'ok' ? { status, value: run(job) } : { status };
+  });
+}
+
 function lockConfig(env) {
   const timeout = positiveInteger(env.COMPACT_SWITCH_STATE_LOCK_TIMEOUT_MS, DEFAULT_STATE_LOCK_TIMEOUT_MS);
   const stale = positiveInteger(env.COMPACT_SWITCH_STATE_LOCK_STALE_MS, DEFAULT_STATE_LOCK_STALE_MS);
@@ -679,9 +891,9 @@ export function loadSessionState(conversationId, env = process.env, host = 'anti
   return state;
 }
 
-function readRawSessionState(conversationId, env, host) {
+function readRawSessionState(conversationId, env, host, includeDefaultRole = true) {
   const file = sessionFilePath(conversationId, env, host);
-  const defaultRole = resolveDefaultCallerRole(env);
+  const defaultRole = includeDefaultRole ? resolveDefaultCallerRole(env) : undefined;
   const readRes = safeReadTextFile(file);
   if (!readRes.ok) {
     return {
@@ -794,9 +1006,14 @@ function mergeSessionChanges(baseState, state, baseline, conversationId, env, ho
 }
 
 export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity', nowMs = Date.now()) {
+  return commitSessionState(conversationId, state, env, host, nowMs, mergeSessionChanges);
+}
+
+function commitSessionState(conversationId, state, env, host, nowMs, mergeChanges) {
   const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  cleanupExpiredTicketReceipts(env, host, nowMs);
+  const legacySave = mergeChanges === mergeSessionChanges;
+  if (legacySave) cleanupExpiredTicketReceipts(env, host, nowMs);
   const baseline = loadedSessions.get(state) || {};
   const lockPath = `${file}.lock`;
   const handoffPath = `${lockPath}.handoff`;
@@ -807,8 +1024,9 @@ export function saveSessionState(conversationId, state, env = process.env, host 
     const acquired = acquireStateFileLock(lockPath, tmp, env);
     let preemptedHandoff = null;
     try {
-      const diskBase = overrideBase || readRawSessionState(conversationId, env, host);
-      const mergedPayload = mergeSessionChanges(diskBase, state, baseline, conversationId, env, host);
+      const diskBase = overrideBase || readRawSessionState(conversationId, env, host, legacySave);
+      const mergedPayload = mergeChanges(diskBase, state, baseline, conversationId, env, host);
+      if (!mergedPayload) return null;
       if (acquired.reclaimedLiveWriter) {
         try {
           fs.writeFileSync(
@@ -860,8 +1078,34 @@ export function writeJsonAtomically(file, value) {
   }
 }
 
+function appPromptText(rawText) {
+  if (typeof rawText !== 'string') return '';
+  const body = rawText.trim();
+  if (/^<USER_REQUEST>/i.test(body) && /<\/USER_REQUEST>$/i.test(body)) {
+    return body.slice('<USER_REQUEST>'.length, -'</USER_REQUEST>'.length).trim();
+  }
+  return body;
+}
+
+export function parseAppHandoverHeader(rawText) {
+  const firstLine = appPromptText(rawText).split(/\r?\n/, 1)[0];
+  if (!firstLine.startsWith(APP_HANDOVER_HEADER)) return undefined;
+  const match = /^ source=([A-Za-z0-9._-]+) ref=([0-9a-f]{32})$/.exec(firstLine.slice(APP_HANDOVER_HEADER.length));
+  if (!match || !isAppConversationId(match[1])) return undefined;
+  return { sourceConversationId: match[1], opRef: match[2] };
+}
+
 export function extractCleanUserRequest(rawText) {
   if (typeof rawText !== 'string') return '';
+  const appBody = appPromptText(rawText);
+  if (appBody.startsWith(APP_HANDOVER_HEADER)) {
+    if (!parseAppHandoverHeader(appBody)) return '';
+    const body = appBody.replace(/\r\n/g, '\n');
+    const goalStart = body.indexOf(`\n${GOAL_MARK}\n`);
+    const keepStart = body.indexOf(`\n\n${KEEP_MARK}\n`, goalStart + 1);
+    const goal = goalStart < 0 || keepStart < 0 ? '' : body.slice(goalStart + GOAL_MARK.length + 2, keepStart).trim();
+    return goal === '（未记录）' ? '' : [...goal].slice(0, 1500).join('');
+  }
   const m = rawText.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   const body = (m ? m[1] : rawText).trim();
   if (!body || /^\/compact\b/i.test(body) || (!m && recoverySummary(body))) return '';
@@ -890,7 +1134,32 @@ function textSignature(text) {
 }
 
 export function inspectTranscript(conversationId, explicitPath, env = process.env) {
-  const candidates = resolveTranscriptCandidates(conversationId, explicitPath, env);
+  return inspectAntigravityTranscript(resolveTranscriptCandidates(conversationId, explicitPath, env));
+}
+
+function appTranscriptPath(conversationId, env) {
+  if (!isAppConversationId(conversationId)) throw new TypeError('Invalid App conversation ID');
+  const brain = path.join(resolveHomeDir(env), '.gemini', 'antigravity', 'brain');
+  const relative = path.join(conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  return { brain, relative, file: path.join(brain, relative) };
+}
+
+// No explicit path override or fallback into CLI/IDE transcripts. A malformed
+// tail leaves complete=false, so an empty diff is not evidence of no activity.
+// Use indexed steps and explicitInputs for automation; the loose compaction
+// and lifecycle summaries are still available for legacy status reporting.
+export function readAppCompactTranscript({ conversationId, afterStepIndex = -1, env = process.env }) {
+  const { brain, relative, file } = appTranscriptPath(conversationId, env);
+  let bound = false;
+  try {
+    bound = path.join(fs.realpathSync(brain), relative) === fs.realpathSync(file);
+  } catch {
+    // Treat absent or unreadable native evidence as unavailable.
+  }
+  return inspectAntigravityTranscript(bound ? [file] : [], { conversationId, afterStepIndex });
+}
+
+function inspectAntigravityTranscript(candidates, native) {
   let found = '';
   let readRes = null;
   for (const candidate of candidates) {
@@ -925,6 +1194,7 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
       terminalStepIndex: -1,
       terminalCreatedAtMs: 0,
       lifecycleEvents: [],
+      ...(native ? { conversationId: native.conversationId, complete: false, steps: [], explicitInputs: [] } : {}),
     };
   }
 
@@ -947,15 +1217,22 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
   const completedModelSteps = [];
   const compactEntries = [];
   const lifecycleEvents = [];
+  const nativeSteps = native && new Map();
+  let complete = true;
+  let firstExplicitInput;
 
   for (const [lineIndex, line] of lines.entries()) {
     let entry;
     try {
       entry = JSON.parse(line);
     } catch {
+      complete = false;
       continue;
     }
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object') {
+      complete = false;
+      continue;
+    }
     const typeStr = String(entry.type || '').toUpperCase();
     const stepIndex = typeof entry.step_index === 'number' ? entry.step_index : Math.max(lastStepIndex + 1, lineIndex);
     const status = typeof entry.status === 'string' && entry.status.trim() ? entry.status.trim().toUpperCase() : undefined;
@@ -964,6 +1241,21 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     const parsedTs =
       typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
     const stepTs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+
+    if (nativeSteps) {
+      const rowId = entry.conversation_id ?? entry.conversationId;
+      if ((rowId !== undefined && rowId !== native.conversationId) ||
+        !Number.isSafeInteger(entry.step_index) || entry.step_index < 0 || !typeStr) {
+        complete = false;
+        continue;
+      }
+      const source = entry.source;
+      const explicit = typeStr === 'USER_INPUT' && source === 'USER_EXPLICIT' && !recoverySummary(entry.content);
+      nativeSteps.set(stepIndex, {
+        stepIndex, type: typeStr, status, source, timestampMs: stepTs, hasToolCalls,
+        ...(explicit ? { text: appPromptText(entry.content) } : {}),
+      });
+    }
 
     const isStepAdvance = stepIndex >= lastStepIndex;
     if (isStepAdvance) {
@@ -976,8 +1268,9 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
       }
     }
 
-    if (!firstUserRequest && entry.source === 'USER_EXPLICIT' && typeStr === 'USER_INPUT') {
-      firstUserRequest = extractCleanUserRequest(entry.content);
+    if (entry.source === 'USER_EXPLICIT' && typeStr === 'USER_INPUT') {
+      firstExplicitInput ??= typeof entry.content === 'string' ? entry.content : '';
+      if (!firstUserRequest) firstUserRequest = extractCleanUserRequest(entry.content);
     }
 
     const summary = recoverySummary(entry.content);
@@ -1062,6 +1355,23 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
   const latestContextTokens =
     lastCompactStepIndex >= 0 && lastCompactStepIndex >= lastTokenStepIndex ? 0 : lastNonCompactTokens;
 
+  let nativeEvidence;
+  if (nativeSteps) {
+    const ordered = [...nativeSteps.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+    const explicit = ordered.filter(step => step.text !== undefined);
+    const steps = ordered.filter(step => step.stepIndex > native.afterStepIndex);
+    const terminal = ordered.findLast(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
+      step.status === 'DONE' && !step.hasToolCalls);
+    terminalStepIndex = terminal?.stepIndex ?? -1;
+    terminalCreatedAtMs = terminal?.timestampMs ?? 0;
+    nativeEvidence = {
+      conversationId: native.conversationId, complete, steps,
+      explicitInputs: steps.filter(step => step.text !== undefined),
+      firstExplicitInput: explicit[0],
+      lastExplicitInput: explicit.at(-1),
+    };
+  }
+
   return {
     exists: true,
     host: 'antigravity',
@@ -1086,6 +1396,8 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
     terminalStepIndex,
     terminalCreatedAtMs,
     lifecycleEvents,
+    firstExplicitInput,
+    ...nativeEvidence,
   };
 }
 
@@ -1653,6 +1965,121 @@ export function buildHandoverPrompt({ conversationId, state, env = process.env }
   ].join('\n\n');
 }
 
+/**
+ * Contract for the sidecar's app-handover.mjs export:
+ * resumeInNewConversation({ conversationId, ticket, state, evidence, env })
+ *   -> Promise<{ status: 'completed' | 'waiting' | 'superseded', newConversationId?: string, reason?: string }>
+ * state is the job's immutable recovery snapshot. evidence carries
+ * { owner, transcript, conversation } (native transcript and GetConversation for the source ID).
+ */
+export function buildAppHandoverPrompt({ job }) {
+  const { conversationId, opRef, state } = job;
+  if (!isAppConversationId(conversationId) || !APP_JOB_ID_RE.test(opRef)) throw new TypeError('Invalid App handover source');
+  const continuePrompt = typeof state.continuePrompt === 'string' && state.continuePrompt.trim()
+    ? state.continuePrompt
+    : cleanContinuePrompt();
+  return [
+    `${APP_HANDOVER_HEADER} source=${conversationId} ref=${opRef}\n原会话无法原地压缩，已自动换新会话接续`,
+    `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}`,
+    `${KEEP_MARK}\n${state.keep}`,
+    `【压缩前预设的压后续跑指令】\n${continuePrompt}`,
+  ].join('\n\n');
+}
+
+function registerAppHandoverTarget({ conversationId, ticket, owner, newConversationId, prompt, env, nowMs }) {
+  if (!isAppConversationId(newConversationId) || newConversationId === conversationId) {
+    return { status: 'target_conflict' };
+  }
+  return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
+    if (prompt === undefined) {
+      const status = appJobWriteStatus(job, owner);
+      if (status !== 'ok' && !(status === 'finished' && sameAppJobOwner(job.owner, owner) && job.newConversationId)) {
+        return { status, job };
+      }
+    }
+    if (!job.owner || job.createIntent?.opRef !== job.opRef) return { status: 'intent_mismatch' };
+    const expectedPrompt = appPromptText(buildAppHandoverPrompt({ job }));
+    if (prompt !== undefined && prompt !== expectedPrompt) return { status: 'intent_mismatch' };
+    if (job.newConversationId && job.newConversationId !== newConversationId) return { status: 'target_conflict' };
+    if (job.finishedAtMs !== undefined && !job.newConversationId) return { status: 'finished', job };
+
+    const next = job.newConversationId ? job : { ...job, newConversationId, updatedAtMs: nowMs };
+    let status = 'ok';
+    commitSessionState(newConversationId, {}, env, 'antigravity', nowMs, target => {
+      if (target.appHandover &&
+        (target.appHandover.sourceConversationId !== conversationId || target.appHandover.opRef !== job.opRef)) {
+        status = 'target_conflict';
+        return null;
+      }
+      // Publish the mapping first. A lost response or interrupted target write
+      // can repeat this merge for exactly the same ID.
+      if (next !== job) save(next);
+      if (target.appHandover) return null;
+      const merged = { ...target, conversationId: newConversationId, host: 'antigravity' };
+      for (const key of APP_RECOVERY_FIELDS) {
+        if (key === 'goal' && target.autoGoal !== undefined) continue;
+        if (key === 'keepUpdatedAt' && target.keep !== undefined) continue;
+        if (target[key] === undefined && job.state[key] !== undefined) merged[key] = job.state[key];
+      }
+      merged.appHandover = {
+        sourceConversationId: conversationId,
+        opRef: job.opRef,
+        promptSig: textSignature(expectedPrompt),
+        firstPromptDeliveredAtMs: nowMs,
+      };
+      return merged;
+    });
+    return status === 'ok' ? { status, job: next } : { status };
+  });
+}
+
+// The caller supplies an ID confirmed by the source's create response or its
+// exact tag lookup. The hook uses the same first-binding transaction with the prompt instead.
+export function bindAppHandoverTarget({ conversationId, ticket, owner, newConversationId, env = process.env, nowMs = Date.now() }) {
+  if (!isLocalAppJobOwner(owner)) throw new TypeError('Invalid local App compact owner');
+  return registerAppHandoverTarget({ conversationId, ticket, owner, newConversationId, env, nowMs });
+}
+
+function inspectAppHandoverHook({ conversationId, state, lastInput, transcript, transcriptPath, nativeHookId, env, nowMs }) {
+  const input = appPromptText(lastInput);
+  const automaticInput = input.startsWith(APP_HANDOVER_HEADER);
+  if (!automaticInput && !appPromptText(transcript.firstExplicitInput).startsWith(APP_HANDOVER_HEADER)) {
+    return { automatic: Boolean(state.appHandover) };
+  }
+
+  const native = readAppCompactTranscript({ conversationId, env });
+  const first = native.firstExplicitInput;
+  const trustedHookInput = nativeHookId === conversationId && (state.lastStepIndex ?? -1) < 0 &&
+    (!transcriptPath || path.resolve(transcriptPath) === appTranscriptPath(conversationId, env).file);
+  const emptyTrace = !native.exists || (native.complete && native.lastStepIndex < 0);
+  const prompt = first?.text ?? (trustedHookInput && emptyTrace ? input : '');
+  const header = parseAppHandoverHeader(prompt);
+  const automatic = Boolean(state.appHandover) || automaticInput || Boolean(first?.text.startsWith(APP_HANDOVER_HEADER));
+  if (!header || (native.exists && !native.complete)) return { automatic };
+
+  let merged = false;
+  const delivered = state.appHandover;
+  if (delivered) {
+    if (delivered.sourceConversationId !== header.sourceConversationId || delivered.opRef !== header.opRef ||
+      delivered.promptSig !== textSignature(prompt)) return { automatic };
+  } else {
+    const job = readAppCompactJob({ conversationId: header.sourceConversationId, env });
+    if (!job || job.opRef !== header.opRef) return { automatic };
+    const binding = registerAppHandoverTarget({
+      conversationId: job.conversationId, ticket: job.ticket, newConversationId: conversationId, prompt, env, nowMs,
+    });
+    if (binding.status !== 'ok') return { automatic };
+    merged = true;
+  }
+
+  const firstDelivery = (!input || input === prompt) &&
+    (!first || (native.lastExplicitInput.stepIndex === first.stepIndex &&
+      native.terminalStepIndex <= first.stepIndex &&
+      !native.steps.some(step => step.stepIndex > first.stepIndex &&
+        step.type === 'CHECKPOINT' && step.source === 'SYSTEM' && step.status === 'DONE')));
+  return { automatic: true, firstDelivery, merged };
+}
+
 export function armPendingCompactTicket({
   host = 'antigravity',
   state,
@@ -1901,7 +2328,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
       env.ANTIGRAVITY_CONVERSATION_ID].find(isSafeConversationId);
   if (!conversationId) return {};
 
-  const state = loadSessionState(conversationId, env, 'antigravity');
+  let state = loadSessionState(conversationId, env, 'antigravity');
   if (state.paused) return {};
 
   const transcript = inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
@@ -1909,7 +2336,15 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 
   // Auto-lock the initial user goal so even unexpected auto-compaction never drops the goal!
   const lastInput = payload.lastUserInput ?? payload.last_user_input;
-  const handoverSourceId = state.handoverFrom || extractHandoverSourceId(lastInput);
+  const appHandover = !managed && isAppConversationId(conversationId) && inspectAppHandoverHook({
+    conversationId, state, lastInput, transcript, transcriptPath,
+    nativeHookId: [payload.conversationId, payload.conversation_id, payload.sessionId, payload.session_id].find(isSafeConversationId),
+    env, nowMs,
+  });
+  if (appHandover?.firstDelivery) return {};
+  if (appHandover?.merged) state = loadSessionState(conversationId, env, 'antigravity');
+  const automaticHandover = appHandover?.automatic || appPromptText(lastInput).startsWith(APP_HANDOVER_HEADER);
+  const handoverSourceId = !automaticHandover && (state.handoverFrom || extractHandoverSourceId(lastInput));
   if (
     handoverSourceId &&
     handoverSourceId !== conversationId &&
@@ -1977,6 +2412,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   }
 
   if (
+    !automaticHandover &&
     state.pendingHandoverCleanup &&
     env.ANTIGRAVITY_LS_ADDRESS?.trim() &&
     env.ANTIGRAVITY_CSRF_TOKEN?.trim() &&
@@ -2182,7 +2618,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 /**
   * Parse `ANTIGRAVITY_LS_ADDRESS` supporting with/without `http://` (or `https://`) and IPv4/IPv6/localhost loopback checks.
   */
-export function parseLoopbackLsAddress(rawAddr) {
+export function parseLoopbackLsAddress(rawAddr, { originOnly = false } = {}) {
   const trimmed = String(rawAddr || '').trim();
   if (!trimmed) throw new Error('Empty ANTIGRAVITY_LS_ADDRESS');
   const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `http://${trimmed}`;
@@ -2210,30 +2646,42 @@ export function parseLoopbackLsAddress(rawAddr) {
     throw new Error(`Invalid port in ANTIGRAVITY_LS_ADDRESS: ${trimmed}`);
   }
   const basePath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+  if (originOnly && (parsed.pathname !== '/' || parsed.username || parsed.password || parsed.search || parsed.hash)) {
+    throw new Error('Expected a bare loopback language-service origin');
+  }
   return { protocol: parsed.protocol, host, port, basePath };
 }
+
+const CONVERSATION_SERVICE = 'product.v1.ConversationService';
+const LANGUAGE_SERVER_SERVICE = 'exa.language_server_pb.LanguageServerService';
 
 /**
   * Call Antigravity local ConversationService over HTTP+JSON (strictly loopback, bypassing proxies)
   * to proactively hand over a bloated session into a brand-new clean conversation with verbatim self-memo!
   */
 export function postConversationService(method, body, env = process.env) {
+  return postAntigravityRpc(CONVERSATION_SERVICE, method, body, env);
+}
+
+function postAntigravityRpc(service, method, body, env, app = false) {
+  const label = `${service.split('.').at(-1)}/${method}`;
   return new Promise((resolve, reject) => {
     const addr = env.ANTIGRAVITY_LS_ADDRESS?.trim();
     const csrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
     if (!addr || !csrf) {
       reject(
         new Error(
-          'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `compact-switch handover` via run_command, or use mode="compact" to auto-trigger `/compact` in-place.'
+          app ? 'Antigravity language-service credentials are missing from this process environment' :
+            'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not present in this process environment; run `compact-switch handover` via run_command, or use mode="compact" to auto-trigger `/compact` in-place.'
         )
       );
       return;
     }
     let endpoint;
     try {
-      endpoint = parseLoopbackLsAddress(addr);
+      endpoint = parseLoopbackLsAddress(addr, { originOnly: app });
     } catch (err) {
-      reject(err);
+      reject(app ? new Error('Invalid Antigravity loopback language-service origin') : err);
       return;
     }
     const payload = JSON.stringify(body);
@@ -2242,23 +2690,26 @@ export function postConversationService(method, body, env = process.env) {
       {
         host: endpoint.host,
         port: endpoint.port,
-        path: `${endpoint.basePath}/product.v1.ConversationService/${method}`,
+        path: `${endpoint.basePath}/${service}/${method}`,
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(payload),
           'connect-protocol-version': '1',
           'x-antigravity-csrf-token': csrf,
-          'x-codeium-csrf-token': csrf,
+          ...(!app ? { 'x-codeium-csrf-token': csrf } : {}),
         },
       },
       (res) => {
         const chunks = [];
+        res.once('error', reject);
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
-            reject(new Error(`ConversationService/${method} HTTP ${res.statusCode}: ${text}`));
+            const err = new Error(`${label} HTTP ${res.statusCode}${app ? '' : `: ${text}`}`);
+            err.statusCode = res.statusCode;
+            reject(err);
             return;
           }
           try {
@@ -2270,11 +2721,50 @@ export function postConversationService(method, body, env = process.env) {
       }
     );
     req.setTimeout(8000, () => {
-      req.destroy(new Error(`ConversationService/${method} timeout`));
+      req.destroy(new Error(`${label} timeout`));
     });
     req.once('error', reject);
     req.end(payload);
   });
+}
+
+export async function getAppCompactConversation({ conversationId, env = process.env }) {
+  if (!isAppConversationId(conversationId)) throw new TypeError('Invalid App conversation ID');
+  const result = await postAntigravityRpc(CONVERSATION_SERVICE, 'GetConversation', { conversationId }, env, true);
+  const conversation = result?.conversation ?? result;
+  if (conversation?.id !== conversationId) throw new Error('App GetConversation returned a different or missing ID');
+  return conversation;
+}
+
+export function appCompactResumeText({ opRef, purpose = 'resume' }) {
+  if (!APP_JOB_ID_RE.test(opRef)) throw new TypeError('Invalid App compact operation reference');
+  const prefix = `【压缩开关 · 自动续跑】 ref=${opRef}。`;
+  if (purpose === 'resume') return `${prefix}请按恢复的内容继续当前任务。`;
+  if (purpose === 'source_model_unavailable') return `${prefix}原模型暂时无法新建会话，请在本会话继续当前任务。`;
+  throw new TypeError('Invalid App compact resume purpose');
+}
+
+async function sendAppCascadeMessage({ conversationId, ticket, owner, env }, itemsForJob) {
+  const result = runAppCompactJobEffect({
+    conversationId, ticket, owner, env,
+    run: job => postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
+      cascadeId: job.conversationId,
+      items: itemsForJob(job),
+    }, env, true),
+  });
+  return result.status === 'ok' ? { status: 'ok', response: await result.value } : result;
+}
+
+export function sendAppCompact({ conversationId, ticket, owner, env = process.env }) {
+  return sendAppCascadeMessage({ conversationId, ticket, owner, env }, () => [
+    { item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } },
+  ]);
+}
+
+export function sendAppCompactResume({ conversationId, ticket, owner, purpose = 'resume', env = process.env }) {
+  return sendAppCascadeMessage({ conversationId, ticket, owner, env }, job => [
+    { text: appCompactResumeText({ opRef: job.opRef, purpose }) },
+  ]);
 }
 
 export function normalizeHandoverCleanupOptions({ cleanupOld, maxArchived } = {}) {

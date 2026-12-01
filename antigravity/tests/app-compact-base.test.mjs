@@ -1,0 +1,418 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import * as core from '../src/core.mjs';
+
+const owner = { pid: process.pid, instanceId: 'local-sidecar' };
+const keep = '  第一行 🧭\r\n  第二行\n ';
+const continuePrompt = '  继续核对第 3 项\n附注 🚦  ';
+const moduleUrl = new URL('../src/core.mjs', import.meta.url).href;
+
+function fixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'app-compact-base-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  return {
+    HOME: home,
+    USERPROFILE: home,
+    COMPACT_SWITCH_AGY_DIR: path.join(home, 'state'),
+    COMPACT_SWITCH_STATE_LOCK_TIMEOUT_MS: '2000',
+  };
+}
+
+function issue(env, fields = {}) {
+  return core.issueAppCompactJob({
+    conversationId: 'source',
+    state: { goal: '总目标\n\n【细节】', autoGoal: '首条任务', keep, keepUpdatedAt: '2026-12-01T00:00:00Z',
+      role: 'reviewer', board: 'board.md', pendingContinuePrompt: continuePrompt },
+    transcript: { lastStepIndex: 4 },
+    env,
+    ...fields,
+  });
+}
+
+function credentialsFor(job, env, jobOwner = owner) {
+  return { conversationId: job.conversationId, ticket: job.ticket, owner: jobOwner, env };
+}
+
+function prepareHandover(env, job = issue(env)) {
+  const options = credentialsFor(job, env);
+  assert.equal(core.claimAppCompactJob(options).status, 'ok');
+  return core.updateAppCompactJob({
+    ...options,
+    update: ({ opRef }) => ({ phase: 'handover', createIntent: { opRef, createdAtMs: 25 } }),
+  }).job;
+}
+
+function writeTranscript(env, id, rows, product = 'antigravity') {
+  const file = path.join(env.HOME, '.gemini', product, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8');
+  return file;
+}
+
+const explicit = (step_index, content) => ({ step_index, content, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE' });
+const terminal = step_index => ({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE' });
+const checkpoint = (step_index, status = 'DONE') => ({ step_index, type: 'CHECKPOINT', source: 'SYSTEM', status });
+
+test('App jobs persist raw recovery data and later tickets fence their session without touching legacy tickets', async t => {
+  const env = fixture(t);
+  const pluginRoot = path.join(env.HOME, '.gemini', 'config', 'plugins', 'compact-switch');
+  assert.equal(core.appCompactManifestPath(pluginRoot),
+    path.join(pluginRoot, 'sidecars', 'app-auto-compact', 'sidecar.json'));
+  const state = core.loadSessionState('source', env);
+  state.keep = 'legacy keep';
+  const oldCard = core.armPendingCompactTicket({ state, env, cardAction: 'auto_handover_new' });
+  core.saveSessionState('source', state, env);
+
+  const first = issue(env, { nowMs: 10 });
+  const other = issue(env, { conversationId: 'other', nowMs: 20 });
+  const options = credentialsFor(first, env);
+  const pathOnDisk = path.join(core.appCompactDirectory(env), `source.${first.ticket}.json`);
+  assert.equal(core.readAppCompactJob(options).state.keep, keep);
+  assert.equal(core.readAppCompactJob(options).state.continuePrompt, continuePrompt);
+  assert.equal(core.readAppCompactJob(options).armedAtStepIndex, 4);
+  assert.notEqual(first.ticket, first.opRef);
+  assert.equal(core.claimAppCompactJob(options).status, 'ok');
+  assert.equal(core.claimAppCompactJob({ ...options, owner: { ...owner, instanceId: 'other-instance' } }).status, 'busy');
+  assert.equal(core.updateAppCompactJob({ ...options, owner: undefined, update: assert.fail }).status, 'not_owner');
+  const changed = core.updateAppCompactJob({
+    ...options, nowMs: 30,
+    update: () => ({ phase: 'compact_sent', compactAttempt: { sentAfter: 8 }, ticket: 'replaced', state: {} }),
+  });
+  assert.equal(changed.job.ticket, first.ticket);
+  assert.equal(changed.job.state.keep, keep);
+  assert.deepEqual(changed.job.compactAttempt, { sentAfter: 8 });
+  const preserved = fs.readFileSync(pathOnDisk, 'utf8');
+  const inFlight = core.runAppCompactJobEffect({ ...options, run: () => Promise.resolve('late response') });
+
+  const second = issue(env, { nowMs: 40 });
+  assert.equal(inFlight.status, 'ok');
+  assert.equal(await inFlight.value, 'late response');
+  assert.equal(core.readAppCompactJob(options), undefined);
+  assert.equal(core.claimAppCompactJob(options).status, 'superseded');
+  assert.equal(core.updateAppCompactJob({ ...options, update: assert.fail }).status, 'superseded');
+  assert.equal(core.runAppCompactJobEffect({ ...options, run: assert.fail }).status, 'superseded');
+  assert.equal(fs.readFileSync(pathOnDisk, 'utf8'), preserved);
+  assert.equal(core.readAppCompactJob({ conversationId: 'source', env }).ticket, second.ticket);
+  assert.equal(core.readAppCompactJob({ conversationId: 'other', env }).ticket, other.ticket);
+  assert.deepEqual(core.loadSessionState('source', env).pendingCompact, JSON.parse(JSON.stringify(oldCard)));
+  const next = credentialsFor(second, env);
+  assert.equal(core.updateAppCompactJob({ ...next, owner: undefined, update: () => ({ reason: 'awaiting_host' }) }).status, 'ok');
+  assert.equal(core.claimAppCompactJob(next).status, 'ok');
+  assert.equal(core.updateAppCompactJob({ ...next, update: () => ({ phase: 'done', finishedAtMs: 50 }) }).status, 'ok');
+  assert.equal(core.claimAppCompactJob(next).status, 'finished');
+});
+
+function workerOptions(job, env) {
+  return {
+    env: { SystemRoot: process.env.SystemRoot, ...env, CS_TEST_MODULE: moduleUrl, CS_TEST_TICKET: job.ticket },
+    cwd: env.HOME,
+    windowsHide: true,
+  };
+}
+
+test('two actual processes reclaim a dead lock, and a later worker resumes the deceased winner’s ticket', { timeout: 12000 }, async t => {
+  const env = fixture(t);
+  const job = issue(env);
+  const options = credentialsFor(job, env);
+  const childOptions = workerOptions(job, env);
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const core = await import(process.env.CS_TEST_MODULE);
+    core.updateAppCompactJob({
+      conversationId: 'source', ticket: process.env.CS_TEST_TICKET,
+      update: () => process.exit(0),
+    });
+  `], { ...childOptions, timeout: 4000 });
+
+  const contender = `
+    const core = await import(process.env.CS_TEST_MODULE);
+    const options = {
+      conversationId: 'source', ticket: process.env.CS_TEST_TICKET,
+      owner: { pid: process.pid, instanceId: 'worker-' + process.pid },
+    };
+    process.stdin.once('data', () => {
+      const claimed = core.claimAppCompactJob(options);
+      if (claimed.status === 'ok') {
+        core.updateAppCompactJob({ ...options, update: () => ({ phase: 'sending', compactAttempt: { sentAfter: 9 } }) });
+      }
+      console.log(claimed.status);
+    });
+    process.stdin.resume();
+  `;
+  const workers = Array.from({ length: 2 }, () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', contender], childOptions);
+    const done = once(child, 'exit');
+    const lines = createInterface({ input: child.stdout });
+    t.after(async () => {
+      child.stdin.destroy();
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await done;
+    });
+    const status = Promise.race([once(lines, 'line').then(([line]) => line), done.then(() => 'exited-early')]);
+    return { child, done, status };
+  });
+  for (const worker of workers) worker.child.stdin.write('go\n');
+  const statuses = await Promise.all(workers.map(worker => worker.status));
+  assert.deepEqual(statuses.toSorted(), ['busy', 'ok']);
+  assert.equal(core.claimAppCompactJob(options).status, 'busy');
+  for (const worker of workers) worker.child.stdin.end();
+  assert.deepEqual(await Promise.all(workers.map(worker => worker.done)), [[0, null], [0, null]]);
+  const taken = core.claimAppCompactJob(options);
+  assert.equal(taken.status, 'ok');
+  assert.deepEqual(taken.job.owner, owner);
+  assert.equal(taken.job.phase, 'sending');
+  assert.deepEqual(taken.job.compactAttempt, { sentAfter: 9 });
+});
+
+test('a live lock is never stolen on elapsed time', { timeout: 6000 }, async t => {
+  const env = fixture(t);
+  const job = issue(env);
+  const child = spawn(process.execPath, ['--input-type=module', '-e', String.raw`
+    import fs from 'node:fs';
+    const core = await import(process.env.CS_TEST_MODULE);
+    core.updateAppCompactJob({
+      conversationId: 'source', ticket: process.env.CS_TEST_TICKET,
+      update: () => {
+        fs.writeSync(1, 'held\n');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 650);
+        return { phase: 'live-writer' };
+      },
+    });
+  `], workerOptions(job, env));
+  const done = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await done;
+  });
+  const lines = createInterface({ input: child.stdout });
+  assert.equal(await Promise.race([once(lines, 'line').then(([line]) => line), done.then(() => 'exited-early')]), 'held');
+  const options = credentialsFor(job, { ...env, COMPACT_SWITCH_STATE_LOCK_TIMEOUT_MS: '60', COMPACT_SWITCH_STATE_LOCK_STALE_MS: '1' });
+  assert.throws(() => core.claimAppCompactJob(options), /Timed out acquiring App compact job lock/);
+  assert.deepEqual(await done, [0, null]);
+  const claimed = core.claimAppCompactJob(options);
+  assert.equal(claimed.status, 'ok');
+  assert.equal(claimed.job.phase, 'live-writer');
+});
+
+test('native transcript exposes indexed steps and exact explicit inputs for the requested App conversation only', t => {
+  const env = fixture(t);
+  writeTranscript(env, 'source', [explicit(1000, 'CLI 会话')], 'antigravity-cli');
+  writeTranscript(env, 'other', [explicit(1000, '别的 App 会话')]);
+  const options = { conversationId: 'source', afterStepIndex: 4, env };
+  assert.equal(core.readAppCompactTranscript(options).exists, false);
+  const ref = 'a'.repeat(32);
+  const resume = core.appCompactResumeText({ opRef: ref });
+  const file = writeTranscript(env, 'source', [
+    explicit(1, '首条'),
+    { ...terminal(4), model: 'gemini-3.5-flash-lite' },
+    explicit(5, '<USER_REQUEST>\n/compact\n</USER_REQUEST>'),
+    checkpoint(6, 'RUNNING'),
+    checkpoint(6),
+    { ...explicit(7, resume), source: 'SYSTEM_SDK' },
+    explicit(8, `<USER_REQUEST>\n${resume}\n</USER_REQUEST>`),
+    { ...terminal(9), tool_calls: [{}] },
+    terminal(10),
+    { ...explicit(11, '用户插话'), conversation_id: 'source' },
+  ]);
+  const observed = core.readAppCompactTranscript(options);
+  assert.equal(observed.complete, true);
+  assert.equal(observed.path, file);
+  assert.equal(observed.firstExplicitInput.text, '首条');
+  assert.equal(observed.terminalStepIndex, 10);
+  assert.equal(observed.model, 'gemini-3.5-flash-lite');
+  assert.deepEqual(observed.steps.map(step => [step.stepIndex, step.type, step.status]), [
+    [5, 'USER_INPUT', 'DONE'], [6, 'CHECKPOINT', 'DONE'], [7, 'USER_INPUT', 'DONE'],
+    [8, 'USER_INPUT', 'DONE'], [9, 'PLANNER_RESPONSE', 'DONE'], [10, 'PLANNER_RESPONSE', 'DONE'], [11, 'USER_INPUT', 'DONE'],
+  ]);
+  assert.deepEqual(observed.explicitInputs.map(step => step.text), ['/compact', resume, '用户插话']);
+  fs.appendFileSync(file, JSON.stringify({ ...explicit(12, '错误会话'), conversationId: 'other' }) + '\n{"step_index":');
+  const partial = core.readAppCompactTranscript({ ...options, afterStepIndex: 11 });
+  assert.equal(partial.complete, false);
+  assert.deepEqual(partial.steps, []);
+  assert.throws(() => core.readAppCompactTranscript({ conversationId: '../source', env }), /Invalid App/);
+});
+
+test('only recognized first-line handovers extract a marked goal', t => {
+  const env = fixture(t);
+  const job = issue(env);
+  const prompt = core.buildAppHandoverPrompt({ job });
+  assert.deepEqual(core.parseAppHandoverHeader(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`), {
+    sourceConversationId: 'source', opRef: job.opRef,
+  });
+  assert.equal(core.extractCleanUserRequest(prompt), job.state.goal);
+  assert.equal(core.parseAppHandoverHeader(`quote\n${prompt}`), undefined);
+  assert.equal(core.parseAppHandoverHeader(prompt.replace('source=source', 'source=..')), undefined);
+  assert.equal(core.parseAppHandoverHeader(prompt.replace(job.opRef, job.opRef + ' trailing')), undefined);
+  assert.equal(core.extractCleanUserRequest(`非接力用户请求\n${core.GOAL_MARK}\n引用目标`),
+    `非接力用户请求\n${core.GOAL_MARK}\n引用目标`);
+  assert.ok(prompt.includes(keep));
+  assert.ok(prompt.endsWith(continuePrompt));
+  assert.ok(!prompt.includes(job.ticket));
+});
+
+test('first target hook binds before the create reply, suppresses first delivery and restores a later independent compaction', t => {
+  const env = fixture(t);
+  const state = core.loadSessionState('source', env);
+  Object.assign(state, { keep: 'source state', pendingContinuePrompt: 'old source continue', pendingHandoverOptions: { cleanupOld: 'archive' },
+    peakContextTokens: 400000, lastStepIndex: 100, armImmediateInject: true });
+  const sourceStatePath = core.saveSessionState('source', state, env);
+  const sourceState = fs.readFileSync(sourceStatePath, 'utf8');
+  const job = prepareHandover(env);
+  const prompt = core.buildAppHandoverPrompt({ job });
+  const conversationId = 'target';
+  const transcriptPath = writeTranscript(env, conversationId, []);
+  const hook = {
+    conversationId, transcriptPath, lastUserInput: prompt, hookEventName: 'PreInvocation',
+    contextSummary: '<CONTEXT_SUMMARY>Do not inject over the first message</CONTEXT_SUMMARY>',
+  };
+  assert.deepEqual(core.evaluateHookPayload(hook, env, 100), {});
+  const next = core.loadSessionState(conversationId, env);
+  assert.equal(core.readAppCompactJob(credentialsFor(job, env)).newConversationId, conversationId);
+  for (const key of ['goal', 'autoGoal', 'keep', 'keepUpdatedAt', 'role', 'board']) assert.equal(next[key], job.state[key]);
+  assert.equal(next.appHandover.firstPromptDeliveredAtMs, 100);
+  assert.equal(next.lastStepIndex, -1);
+  assert.equal(next.peakContextTokens, 0);
+  assert.equal(next.armImmediateInject, false);
+  assert.equal(next.pendingContinuePrompt, undefined);
+  assert.equal(next.pendingHandoverCleanup, undefined);
+  assert.equal(next.pendingCompact, undefined);
+  assert.equal(fs.readFileSync(sourceStatePath, 'utf8'), sourceState);
+
+  writeTranscript(env, conversationId, [explicit(0, prompt)]);
+  assert.deepEqual(core.evaluateHookPayload(hook, env, 120), {});
+  assert.equal(core.bindAppHandoverTarget({ ...credentialsFor(job, env), newConversationId: conversationId }).status, 'ok');
+  assert.equal(core.bindAppHandoverTarget({ ...credentialsFor(job, env), newConversationId: 'duplicate' }).status, 'target_conflict');
+  writeTranscript(env, conversationId, [explicit(0, prompt), terminal(1), explicit(2, '/compact'),
+    checkpoint(3), explicit(4, '继续下一项')]);
+  const result = core.evaluateHookPayload({ conversationId, transcriptPath, lastUserInput: '继续下一项' }, env, 130);
+  assert.ok(result.injectSteps[0].systemMessage.systemMessage.includes(keep));
+  assert.ok(!result.injectSteps[0].systemMessage.systemMessage.includes(continuePrompt.trim()));
+  assert.deepEqual(core.evaluateHookPayload({ conversationId, transcriptPath, lastUserInput: '继续下一项' }, env, 140), {});
+});
+
+test('forged, non-first and superseded automatic prompts cannot bind or enter legacy cleanup', t => {
+  const env = {
+    ...fixture(t), ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN: 'fixture-only',
+  };
+  const job = issue(env, { state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `source`）' } });
+  const prompt = core.buildAppHandoverPrompt({ job });
+  assert.equal(core.extractHandoverSourceId(prompt), undefined);
+  const candidates = [
+    ['no-intent', prompt, []],
+    ['forged', prompt.replace(keep, '替换过的 keep'), []],
+    ['bad-ref', prompt.replace(job.opRef, 'a'.repeat(32)), []],
+    ['late', prompt, [explicit(0, '已开始独立任务'), terminal(1), explicit(2, prompt)]],
+    ['superseded', prompt, []],
+  ];
+  for (const [id, input, rows] of candidates) {
+    if (id === 'forged') prepareHandover(env, job);
+    if (id === 'superseded') issue(env);
+    const transcriptPath = writeTranscript(env, id, rows);
+    assert.deepEqual(core.evaluateHookPayload({ conversationId: id, transcriptPath, lastUserInput: input }, env), {});
+    const state = core.loadSessionState(id, env);
+    assert.equal(state.keep, undefined);
+    assert.equal(state.appHandover, undefined);
+    assert.equal(state.pendingHandoverCleanup, undefined);
+    assert.equal(state.lastReconcilerSpawnAtMs, undefined);
+    assert.equal(core.readAppCompactJob({ conversationId: 'source', env }).newConversationId, undefined);
+  }
+});
+
+test('response-side target merge fills missing data and preserves fields owned by the target', t => {
+  const env = fixture(t);
+  const job = prepareHandover(env);
+  const newConversationId = 'already-working';
+  const working = core.loadSessionState(newConversationId, env);
+  Object.assign(working, { autoGoal: '目标已经更新', keep: '更新后的 keep', keepUpdatedAt: 'later',
+    pendingContinuePrompt: '目标会话新票的指令', lastStepIndex: 99, pendingCompact: { createdAtMs: 50 } });
+  core.saveSessionState(newConversationId, working, env);
+  const options = { ...credentialsFor(job, env), newConversationId };
+  assert.equal(core.bindAppHandoverTarget({ ...options, owner: { ...owner, instanceId: 'other-instance' } }).status, 'not_owner');
+  assert.equal(core.bindAppHandoverTarget(options).status, 'ok');
+  const merged = core.loadSessionState(newConversationId, env);
+  for (const key of Object.keys(working)) {
+    if (working[key] !== undefined) assert.deepEqual(merged[key], working[key]);
+  }
+  assert.equal(merged.role, job.state.role);
+  assert.equal(merged.board, job.state.board);
+  assert.equal(merged.appHandover.opRef, job.opRef);
+  assert.equal(core.bindAppHandoverTarget(options).status, 'ok');
+  assert.deepEqual(core.loadSessionState(newConversationId, env), merged);
+});
+
+test('fixed loopback RPC writes require the current owner and use the verified RPC bodies', { timeout: 10000 }, async t => {
+  const env = fixture(t);
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ url: req.url, method: req.method, headers: req.headers, body });
+    if (body.conversationId === 'wrong') {
+      res.end(JSON.stringify({ conversation: { id: 'source' } }));
+    } else if (body.conversationId === 'denied') {
+      res.writeHead(403).end('mock-error-body fixture-token');
+    } else {
+      res.end(JSON.stringify({ conversation: { id: 'source', metadata: { projectId: 'real-project', model: 'real-model' },
+        state: { runState: 'RUN_STATE_IDLE' } } }));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const addr = `127.0.0.1:${server.address().port}`;
+  Object.assign(env, { ANTIGRAVITY_LS_ADDRESS: addr, ANTIGRAVITY_CSRF_TOKEN: 'fixture-token' });
+  const job = issue(env);
+  const options = credentialsFor(job, env);
+  assert.equal((await core.sendAppCompact(options)).status, 'not_owner');
+  assert.equal(core.claimAppCompactJob(options).status, 'ok');
+  assert.equal((await core.sendAppCompact({ ...options, url: '/something', text: 'arbitrary' })).status, 'ok');
+  assert.equal((await core.sendAppCompactResume({ ...options, text: 'arbitrary', opRef: job.ticket })).status, 'ok');
+  assert.equal((await core.sendAppCompactResume({ ...options, purpose: 'source_model_unavailable' })).status, 'ok');
+  await assert.rejects(core.sendAppCompactResume({ ...options, purpose: 'arbitrary' }), /resume purpose/);
+  assert.deepEqual((await core.getAppCompactConversation(options)).metadata, { projectId: 'real-project', model: 'real-model' });
+  await assert.rejects(core.getAppCompactConversation({ conversationId: 'wrong', env }), /different or missing ID/);
+  await assert.rejects(core.getAppCompactConversation({ conversationId: 'denied', env }), err => {
+    assert.equal(err.statusCode, 403);
+    assert.ok(!err.message.includes('fixture-token'));
+    return true;
+  });
+  for (const address of [`http://${addr}/redirect`, `http://user@${addr}`, 'https://example.invalid:3456']) {
+    await assert.rejects(core.sendAppCompact({ ...options, env: { ...env, ANTIGRAVITY_LS_ADDRESS: address } }), /loopback/);
+  }
+  await assert.rejects(core.sendAppCompact({ ...options, env: { ...env, ANTIGRAVITY_CSRF_TOKEN: undefined } }), /credentials/);
+  issue(env);
+  assert.equal((await core.sendAppCompactResume(options)).status, 'superseded');
+  assert.equal(requests.length, 6);
+  for (const request of requests) {
+    assert.equal(request.method, 'POST');
+    assert.equal(request.headers['x-antigravity-csrf-token'], 'fixture-token');
+    assert.equal(request.headers['connect-protocol-version'], '1');
+  }
+  for (const request of requests.slice(0, 3)) {
+    assert.equal(request.url, '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage');
+    assert.equal(request.body.cascadeId, 'source');
+  }
+  assert.deepEqual(requests[0].body.items, [{ item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } }]);
+  assert.deepEqual(requests[1].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef }) }]);
+  assert.deepEqual(requests[2].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable' }) }]);
+  assert.equal(requests[3].url, '/product.v1.ConversationService/GetConversation');
+
+  const handover = prepareHandover(env, issue(env, {
+    state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `old-source`）' },
+  }));
+  const prompt = core.buildAppHandoverPrompt({ job: handover });
+  const transcriptPath = writeTranscript(env, 'target', [explicit(0, prompt)]);
+  assert.deepEqual(core.evaluateHookPayload({ conversationId: 'target', transcriptPath, lastUserInput: prompt }, env), {});
+  const target = core.loadSessionState('target', env);
+  assert.equal(target.keep, handover.state.keep);
+  assert.equal(target.pendingHandoverCleanup, undefined);
+  assert.equal(target.lastReconcilerSpawnAtMs, undefined);
+  assert.equal(requests.length, 6);
+});
