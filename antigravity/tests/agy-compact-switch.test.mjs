@@ -42,6 +42,12 @@ import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$)/i.test(key)));
+const highContextNotice = '上下文高，请调 compact 压缩';
+const queuedReply = '已排队压缩，请结束本轮';
+const unavailableReply = '暂不可用，继续工作稍后再试';
+const assertRecoveryWithoutBilling = body => {
+  assert.doesNotMatch(body, /\d[\d,]* tokens|keep \d+ 字|【(?:压缩恢复|常驻内容)[｜】]/i);
+};
 
 function testDirectory(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -93,6 +99,17 @@ test('running stdio server reloads core, runtime, and card changes without a res
   const initial = await send('initialize');
   assert.equal(initial.result.serverInfo.version, '1.4.0');
   send('notifications/initialized', undefined, true);
+  assert.deepEqual((await send('tools/list')).result.tools.map(tool => tool.name),
+    ['compact_switch_status', 'compact_switch_compact']);
+  const goal = '  总目标 😀\r\n\t第二行  ';
+  const keep = ' 原样进展 \n  尾部  ';
+  const saved = await send('tools/call', { name: 'compact_switch_status', arguments: { goal, keep, paused: true } });
+  assert.deepEqual(saved.result, { content: [{ type: 'text', text: '已保存' }] });
+  const restored = await send('tools/call', { name: 'compact_switch_status', arguments: { restore: true } });
+  assert.deepEqual(restored.result.content, [{ type: 'text', text: `${core.GOAL_MARK}\n${goal}\n\n${core.KEEP_MARK}\n${keep}` }]);
+  assertRecoveryWithoutBilling(restored.result.content[0].text);
+  const query = await send('tools/call', { name: 'compact_switch_status' });
+  assert.match(query.result.content[0].text, /守护状态：已暂停/);
   await send('ping');
 
   const patchFile = (relative, oldText, newText) => {
@@ -152,17 +169,12 @@ test('running stdio server reloads core, runtime, and card changes without a res
   assert.equal(child.exitCode, null);
 });
 
-test('compact skill documents the exact keep command and optional status arguments', () => {
+test('compact skill frontmatter description and exact body each fit 20 Unicode code points', () => {
   const skill = fs.readFileSync(path.join(ROOT, 'skills', 'compact-switch', 'SKILL.md'), 'utf8');
-  assert.ok(skill.trimEnd().split(/\r?\n/).length <= 12);
-  assert.ok([...skill].length <= 450);
-  assert.ok(skill.includes('compact_switch_compact({ keep: "目标、结论、在途、下一步" })'));
-  assert.match(skill, /keep 逐字恢复/);
-  assert.match(skill, /已排队.*结束本轮.*暂不可用.*继续.*稍后再调/);
-  assert.match(skill, /无钩子的 CLI.*第一步.*compact_switch_status\(\{ restore: true \}\)/);
-  assert.match(skill, /compact_switch_status\(\{ role, board, goal, restore \}\).*可选.*绝对路径/);
-  assert.match(skill, /goal: "".*清除显式目标/);
-  assert.match(skill, /mode: "handover"/);
+  const match = /^---\r?\nname: compact-switch\r?\ndescription: ([^\r\n]+)\r?\n---\r?\n([\s\S]*)$/.exec(skill);
+  assert.ok(match);
+  for (const field of match.slice(1)) assert.ok([...field.trim()].length <= 20);
+  assert.equal(match[2].trim(), '旧上下文无助后续时，存目标与进展并压缩');
 });
 
 test('status and restore work in a read-only process and an interleaved status update cannot replay a ticket', async t => {
@@ -249,9 +261,9 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
     [hookRunner, '--event', 'PreInvocation'], {
       input: JSON.stringify(payload), env: hookEnv, encoding: 'utf8', timeout: 5000, windowsHide: true,
     }));
-  const assertResident = (result, usage = '压前 200,000 tokens 已压缩') => {
+  const assertResident = result => {
     const text = result.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(text.split('\n')[0], `【压缩恢复｜${usage}｜keep 17 字已原样注回】`);
+    assertRecoveryWithoutBilling(text);
     for (const part of [goal, keep, '【压缩前预设的压后续跑指令】\n' + continuePrompt, '角色卡原话', '第一段']) {
       assert.ok(text.includes(part), `Missing recovery text: ${part}`);
     }
@@ -275,15 +287,20 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   assert.ok(afterDesktop.lastInjectedSummarySig);
   const restoreSummary = () => runtime.handleToolCall('compact_switch_status', { restore: true },
     { params: { _meta: { 'antigravity.google/conversation_id': desktop } } }).then(res => res.content[0].text);
-  assert.equal((await restoreSummary()).split('\n')[0], '【压缩恢复｜压前 200,000 tokens 已压缩｜keep 17 字已原样注回】');
+  const beforeTokens = await restoreSummary();
+  assert.ok(beforeTokens.includes(goal) && beforeTokens.includes(keep));
+  assertRecoveryWithoutBilling(beforeTokens);
+  assert.equal(afterDesktop.lastRecoveryTokenUsage.before, 200000);
   assert.deepEqual(runHook(summaryPayload), {});
   fs.appendFileSync(desktopLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 11, input_tokens: 200000 }) + '\n');
   assert.deepEqual(runHook({ transcript_path: desktopLog, lastUserInput: '' }), {});
   assert.equal(loadSessionState(desktop, env).compactionCount, 1);
   fs.appendFileSync(desktopLog, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 12, input_tokens: 17000 }) + '\n');
-  assert.equal((await restoreSummary()).split('\n')[0], '【压缩恢复｜压前 200,000 tokens → 当前 17,000 tokens｜keep 17 字已原样注回】');
+  assert.equal(await restoreSummary(), beforeTokens);
+  assert.equal(inspectTranscript(desktop, desktopLog, env).latestContextTokens, 17000);
   const handover = core.buildHandoverPrompt({ conversationId: desktop, state: loadSessionState(desktop, env), env });
-  assert.equal(handover.split('\n')[2], '【常驻内容｜keep 17 字】');
+  assert.ok(handover.includes(goal) && handover.includes(keep));
+  assertRecoveryWithoutBilling(handover);
   assert.doesNotMatch(handover, /已压缩|已原样注回/);
 
   const agy = 'agy-checkpoint';
@@ -310,8 +327,7 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   const heading = 'desktop-heading';
   const headingLog = makeTranscript(heading, 0);
   await arm(heading, true);
-  assertResident(runHook({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }),
-    '压前用量未知｜暂无压后读数');
+  assertResident(runHook({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }));
 });
 
 test('bare compaction can reuse the first request without turning a legacy handover into an explicit goal', async t => {
@@ -326,10 +342,10 @@ test('bare compaction can reuse the first request without turning a legacy hando
   append({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 100000 });
   const runtime = createMcpRuntime(core, { env, argv: [] });
   const status = args => runtime.handleToolCall('compact_switch_status', args).then(res => res.content[0].text);
-  assert.doesNotMatch(await status({ restore: true }), /仅供裸压缩/);
+  assert.equal(await status({ restore: true }), '');
   append({ type: 'CHECKPOINT', step_index: 2 });
   const recovered = evaluateHookPayload({ conversationId: id, transcriptPath }, env).injectSteps[0].systemMessage.systemMessage;
-  assert.equal(recovered.split('\n')[0], '【压缩恢复｜压前 100,000 tokens 已压缩｜keep 0 字已原样注回】');
+  assertRecoveryWithoutBilling(recovered);
   assert.ok(recovered.includes(original));
   assert.ok((await status({ restore: true })).includes(original));
   assert.equal(loadSessionState(id, env).goal, undefined);
@@ -347,7 +363,7 @@ test('bare compaction can reuse the first request without turning a legacy hando
   await status({ goal: '' });
   const cleared = await status({ restore: true });
   assert.doesNotMatch(cleared, /再次设置|仅供裸压缩/);
-  assert.ok(cleared.includes(`${core.KEEP_MARK}\n${keep}\n\n`));
+  assert.equal(cleared, `${core.KEEP_MARK}\n${keep}`);
 
   const source = loadSessionState('legacy-source', env);
   Object.assign(source, { autoGoal: original, keep });
@@ -370,7 +386,7 @@ test('bare compaction can reuse the first request without turning a legacy hando
   assert.ok(core.buildAppHandoverPrompt({ job: dispatchedLegacyJob }).includes(original));
 });
 
-test('Codex restore uses the last metered input before and after a real rollout compaction', async t => {
+test('Codex MCP and CLI restore omit billing across rollout compaction while status retains metered input', async t => {
   const home = testDirectory(t, 'cs-codex-ledger-');
   const id = 'codex-ledger-thread';
   const codex = path.join(home, '.codex');
@@ -391,26 +407,29 @@ test('Codex restore uses the last metered input before and after a real rollout 
   const restore = () => runtime.handleToolCall('compact_switch_status', { restore: true }).then(res => res.content[0].text);
   const cliRestore = () => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'restore', '--host', 'codex'],
     { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
-  const assertRestored = async firstLine => {
-    for (const body of [await restore(), cliRestore()]) {
-      assert.equal(body.split('\n')[0], firstLine);
-      assert.ok(body.includes(`${core.KEEP_MARK}\n${keep}\n`));
-      assert.doesNotMatch(body, /PLAIN-INITIAL-REQUEST/);
-    }
+  const assertRestored = async expectedCurrent => {
+    const body = await restore();
+    assert.equal(body, `${core.KEEP_MARK}\n${keep}`);
+    assert.equal(cliRestore(), body + '\n');
+    assertRecoveryWithoutBilling(body);
+    const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
+    assert.equal(transcript.latestContextTokens, expectedCurrent);
+    const query = await runtime.handleToolCall('compact_switch_status');
+    if (expectedCurrent) assert.match(query.content[0].text, new RegExp(`${expectedCurrent.toLocaleString('en-US')} tokens`));
   };
-  await assertRestored('【常驻内容｜当前 173,000 tokens｜keep 34 字】');
+  await assertRestored(173000);
   append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
-  await assertRestored('【常驻内容｜keep 34 字】');
+  await assertRestored(0);
   append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
-  await assertRestored('【压缩恢复｜压前 173,000 tokens 已压缩｜keep 34 字已原样注回】');
+  await assertRestored(0);
   tokens(19000);
-  await assertRestored('【压缩恢复｜压前 173,000 tokens → 当前 19,000 tokens｜keep 34 字已原样注回】');
+  await assertRestored(19000);
 
   fs.writeFileSync(file, JSON.stringify(meta) + '\n');
   append({ type: 'event_msg', payload: { type: 'context_compacted' } });
-  await assertRestored('【压缩恢复｜压前用量未知｜暂无压后读数｜keep 34 字已原样注回】');
+  await assertRestored(0);
   tokens(19000);
-  await assertRestored('【压缩恢复｜压前用量未知｜当前 19,000 tokens｜keep 34 字已原样注回】');
+  await assertRestored(19000);
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {
@@ -447,7 +466,7 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
     acceptedAtMs: Date.now(), acceptedInstanceId: owner.instanceId,
   }) }).status, 'ok');
   for (const response of [await first, await compact({ keep: 'coalesced request', goal: '' })]) {
-    assert.equal(response.content[0].text, '已排队，请结束本轮回复。');
+    assert.deepEqual(response.content, [{ type: 'text', text: queuedReply }]);
     assert.equal(response.structuredContent.appStatus, 'queued');
     assert.equal(response._meta?.ui, undefined);
   }
@@ -554,29 +573,29 @@ test('board limit defaults to 1500 and stale keep warnings honor token and time 
   const hook = () => evaluateHookPayload({ conversationId: id }, env, now);
   write(1, 249999);
   assert.deepEqual(hook(), {});
-  assert.doesNotMatch(await status(), /⚠️ 预警/);
+  assert.ok(!(await status()).includes(highContextNotice));
   write(2, 250000);
-  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
-  assert.match(await status(), /⚠️ 预警.*compact_switch_compact/);
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
+  assert.ok((await status()).split('\n').includes(highContextNotice));
   assert.deepEqual(hook(), {});
   write(3, 329999);
   assert.deepEqual(hook(), {});
   write(4, 330000);
-  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
   await runtime.handleToolCall('compact_switch_compact', { keep: 'fresh', mode: 'arm' });
   assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
-  assert.doesNotMatch(await status(), /⚠️ 预警/);
+  assert.ok(!(await status()).includes(highContextNotice));
   const state = loadSessionState(id, env);
   state.keepUpdatedAt = new Date(now - 3600000).toISOString();
   saveSessionState(id, state, env);
-  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
-  assert.match(await status(), /⚠️ 预警/);
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
+  assert.ok((await status()).split('\n').includes(highContextNotice));
 
   fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'CHECKPOINT', step_index: 5 }) + '\n');
   assert.ok(hook().injectSteps);
   assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
   write(6, 250000);
-  assert.match(hook().injectSteps[0].systemMessage.systemMessage, /⚠️ 预警/);
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
 });
 
 test('FutureAide resolves only its own turn and writes a compact request without starting the CLI daemon', async t => {
@@ -585,8 +604,13 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const codexTurn = path.join(dir, 'codex-turn');
   const agyTurn = path.join(dir, 'agy-turn');
   const codexHome = path.join(dir, 'codex-home');
+  const skillDir = path.join(dir, 'skill');
+  const roleCard = '  角色卡原文 😀\r\n\t卡片尾部  \n';
+  const goal = '  目标原文 😀\r\n\t目标尾部  ';
   const rolloutDir = path.join(codexHome, 'sessions');
-  for (const folder of [workspace, codexTurn, agyTurn, rolloutDir]) fs.mkdirSync(folder, { recursive: true });
+  for (const folder of [workspace, codexTurn, agyTurn, rolloutDir, skillDir]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'builder.md'), roleCard);
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '入口不是角色卡');
   const write = (folder, name, data) => fs.writeFileSync(path.join(folder, name), JSON.stringify(data) + '\n');
   const rollout = (id, tokens) => fs.writeFileSync(path.join(rolloutDir, `rollout-2026-11-30T08-10-00-${id}.jsonl`), [
     { type: 'session_meta', payload: { id, cwd: workspace } },
@@ -598,6 +622,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
     ...fixtureEnv,
     USERPROFILE: dir, HOME: dir, CODEX_HOME: codexHome, CODEX_THREAD_ID: 'foreign',
     COMPACT_SWITCH_CODEX_DIR: path.join(dir, 'state-codex'),
+    COMPACT_SWITCH_SKILL_DIR: skillDir, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
     FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
     FUTUREAIDE_TURN_DIR: codexTurn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-alpha',
     FUTUREAIDE_CALLER_ROLE: '后端执行师1', FUTUREAIDE_PARENT_TASK_ID: 'task-1', FUTUREAIDE_RUN_ID: 'run-1',
@@ -611,7 +636,10 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.equal(inspectCodexTranscript({ cwd: workspace, env: codexEnv }).exists, false);
   assert.equal(inspectCodexTranscript({ threadId: 'missing', cwd: workspace, env: codexEnv }).exists, false);
   const runtime = createMcpRuntime(core, { env: codexEnv, cwd: workspace, argv: [] });
+  const beforeSave = await runtime.handleToolCall('compact_switch_status', { goal, keep: '首拍快照' });
+  assert.deepEqual(beforeSave, { content: [{ type: 'text', text: '已保存' }] });
   const resultBeforeId = await runtime.handleToolCall('compact_switch_compact', { keep: '首拍原话' });
+  assert.deepEqual(resultBeforeId.content, [{ type: 'text', text: queuedReply }]);
   assert.match(resultBeforeId.structuredContent.conversationId, /^fa-agent-alpha-[a-f0-9]+$/);
   assert.equal(resultBeforeId.structuredContent.cliDaemonSpawned, false);
   assert.equal(resultBeforeId.structuredContent.managedRequestWritten, true);
@@ -627,6 +655,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.equal(loadSessionState('own-codex', codexEnv, 'codex').keep, '首拍原话');
   const own = await runtime.handleToolCall('compact_switch_compact',
     { keep: '专属原话', continuePrompt: '继续核对' }, undefined, { clientSupportsMcpUi: true });
+  assert.deepEqual(own.content, [{ type: 'text', text: queuedReply }]);
   assert.equal(own.structuredContent.conversationId, 'own-codex');
   assert.equal(own.structuredContent.role, 'builder');
   assert.equal(own.structuredContent.cliDaemonSpawned, false);
@@ -635,7 +664,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.deepEqual(request, {
     version: 1, host: 'codex', target: 'codex-cli', agentId: 'agent-alpha', taskId: 'task-1', runId: 'run-1',
     sessionId: 'own-codex', ticket: own.structuredContent.ticket, slashCommand: own.structuredContent.slashCommand,
-    continuePrompt: '继续核对', keepChars: 4, requestedAt: request.requestedAt,
+    continuePrompt: '继续核对', keepChars: 4, recovery: { goal, keep: '专属原话', roleCard }, requestedAt: request.requestedAt,
   });
   assert.ok(Number.isFinite(Date.parse(request.requestedAt)));
   assert.equal(loadSessionState('foreign', codexEnv, 'codex').keep, undefined);
@@ -657,7 +686,9 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.equal(agy.structuredContent.conversationId, 'own-agy');
   assert.equal(agy.structuredContent.role, 'scout');
   assert.equal(agy.structuredContent.cliDaemonSpawned, false);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(agyTurn, 'compact-switch-request.json'), 'utf8')).sessionId, 'own-agy');
+  const agyRequest = JSON.parse(fs.readFileSync(path.join(agyTurn, 'compact-switch-request.json'), 'utf8'));
+  assert.equal(agyRequest.sessionId, 'own-agy');
+  assert.deepEqual(agyRequest.recovery, { goal: '', keep: '隔离的 agy 留言', roleCard: '' });
   const cli = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
     { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000 }));
   assert.equal(cli.conversationId, 'own-agy');
@@ -666,6 +697,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const unavailableEnv = { ...agyEnv, FUTUREAIDE_TURN_DIR: path.join(dir, 'missing') };
   const unavailable = createMcpRuntime(core, { env: unavailableEnv, cwd: workspace, argv: [] });
   const saved = await unavailable.handleToolCall('compact_switch_compact', { keep: '目录不可用也锁盘' });
+  assert.deepEqual(saved.content, [{ type: 'text', text: unavailableReply }]);
   assert.equal(saved.structuredContent.managedRequestWritten, false);
   assert.match(saved.structuredContent.conversationId, /^fa-agent-beta-[a-f0-9]+$/);
   assert.equal(loadSessionState(saved.structuredContent.conversationId, unavailableEnv).keep, '目录不可用也锁盘');
@@ -702,6 +734,39 @@ test('the same FutureAide agent gets fresh first-turn state for a different run 
   assert.equal(inspectCodexTranscript({ explicitPath: foreign, cwd: tmp, env: next }).exists, false);
   assert.doesNotMatch(await restore(), /OLD KEEP/);
   assert.equal(foreignReads, 0);
+});
+
+test('Claude runtime sends managed tickets through FutureAide and leaves App metadata to App hosts', async t => {
+  const home = testDirectory(t, 'cs-claude-routing-');
+  const coreWithClaude = { ...core, detectHost: () => 'claude', resolveFutureAideTurnSession: () => ({ sessionId: 'managed-claude' }) };
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, CLAUDE_SESSION_ID: 'claude-native', COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1' };
+  const msg = { params: { _meta: { 'antigravity.google/conversation_id': 'foreign-app-session' } } };
+  const ui = { clientSupportsMcpUi: true };
+  const standalone = createMcpRuntime(coreWithClaude, { env, argv: [] });
+  assert.equal(standalone.listTools(ui).tools.length, 2);
+  assert.ok(standalone.listTools(ui).tools.every(tool => !tool._meta));
+  const independent = await standalone.handleToolCall('compact_switch_compact', { keep: '独立 Claude 留言' }, msg, ui);
+  assert.deepEqual(independent.content, [{ type: 'text', text: unavailableReply }]);
+  assert.equal(independent.structuredContent.host, 'claude');
+  assert.equal(independent.structuredContent.conversationId, 'claude-native');
+  assert.equal(independent.structuredContent.cardAction, undefined);
+  assert.equal(independent._meta, undefined);
+  assert.match(independent.structuredContent.slashCommand, /compact_switch_status\(\{ restore: true \}\)/);
+  const handover = await standalone.handleToolCall('compact_switch_compact', { keep: '保留但不换新', handover: true }, msg, ui);
+  assert.deepEqual(handover.content, [{ type: 'text', text: unavailableReply }]);
+  assert.equal(handover.structuredContent.mode, 'handover');
+
+  const managed = createMcpRuntime(coreWithClaude, { env: {
+    ...env, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'claude-cli', FUTUREAIDE_TURN_DIR: home,
+  }, argv: [] });
+  const accepted = await managed.handleToolCall('compact_switch_compact', { keep: '受管 Claude 留言' }, msg, ui);
+  assert.deepEqual(accepted.content, [{ type: 'text', text: queuedReply }]);
+  assert.equal(accepted.structuredContent.cliDaemonSpawned, false);
+  const request = JSON.parse(fs.readFileSync(path.join(home, 'compact-switch-request.json'), 'utf8'));
+  assert.equal(request.host, 'claude');
+  assert.equal(request.sessionId, 'managed-claude');
+  assert.equal(request.ticket, accepted.structuredContent.ticket);
+  assert.deepEqual(request.recovery, { goal: '', keep: '受管 Claude 留言', roleCard: '' });
 });
 
 test('captures a bare fallback goal and restores verbatim keep, role card and board on compaction token drop', () => {
@@ -788,7 +853,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
     const r3 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续推进' }, env);
     assert.ok(Array.isArray(r3.injectSteps) && r3.injectSteps.length === 1, 'Must inject recovery message on compaction drop');
     const injected = r3.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(injected.split('\n')[0], '【压缩恢复｜压前 180,000 tokens → 当前 22,000 tokens｜keep 40 字已原样注回】');
+    assertRecoveryWithoutBilling(injected);
     assert.doesNotMatch(injected, /完成 V2 改造，绝不能删掉三处保护文件/);
     assert.match(injected, /当前担任 lead，正在收尾模块④/);
     assert.match(injected, /# Lead 角色卡/);
@@ -870,8 +935,8 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     flush();
     const warn1 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);
     assert.equal(warn1.injectSteps?.length, 1);
-    assert.match(warn1.injectSteps[0].systemMessage.systemMessage, /高水位提醒/);
-    assert.match(warn1.injectSteps[0].systemMessage.systemMessage, /310,000 tokens/);
+    assert.equal(warn1.injectSteps[0].systemMessage.systemMessage, highContextNotice);
+    assert.equal(loadSessionState(convId, env).lastHighWaterWarnTokens, 310000);
 
     // Context grows to 360k (+50k < 80k cooldown) -> silent (no spam)!
     entries.push({
@@ -901,7 +966,8 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     flush();
     const warn2 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);
     assert.equal(warn2.injectSteps?.length, 1);
-    assert.match(warn2.injectSteps[0].systemMessage.systemMessage, /395,000 tokens/);
+    assert.equal(warn2.injectSteps[0].systemMessage.systemMessage, highContextNotice);
+    assert.equal(loadSessionState(convId, env).lastHighWaterWarnTokens, 395000);
 
     // Real 514k CHECKPOINT step lands in transcript.jsonl (summarizer input = 7337 + 506714 = 514,051)
     entries.push({
@@ -931,7 +997,7 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     );
     assert.equal(recovery1.injectSteps?.length, 1);
     const recoveryText = recovery1.injectSteps[0].systemMessage.systemMessage;
-    assert.equal(recoveryText.split('\n')[0], '【压缩恢复｜压前 395,000 tokens 已压缩｜keep 17 字已原样注回】');
+    assertRecoveryWithoutBilling(recoveryText);
     assert.doesNotMatch(recoveryText, /实现反重力自主压缩开关/);
     assert.match(recovery1.injectSteps[0].systemMessage.systemMessage, /压完第一件事：直接跑双端回归测试/);
 
@@ -1345,6 +1411,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
           role: 'lead',
           goal: '绝不丢目标',
           keep: '第一件事：核对测试结果',
+          continuePrompt: '下一轮第一件事',
         },
       },
     });
@@ -1374,23 +1441,24 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
 
     const tools = responses[3].result.tools;
     assert.equal(tools.length, 3);
-    assert.deepEqual(Object.fromEntries(tools.map(({ name, inputSchema }) => [
+    const modelTools = tools.filter(tool => !tool._meta?.ui?.visibility || tool._meta.ui.visibility.includes('model'));
+    assert.deepEqual(Object.fromEntries(modelTools.map(({ name, inputSchema }) => [
       name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
     ])), {
-      compact_switch_status: { goal: 'string', board: 'string', role: 'string', paused: 'boolean', restore: 'boolean' },
-      compact_switch_compact: {
-        keep: 'string', goal: 'string', board: 'string', role: 'string', mode: 'string', continuePrompt: 'string',
-        title: 'string', model: 'string', cleanupOld: 'string', maxArchived: 'number',
-      },
-      compact_switch_consume_ticket: {
-        action: 'string', ticket: 'string', conversationId: 'string', reportStatus: 'string', detail: 'string', force: 'boolean',
-      },
+      compact_switch_status: { goal: 'string', keep: 'string', restore: 'boolean' },
+      compact_switch_compact: { keep: 'string', goal: 'string', handover: 'boolean' },
     });
+    for (const { description, inputSchema } of modelTools) {
+      for (const value of [description, ...Object.values(inputSchema.properties).map(field => field.description)]) {
+        assert.ok([...value.trim()].length > 0 && [...value.trim()].length <= 20);
+      }
+    }
     const compactTool = tools.find((t) => t.name === 'compact_switch_compact');
     const ticketTool = tools.find((t) => t.name === 'compact_switch_consume_ticket');
+    assert.equal(modelTools[0].inputSchema.required, undefined);
     assert.deepEqual(compactTool.inputSchema.required, ['keep']);
-    assert.deepEqual(compactTool.inputSchema.properties.mode.enum, ['compact', 'arm', 'handover', 'inject_now']);
-    assert.deepEqual(compactTool.inputSchema.properties.cleanupOld.enum, ['archive', 'delete', 'keep']);
+    assert.deepEqual(Object.fromEntries(Object.entries(ticketTool.inputSchema.properties).map(([key, field]) => [key, field.type])),
+      { action: 'string', ticket: 'string', conversationId: 'string', reportStatus: 'string', detail: 'string', force: 'boolean' });
     assert.deepEqual(ticketTool.inputSchema.required, ['action', 'ticket']);
     assert.deepEqual(ticketTool.inputSchema.properties.action.enum, ['poll_and_consume', 'report']);
     assert.deepEqual(compactTool._meta.ui, {
@@ -1400,14 +1468,13 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(ticketTool._meta.ui, { visibility: ['app'] });
 
     const compactCallRes = responses[4].result;
-    assert.match(compactCallRes.content[0].text, /暂不可用/);
-    assert.match(compactCallRes.content[0].text, /继续.*稍后/);
+    assert.deepEqual(compactCallRes.content, [{ type: 'text', text: unavailableReply }]);
     assert.equal(compactCallRes._meta?.ui, undefined);
     assert.equal(compactCallRes.structuredContent.cardAction, 'app_auto_compact');
-    assert.match(compactTool.description, /输入 \/compact.*回车/);
     const stateEnv = { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
     const armed = loadSessionState(convId, stateEnv);
-    assert.ok(armed.pendingContinuePrompt);
+    assert.equal(armed.pendingContinuePrompt, '下一轮第一件事');
+    assert.equal(armed.role, 'lead');
     // A previously issued manual card can still report its empty-ticket copy.
     armed.pendingCompact = { cardAction: 'manual_compact_copy' };
     saveSessionState(convId, armed, stateEnv);
@@ -1417,14 +1484,17 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     } });
     sendLine({ jsonrpc: '2.0', id: 51, method: 'tools/call', params: {
       name: 'compact_switch_compact', _meta: { 'antigravity.google/conversation_id': convId },
-      arguments: { mode: 'handover', keep: '第一件事：核对测试结果' },
+      arguments: { handover: true, keep: '第一件事：核对测试结果', cleanupOld: 'keep', maxArchived: 7 },
     } });
     await waitCount(7);
     assert.equal(responses[5].result.structuredContent.status, 'recorded');
     assert.equal(responses[6].result._meta.ui.resourceUri, listedRes[0].uri);
+    assert.deepEqual(responses[6].result.content, [{ type: 'text', text: queuedReply }]);
     const sc = responses[6].result.structuredContent;
     assert.equal(sc.mode, 'handover');
     assert.equal(sc.cardAction, 'auto_handover_new');
+    assert.equal(sc.cleanupOld, 'keep');
+    assert.equal(sc.maxArchived, 7);
     assert.equal(typeof sc.ticket, 'string');
     assert.ok(sc.ticket.length >= 16);
 
@@ -2394,6 +2464,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     assert.equal(codexCompactOut.structuredContent.conversationId, threadId);
     assert.equal(codexCompactOut.structuredContent.role, 'reviewer', 'Must auto-fill role from COMPACT_SWITCH_ROLE');
     assert.equal(codexCompactOut.structuredContent.cliDaemonSpawned, true);
+    assert.deepEqual(codexCompactOut.content, [{ type: 'text', text: queuedReply }]);
 
     // Finish Codex turn by appending `task_complete` to rollout `.jsonl` -> background daemon queues `/compact`!
     rolloutRows.push({
@@ -2558,7 +2629,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     }
     const managedLines = managedOut.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(managedLines[1].result.structuredContent.cliDaemonSpawned, false);
-    assert.match(managedLines[1].result.content[0].text, /单回合受管 CLI/);
+    assert.deepEqual(managedLines[1].result.content, [{ type: 'text', text: unavailableReply }]);
     const managedExit = new Promise((r) => managedMcp.once('exit', r));
     managedMcp.stdin.end();
     managedMcp.kill();

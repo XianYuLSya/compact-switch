@@ -14,8 +14,7 @@ export const CUT_NOTE = '（以下截断，原文见文件）'
  */
 export const HINT =
   `压缩开关：先用 ToolSearch 载入 ${TOOL_STATUS} 或 ${TOOL_COMPACT}，` +
-  '可设 goal（目标）、board（进度文件路径）或 role 常驻系统提示，' +
-  '或调 compact 传 keep 在压缩后逐字保留指定内容。'
+  '旧上下文无助后续时，存目标与进展并压缩。'
 
 /** 单项常驻内容读取情况。 */
 export type ResidentPart = {
@@ -256,12 +255,13 @@ export async function buildResident(
   $: EngineInterface,
   config: ResidentConfig,
   now: number,
+  { restore = false } = {},
 ): Promise<Resident> {
   const parts: ResidentPart[] = []
   const blocks: string[] = []
 
-  if (config.goal !== undefined && config.goal.trim() !== '') {
-    const goalText = config.goal.trimEnd()
+  if (config.goal) {
+    const goalText = config.goal
     parts.push({ label: '核心目标', path: '', chars: countChars(goalText), isRead: true })
     blocks.push(`――― 核心目标 ―――\n${goalText}`)
   }
@@ -271,7 +271,7 @@ export async function buildResident(
     if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
       const note = '角色名不合法（仅允许字母、数字、下划线或连字符）'
       parts.push({ label: '角色卡', path: '', chars: 0, isRead: false, note })
-      blocks.push(`――― 角色卡 ―――\n读不到：${note}`)
+      if (!restore) blocks.push(`――― 角色卡 ―――\n读不到：${note}`)
     } else {
       // 引擎要求 $.env.get 写字面变量名，便于静态分析列出插件读取的环境变量
       const envSkillRaw = await $.env.get('COMPACT_SWITCH_SKILL_DIR').catch(() => undefined)
@@ -293,10 +293,10 @@ export async function buildResident(
         if ('error' in got) {
           parts.push({ label, path, chars: 0, isRead: false, note: `读不到：${got.error}` })
           const where = path ? `（${path}）` : ''
-          blocks.push(`――― ${label}${where} ―――\n读不到：${got.error}`)
+          if (!restore) blocks.push(`――― ${label}${where} ―――\n读不到：${got.error}`)
           return
         }
-        const text = got.text.trimEnd()
+        const text = restore ? got.text : got.text.trimEnd()
         parts.push({ label, path, chars: countChars(text), isRead: true })
         blocks.push(`――― ${label}（${path}）―――\n${text}`)
       }
@@ -307,7 +307,7 @@ export async function buildResident(
             ? '找不到用户目录'
             : '未配置角色目录（请设 COMPACT_SWITCH_SKILL_DIR 或 ~/.agents/compact-switch/config.json）'
         parts.push({ label: `角色卡 ${cleanRole}`, path: '', chars: 0, isRead: false, note })
-        blocks.push(`――― 角色卡 ${cleanRole} ―――\n读不到：${note}`)
+        if (!restore) blocks.push(`――― 角色卡 ${cleanRole} ―――\n读不到：${note}`)
       } else {
         const entryRel = fileCfg.entryFile !== undefined ? fileCfg.entryFile.trim() : 'SKILL.md'
         if (entryRel !== '') {
@@ -362,7 +362,7 @@ export async function buildResident(
         isRead: false,
         note: `读不到：${got.error}`,
       })
-      blocks.push(`――― 看板顶（${config.board}）―――\n读不到：${got.error}`)
+      if (!restore) blocks.push(`――― 看板顶（${config.board}）―――\n读不到：${got.error}`)
     } else {
       const top = boardTop(got.text)
       parts.push({
@@ -382,7 +382,7 @@ export async function buildResident(
   const foot =
     `工具：${TOOL_COMPACT}（让本会话这一轮结束后压缩）、${TOOL_STATUS}（读用量和常驻段），` +
     `都在 ToolSearch 后面，用前先用 ToolSearch 载入。`
-  const text = [head, ...blocks, foot].join('\n\n')
+  const text = (restore ? blocks : [head, ...blocks, foot]).join('\n\n')
   return { text, parts, total: countChars(text) }
 }
 

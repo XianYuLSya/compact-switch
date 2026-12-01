@@ -2051,8 +2051,10 @@ export function staleKeepWarning(state, contextTokens, env = process.env, nowMs 
   if (contextTokens < threshold || (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge)) {
     return '';
   }
-  return `⚠️ 预警：${contextTokens.toLocaleString('en-US')} tokens，立即调用 compact_switch_compact({ keep: "..." })。`;
+  return HIGH_CONTEXT_NOTICE;
 }
+
+const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩';
 
 export function resolveCodexHome(env = process.env) {
   const explicit = env.CODEX_HOME?.trim();
@@ -2543,7 +2545,7 @@ export function buildResidentPayload(state, env = process.env, {
           parts.push({ label, path: file, chars: 0, ok: false, note: read.error });
           continue;
         }
-        const body = read.text.trimEnd();
+        const body = read.text;
         blocks.push(`――― ${label}（${file}）―――\n${body}`);
         parts.push({ label, path: file, chars: [...body].length, ok: true });
         break;
@@ -2570,24 +2572,11 @@ export function buildResidentPayload(state, env = process.env, {
   }
 
   const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
-  const before = recovery?.before ?? transcript?.preCompactContextTokens;
   const current = recovery?.afterTokenStepIndex !== undefined &&
     !(transcript?.lastTokenStepIndex > recovery.afterTokenStepIndex)
     ? 0
     : transcript?.latestContextTokens ?? state.lastContextTokens;
-  const beforeLabel = Number.isFinite(before) && before > 0 ? `压前 ${before.toLocaleString('en-US')} tokens` : '';
-  const currentLabel = Number.isFinite(current) && current > 0 ? `当前 ${current.toLocaleString('en-US')} tokens` : '';
-  let header;
-  if (compactionRecovery) {
-    const usage = beforeLabel
-      ? `${beforeLabel}${currentLabel ? ` → ${currentLabel}` : ' 已压缩'}`
-      : `压前用量未知｜${currentLabel || '暂无压后读数'}`;
-    header = `【压缩恢复｜${usage}｜keep ${keepChars} 字已原样注回】`;
-  } else {
-    const fields = ['常驻内容', transcript && currentLabel, keepChars && `keep ${keepChars} 字`].filter(Boolean);
-    header = `【${fields.join('｜')}】`;
-  }
-  const fullText = blocks.length || before ? [header, ...blocks].join('\n\n') : '';
+  const fullText = blocks.join('\n\n');
   return { text: fullText, parts, totalChars: [...fullText].length, currentContextTokens: current ?? 0 };
 }
 
@@ -2600,7 +2589,7 @@ export function cleanContinuePrompt(continuePrompt) {
 export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt } = {}) {
   const cleanContinue = cleanContinuePrompt(continuePrompt).replace(/\s+/g, ' ');
 
-  if (host === 'codex') {
+  if (host === 'codex' || host === 'claude') {
     return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后第一步请立即调用 compact_switch_status({ restore: true }) 原样取回磁盘锁存的完整【总目标 + keep 自留原话 + 角色卡 + 看板顶】，随后${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
   }
 
@@ -3353,12 +3342,11 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   }
 
   if (warning || shouldWarnHighWater) {
-    const warnText = warning || `【高水位提醒】${transcript.latestContextTokens.toLocaleString('en-US')} tokens，收尾后调用 compact_switch_compact({ keep: "..." })。`;
     return {
       injectSteps: [
         {
           systemMessage: {
-            systemMessage: warnText,
+            systemMessage: HIGH_CONTEXT_NOTICE,
           },
         },
       ],

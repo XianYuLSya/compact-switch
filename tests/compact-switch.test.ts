@@ -15,6 +15,9 @@ const SKILL = `${HOME}/.agents/skills/team-kit`
 const CONFIG_PATH = `${HOME}/.agents/compact-switch/config.json`
 const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
+const QUEUED = '已排队压缩，请结束本轮'
+const UNAVAILABLE = '暂不可用，继续工作稍后再试'
+const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩'
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
@@ -28,6 +31,7 @@ const LOCAL_TIME_RE = /\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC[+-]\d+(?::\d{2})?/
 type Queued = { args: string; finish: (text: string) => void }
 
 type World = {
+  tools: { name: string; description: string; inputSchema: { properties: Record<string, { description: string; type: string }> } }[]
   files: Record<string, string>
   /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
   commands: string[]
@@ -62,6 +66,7 @@ type SetupOptions = { stored?: Record<string, unknown>; env?: Record<string, str
 
 function setup(on: On, files: Record<string, string>, options: SetupOptions = {}) {
   const world: World = {
+    tools: [],
     files: { ...files },
     commands: [],
     queue: [],
@@ -79,7 +84,10 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const clock = mock.clock(on, { now: Date.UTC(2026, 10, 13, 10, 0) })
   on('session.id', () => ({ value: 's1' }))
   on('session.root', () => ({ value: '/tmp/repo' }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__compact-switch__${e.name}` } }))
+  on('tool.register', (_, e) => {
+    world.tools.push(e as unknown as World['tools'][number])
+    return { value: { tool: `mcp__compact-switch__${e.name}` } }
+  })
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.usage', (_, e) => {
@@ -330,13 +338,15 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
 
   // 只传 keep，不设任何常驻项
   const plainCompact = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙' }))
-  expect(plainCompact).toContain('代发一条 /compact')
-  expect(plainCompact).toContain('278,144 / 1,000,000')
-  expect(plainCompact).toContain('28%')
-  expect(plainCompact).toContain('未设置常驻项，不常驻')
+  expect(plainCompact).toBe(QUEUED)
+  const plainStatus = await status($)
+  expect(plainStatus).toContain('278,144 / 1,000,000')
+  expect(plainStatus).toContain('28%')
+  expect(plainStatus).toContain('未设置常驻项，不常驻')
 
   // 独立设置 board（不设 role）即可常驻看板顶！
-  const boardOnly = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', board: 'docs/STATUS.md' }))
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', board: 'docs/STATUS.md' }))).toBe(QUEUED)
+  const boardOnly = await status($)
   expect(boardOnly).toContain('角色：未报')
   expect(boardOnly).toContain('看板：/tmp/repo/docs/STATUS.md')
   expect(boardOnly).toContain('- 看板顶（/tmp/repo/docs/STATUS.md）：')
@@ -345,21 +355,53 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
   expect(await status($)).toContain('记下了，还没代发 /compact')
 
   // 再报角色：入口、角色卡、看板顶一并列出
-  const withRole = textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', role: 'lead' }))
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', role: 'lead' }))).toBe(QUEUED)
+  const withRole = await status($)
   expect(withRole).toContain('角色：lead')
   expect(withRole).toContain(`${SKILL}/SKILL.md`)
   expect(withRole).toContain('7 字')
 
   // 角色卡不存在要说出来（还没代发，所以是换原话）
-  const missing = textOf(await $.tool.call({ tool: COMPACT, keep: 'x', role: 'nobody' }))
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: 'x', role: 'nobody' }))).toBe(QUEUED)
+  const missing = await status($)
   expect(missing).toContain('注意：角色卡 nobody（读不到：文件不存在）')
 
   await $.command.run(command('off'))
   const paused = textOf(await $.tool.call({ tool: COMPACT, keep: '暂停时的话' }))
-  expect(paused).toContain('已暂停')
+  expect(paused).toBe(UNAVAILABLE)
   expect(await status($)).toContain('待压的要求：无')
   await clock.advance(1000)
   expect(world.commands.length).toBe(0)
+})
+
+test('Claude 只公布精简参数，status 原样保存和恢复，换新不可用时不发命令', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => {
+    expect([...description.trim()].length <= 20).toBe(true)
+    for (const field of Object.values(inputSchema.properties)) {
+      expect([...field.description.trim()].length <= 20).toBe(true)
+    }
+    return [name, Object.fromEntries(Object.entries(inputSchema.properties).map(([name, field]) => [name, field.type]))]
+  }))
+  expect(published).toEqual({
+    compact: { keep: 'string', goal: 'string', handover: 'boolean' },
+    status: { goal: 'string', keep: 'string', restore: 'boolean' },
+  })
+
+  const goal = '  原样目标 😀\r\n\t第二行  '
+  const keep = '  原样进展\n下一步  '
+  expect(await status($, { goal, keep, role: 'reviewer', board: 'docs/STATUS.md' })).toBe('已保存')
+  const recovered = await status($, { restore: true })
+  expect(recovered).toContain(goal)
+  expect(recovered.endsWith(`${MARK}\n${keep}`)).toBe(true)
+  expect(recovered).toContain('审查卡原文')
+  expect(recovered).toContain('现在在定什么')
+  expect(/\d[\d,]* tokens|keep \d+ 字/.test(recovered)).toBe(false)
+  expect(await status($)).toContain('278,144 / 1,000,000 tokens')
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep, handover: true }))).toBe(UNAVAILABLE)
+  await clock.advance(1000)
+  expect(world.commands).toEqual([])
 })
 
 test('子代理调两个工具都被拒，不读写任何状态', async ($, on) => {
@@ -463,8 +505,7 @@ test('代发前再调一次：编号不变、只换原话、只发一次；off �
 
   await $.tool.call({ tool: COMPACT, keep: '旧要求' })
   const second = textOf(await $.tool.call({ tool: COMPACT, keep: '新要求' }))
-  expect(second).toContain('上一条要求还没压，原话已换成这次的，只压一次')
-  expect(second).not.toContain('写摘要的说明里还是上一次的原话')
+  expect(second).toBe(QUEUED)
   await clock.advance(500)
   expect(world.commands.length).toBe(1)
   expect(world.commands[0]?.endsWith('新要求')).toBe(true)
@@ -485,8 +526,7 @@ test('已代发时再调一次：只代发一条，接上的是第二次的原�
   expect(world.commands.length).toBe(1)
 
   const second = textOf(await $.tool.call({ tool: COMPACT, keep: '第二次的原话' }))
-  expect(second).toContain('上一条要求还没压，原话已换成这次的，只压一次')
-  expect(second).toContain('写摘要的说明里还是上一次的原话')
+  expect(second).toBe(QUEUED)
   await clock.advance(5000)
   expect(world.commands.length).toBe(1)
   expect(world.commands[0]?.endsWith('第一次的原话')).toBe(true)
@@ -496,7 +536,7 @@ test('已代发时再调一次：只代发一条，接上的是第二次的原�
     midReply = textOf(await $.tool.call({ tool: COMPACT, keep: '压着的时候' }))
   }
   const { result } = await runQueued($, world, clock)
-  expect(midReply).toContain('正在压，压完再调')
+  expect(midReply).toBe(UNAVAILABLE)
   expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n第二次的原话`])
   expect(world.compactRuns).toBe(1)
   const now = await status($)
@@ -598,14 +638,14 @@ test('status 报会话 id、加载时的插件版本和实际加载的安装目�
 test('高水位 status 在没有待压留言且记录满一小时时提醒刷新 keep', async ($, on) => {
   const { clock, world } = setup(on, FILES)
   await start($)
-  expect(await status($)).toContain('⚠️ 预警')
+  expect((await status($)).split('\n')).toContain(HIGH_CONTEXT_NOTICE)
   await $.tool.call({ tool: COMPACT, keep: '原话' })
-  expect(await status($)).not.toContain('⚠️ 预警')
+  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
   await clock.advance(500)
   await runQueued($, world, clock)
-  expect(await status($)).not.toContain('⚠️ 预警')
+  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
   await clock.advance(3_600_000)
-  expect(await status($)).toContain('⚠️ 预警')
+  expect((await status($)).split('\n')).toContain(HIGH_CONTEXT_NOTICE)
 })
 
 test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) => {
@@ -614,7 +654,7 @@ test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) 
   await runCompact($, undefined)
   const text = await status($)
   expect(text).toContain('上次压缩：/compact')
-  expect(text).toContain('⚠️ 预警')
+  expect(text.split('\n')).toContain(HIGH_CONTEXT_NOTICE)
 })
 
 test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
@@ -622,11 +662,11 @@ test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '本轮还在运行' })
   await clock.advance(3_599_999)
-  expect(await status($)).not.toContain('⚠️ 预警')
+  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
   await clock.advance(1)
   const stale = await status($)
   expect(stale).toContain('待压的要求：有')
-  expect(stale).toContain('⚠️ 预警')
+  expect(stale.split('\n')).toContain(HIGH_CONTEXT_NOTICE)
   await runQueued($, world, clock)
 })
 
@@ -743,9 +783,8 @@ test('独立设置 goal 或独立设置 board（均不设 role）也能组装常
   expect(hint?.scope).toBe('session')
   const line = hint?.text ?? ''
   expect(line).toContain('ToolSearch 载入 mcp__compact-switch__status')
-  expect(line).toContain('goal')
-  expect(line).toContain('board')
-  expect(line).toContain('role')
+  expect(line).toContain('旧上下文无助后续时，存目标与进展并压缩')
+  expect(/\b(?:board|role)\b/.test(line)).toBe(false)
   expect(line.includes('\n')).toBe(false)
   expect([...line].length).toBeLessThan(160)
   expect(line).not.toContain('入口原文第一句')

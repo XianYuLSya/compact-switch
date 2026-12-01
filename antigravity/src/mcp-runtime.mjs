@@ -9,8 +9,9 @@ export const COMPACT_CARD_URI = 'ui://compact-switch/compact-card.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
-const queued = '已排队，请结束本轮回复。';
-const unavailable = '自动压缩暂不可用，先别结束本轮，继续干活，稍后再调';
+const queued = '已排队压缩，请结束本轮';
+const unavailable = '暂不可用，继续工作稍后再试';
+const saved = '已保存';
 const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -216,85 +217,45 @@ const cardResource = {
   _meta: { ui: { prefersBorder: true } },
 };
 
-const TOOLS = [
+const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
-    description: '查真实上下文用量，绑定 goal、role 和 board，或用 restore 取回常驻内容。',
+    description: '查询用量，保存或恢复进展',
     inputSchema: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: '总目标。空串清除，省略保留。',
+          description: '总目标，空串清除',
         },
-        board: {
+        keep: {
           type: 'string',
-          description: '看板 Markdown 文件的绝对路径。',
-        },
-        role: {
-          type: 'string',
-          description: '角色标识，默认可读 COMPACT_SWITCH_ROLE。',
-        },
-        paused: {
-          type: 'boolean',
-          description: 'true 暂停自动注入，false 恢复。',
+          description: '要原样保留的进展',
         },
         restore: {
           type: 'boolean',
-          description: 'true 取回常驻内容及 keep 原话。无钩子 CLI 压缩后首步调用。',
+          description: '取回已保存内容',
         },
       },
     },
   },
   {
     name: 'compact_switch_compact',
-    description:
-      '原样存 keep，默认原地压缩。Antigravity App 已排队就结束本轮，暂不可用就继续工作并稍后再调。手动压缩时在聊天框输入 /compact 并回车。',
+    description: '保存进展并排队压缩',
     inputSchema: {
       type: 'object',
       properties: {
         keep: {
           type: 'string',
-          description: '逐字保留的留言，写清进展、下一步、在途事项和关键路径。',
+          description: '原样保留的进展和下一步',
         },
         goal: {
           type: 'string',
-          description: '总目标。空串清除，省略保留。',
+          description: '总目标，空串清除',
         },
-        board: {
-          type: 'string',
-          description: '看板 Markdown 文件的绝对路径。',
-        },
-        role: {
-          type: 'string',
-          description: '角色标识，例如 lead。',
-        },
-        mode: {
-          type: 'string',
-          enum: ['compact', 'arm', 'handover', 'inject_now'],
-          description:
-            'compact 原地 /compact（默认），arm 仅保存，handover 换新接力，inject_now 下轮注入。',
-        },
-        continuePrompt: {
-          type: 'string',
-          description: '压后续跑指令。',
-        },
-        title: {
-          type: 'string',
-          description: '接力标题，默认按原标题递增编号。',
-        },
-        model: {
-          type: 'string',
-          description: '接力模型，默认继承当前模型，收到 400 时回退 pro。',
-        },
-        cleanupOld: {
-          type: 'string',
-          enum: ['archive', 'delete', 'keep'],
-          description: '接力确认后处理前任：archive（默认）、delete 或 keep。',
-        },
-        maxArchived: {
-          type: 'number',
-          description: '同项目同基础名的归档前任保留上限，默认 3。',
+        handover: {
+          type: 'boolean',
+          description: '换新会话接力',
         },
       },
       required: ['keep'],
@@ -306,41 +267,32 @@ const TOOLS = [
       },
     },
   },
-  {
-    name: 'compact_switch_consume_ticket',
-    description: 'Internal card tool to consume a ticket after the turn or report an action.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['poll_and_consume', 'report'],
-        },
-        ticket: {
-          type: 'string',
-        },
-        conversationId: {
-          type: 'string',
-        },
-        reportStatus: {
-          type: 'string',
-        },
-        detail: {
-          type: 'string',
-        },
-        force: {
-          type: 'boolean',
-        },
+];
+
+const APP_TICKET_TOOL = {
+  name: 'compact_switch_consume_ticket',
+  description: '卡片票据操作',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['poll_and_consume', 'report'],
       },
-      required: ['action', 'ticket'],
+      ticket: { type: 'string' },
+      conversationId: { type: 'string' },
+      reportStatus: { type: 'string' },
+      detail: { type: 'string' },
+      force: { type: 'boolean' },
     },
-    _meta: {
-      ui: {
-        visibility: ['app'],
-      },
+    required: ['action', 'ticket'],
+  },
+  _meta: {
+    ui: {
+      visibility: ['app'],
     },
   },
-];
+};
 
 export function createMcpRuntime(core, {
   argv = process.argv.slice(2), env = process.env, cwd = process.cwd(),
@@ -364,6 +316,7 @@ export function createMcpRuntime(core, {
     normalizeHandoverCleanupOptions,
     performProactiveHandover,
     resolveFutureAideTurnSession,
+    resolveRoleFiles,
     safeReadTextFile,
     saveSessionState,
     staleKeepWarning,
@@ -371,6 +324,8 @@ export function createMcpRuntime(core, {
   } = core;
   const defaultHost = detectHost({ argv, env });
   const managed = isFutureAideManagedCli(env);
+  const singleTurnCli = isManagedSingleTurnCli(env);
+  const tools = defaultHost === 'claude' ? MODEL_TOOLS.map(({ _meta, ...tool }) => tool) : MODEL_TOOLS;
   const pluginRoot = path.resolve(import.meta.dirname, '..');
 
   function appNativeId(msg) {
@@ -465,12 +420,13 @@ export function createMcpRuntime(core, {
     if (!conversationId) return appReply(false, { reason: 'native_id_missing' });
     const keep = typeof args.keep === 'string' ? args.keep : '';
     if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
+    const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
     const detail = { conversationId, keepChars: [...keep].length };
     const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
-      const changed = applyUpdates(state, args, { preserveGoal: true });
+      const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
       state.autoGoal ||= transcript.firstUserRequest || undefined;
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
@@ -479,7 +435,7 @@ export function createMcpRuntime(core, {
       state.keep = keep;
       state.keepUpdatedAt = new Date(nowMs).toISOString();
       state.lastStaleKeepWarnTokens = 0;
-      state.pendingContinuePrompt = continuePrompt;
+      state.pendingContinuePrompt = requestedContinue;
       state.lastRecoveryModelStepIndex = null;
       state.pendingCompact = {
         host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
@@ -511,10 +467,7 @@ export function createMcpRuntime(core, {
       const targetId = job.newConversationId || (job.executionConversationId !== conversationId ? job.executionConversationId : undefined) ||
         job.verifiedLegacyTargetId || job.createIntent?.responseId;
       const reason = job.issueBlockedReason;
-      const text = `${unavailable}。旧票的接续会话${targetId ? ` ${targetId}` : ''}尚未确认结束。`;
-      const reply = appReply(false, { ...detail, reason, priorPhase: job.phase, priorReason: job.reason, targetId });
-      reply.content[0].text = text;
-      return reply;
+      return appReply(false, { ...detail, reason, priorPhase: job.phase, priorReason: job.reason, targetId });
     }
     const key = { conversationId, ticket: job.ticket, env };
     try {
@@ -560,24 +513,25 @@ export function createMcpRuntime(core, {
   }
 
   function resolveSessionContext(msg, explicitId) {
-    const fromMeta = msg?.params?._meta?.['antigravity.google/conversation_id'];
-    const host = managed ? defaultHost : isSafeConversationId(fromMeta) ? 'antigravity' : defaultHost;
+    const fromMeta = appNativeId(msg);
+    const host = !managed && defaultHost !== 'claude' && fromMeta ? 'antigravity' : defaultHost;
     const turn = managed ? resolveFutureAideTurnSession(env, host) : {};
-    const fallback = managed ? futureAideSessionKey(env) : host === 'codex' ? 'codex-default' : 'default-session';
-    const nativeId = host === 'codex' ? env.CODEX_THREAD_ID : env.ANTIGRAVITY_CONVERSATION_ID;
+    const nativeIds = { antigravity: env.ANTIGRAVITY_CONVERSATION_ID, codex: env.CODEX_THREAD_ID, claude: env.CLAUDE_SESSION_ID };
+    const fallback = managed ? futureAideSessionKey(env) : host === 'antigravity' ? 'default-session' : `${host}-default`;
     const requestedId = managed
       ? turn.sessionId
-      : [explicitId, fromMeta, nativeId?.trim()].find(isSafeConversationId);
+      : [explicitId, host === 'antigravity' ? fromMeta : undefined, nativeIds[host]?.trim()].find(isSafeConversationId);
     const transcript = inspectHostTranscript({ host, conversationId: requestedId, cwd: turn.workspace || cwd, env });
-    const convId = requestedId || transcript.threadId || fallback;
+    const convId = requestedId || (!managed && transcript.threadId) || fallback;
     if (!convId) throw new Error('缺少受管子代理的 ID 和轮次目录，无法隔离会话状态。');
     return { host, convId, transcript, hasRealSessionId: convId !== fallback };
   }
 
-  function writeManagedRequest(host, convId, pending, args, keepChars) {
+  function writeManagedRequest(host, convId, pending, args, state, keepChars) {
     const directory = env.FUTUREAIDE_TURN_DIR?.trim();
     if (!directory) return false;
     try {
+      const role = state.role && safeReadTextFile(resolveRoleFiles(state.role, env).rolePath);
       writeJsonAtomically(path.join(directory, 'compact-switch-request.json'), {
         version: 1,
         host,
@@ -590,6 +544,7 @@ export function createMcpRuntime(core, {
         slashCommand: pending.slashCommand,
         continuePrompt: args.continuePrompt || null,
         keepChars,
+        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard: role?.ok ? role.text : '' },
         requestedAt: new Date().toISOString(),
       });
       return true;
@@ -615,10 +570,8 @@ export function createMcpRuntime(core, {
     return { contents: [{ ...cardResource, uri, text: read.text }] };
   }
 
-  function spawnDetachedCliAutoCompact({ host, convId, ticket }) {
-    if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1') {
-      return { spawned: false, reason: 'disabled_by_env' };
-    }
+  async function spawnDetachedCliAutoCompact({ host, convId, ticket }) {
+    if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1') return false;
     try {
       const daemonScript = path.resolve(import.meta.dirname, '..', 'bin', 'cli-auto-compact.mjs');
       const targetCwd = cwd;
@@ -634,10 +587,15 @@ export function createMcpRuntime(core, {
           windowsHide: true,
         }
       );
-      child.unref();
-      return { spawned: true, pid: child.pid };
-    } catch (err) {
-      return { spawned: false, error: err?.message || 'spawn_failed' };
+      return await new Promise(resolve => {
+        child.once('error', () => resolve(false));
+        child.once('spawn', () => {
+          child.unref();
+          resolve(true);
+        });
+      });
+    } catch {
+      return false;
     }
   }
 
@@ -672,7 +630,7 @@ export function createMcpRuntime(core, {
   /**
     * Validate all incoming updates first so invalid fields never partially mutate or corrupt persisted state.
     */
-  function applyUpdates(state, args, { preserveGoal = false } = {}) {
+  function applyUpdates(state, args) {
     let nextRole;
     let nextBoard;
     let nextGoal;
@@ -688,9 +646,7 @@ export function createMcpRuntime(core, {
     if (typeof args.board === 'string' && args.board.trim()) {
       nextBoard = validateAndResolveBoardPath(args.board);
     }
-    if (args.goal === '' || (typeof args.goal === 'string' && args.goal.trim())) {
-      nextGoal = preserveGoal ? args.goal : args.goal.trim();
-    }
+    if (typeof args.goal === 'string') nextGoal = args.goal;
     if (typeof args.paused === 'boolean') {
       nextPaused = args.paused;
     }
@@ -725,11 +681,13 @@ export function createMcpRuntime(core, {
           ? `刚完成压缩待新轮读数（历史峰值 ${peak.toLocaleString('en-US')} tokens，日志 ${(transcript.bytes / 1024).toFixed(1)} KB / ${transcript.lineCount} 行）`
           : '尚无 token 读数（首轮或新会话）';
 
-    const hostTitle = host === 'codex' ? 'Codex' : 'Antigravity';
+    const hostTitle = { codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude' }[host];
     const guardDesc =
       host === 'codex'
         ? '开启（真实 rollout Token 直读 + CLI/App 自主触发 /compact + restore 一键原样恢复）'
-        : '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）';
+        : host === 'antigravity'
+          ? '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）'
+          : '开启';
 
     const stale = staleKeepWarning(state, current, env);
     const lines = [
@@ -772,10 +730,10 @@ export function createMcpRuntime(core, {
     }
 
     const nativeId = appNativeId(msg);
-    const singleTurnCli = isManagedSingleTurnCli(env);
-    const app = clientSupportsMcpUi && !singleTurnCli;
+    const app = clientSupportsMcpUi && !singleTurnCli && defaultHost !== 'claude';
     const appHost = app && (Boolean(nativeId) || defaultHost === 'antigravity');
-    if (appHost && name === 'compact_switch_compact' && (!args.mode || args.mode === 'compact')) {
+    const mode = args.mode || (args.handover === true ? 'handover' : 'compact');
+    if (appHost && name === 'compact_switch_compact' && mode === 'compact') {
       return requestAppCompact(nativeId, args);
     }
     const { host, convId, transcript, hasRealSessionId } = resolveSessionContext(msg);
@@ -785,20 +743,28 @@ export function createMcpRuntime(core, {
     const changed = applyUpdates(state, args);
 
     if (name === 'compact_switch_status') {
-      if (changed) saveSessionState(convId, state, env, host);
+      const writesKeep = typeof args.keep === 'string';
+      if (writesKeep) {
+        state.keep = args.keep;
+        state.keepUpdatedAt = new Date().toISOString();
+        state.lastStaleKeepWarnTokens = 0;
+      }
+      if (changed || writesKeep) saveSessionState(convId, state, env, host);
+      if (args.restore !== true && (typeof args.goal === 'string' || writesKeep)) {
+        return { content: [{ type: 'text', text: saved }] };
+      }
       const resident = buildResidentPayload(state, env, {
         restore: args.restore === true,
         transcript,
       });
+      if (args.restore === true) return { content: [{ type: 'text', text: resident.text }] };
       const status = formatStatusReport(host, convId, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
-      const body = resident.text || '（当前会话尚未锁存总目标、keep 自留原话或角色/看板常驻项。）';
-      return { content: [{ type: 'text', text: args.restore === true ? `${body}\n\n${status}` : status }] };
+      return { content: [{ type: 'text', text: status }] };
     }
 
     const keep = typeof args.keep === 'string' ? args.keep : '';
     if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
-    const mode = args.mode || 'compact';
     const handoverCleanup =
       mode === 'handover'
         ? normalizeHandoverCleanupOptions({ cleanupOld: args.cleanupOld, maxArchived: args.maxArchived })
@@ -812,19 +778,20 @@ export function createMcpRuntime(core, {
     }
 
     const keepChars = [...keep].length;
-    const desktop = app && host === 'antigravity';
-    const hasLs = Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim());
+    const desktop = app && host === 'antigravity' && hasRealSessionId;
+    const hasLs = host === 'antigravity' && hasRealSessionId && !singleTurnCli &&
+      Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim());
     const slashCommand = buildCompactSlashCommand({ host, continuePrompt: args.continuePrompt });
     let pending;
 
     if (mode === 'compact') {
+      state.pendingContinuePrompt = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
       if (host === 'antigravity') {
-        state.pendingContinuePrompt = cleanContinuePrompt(args.continuePrompt);
         state.lastRecoveryModelStepIndex = null;
       }
       pending = armPendingCompactTicket({
         host, state, transcript, continuePrompt: args.continuePrompt, env,
-        cardAction: app ? 'auto_slash_compact' : undefined,
+        cardAction: app && hasRealSessionId ? 'auto_slash_compact' : undefined,
       });
     } else if (mode === 'handover' && desktop && !hasLs) {
       pending = armPendingCompactTicket({ host, state, transcript, cardAction: 'auto_handover_new', env });
@@ -833,7 +800,11 @@ export function createMcpRuntime(core, {
       if (state.pendingCompact && !state.pendingCompact.consumedAt) state.pendingCompact.consumedAt = now;
     }
 
-    saveSessionState(convId, state, env, host);
+    try {
+      saveSessionState(convId, state, env, host);
+    } catch {
+      return { content: [{ type: 'text', text: unavailable }] };
+    }
     const resident = buildResidentPayload(state, env, { transcript });
     const result = {
       mode,
@@ -854,23 +825,16 @@ export function createMcpRuntime(core, {
         ticketTtlMs: pending.expiresAtMs - pending.createdAtMs,
       } : {}),
     };
-    const reply = (...lines) => ({
-      content: [{ type: 'text', text: lines.join('\n') }],
+    const reply = text => ({
+      content: [{ type: 'text', text }],
       structuredContent: result,
-      _meta: { ui: { resourceUri: COMPACT_CARD_URI } },
+      ...(host !== 'claude' ? { _meta: { ui: { resourceUri: COMPACT_CARD_URI } } } : {}),
     });
-    const saved = `已锁存压缩防失忆留言（${host} · ${mode} · 恢复包 ${resident.totalChars.toLocaleString('en-US')} 字）。`;
-
     if (mode === 'handover') {
       result.newConversationId = null;
       result.cleanupOld = handoverCleanup.cleanupOld;
       result.maxArchived = handoverCleanup.maxArchived;
-      if (host === 'codex') {
-        return reply(saved, 'Codex 会话可用默认 mode: "compact" 原地压缩，压完调 compact_switch_status({ restore: true })。');
-      }
-      if (pending) {
-        return reply(saved, '请结束本轮回复。卡片检测到本轮回复完成后会消费单次票据并创建接力新窗。');
-      }
+      if (pending) return reply(queued);
       if (hasLs) {
         try {
           const res = await performProactiveHandover({
@@ -886,43 +850,34 @@ export function createMcpRuntime(core, {
           result.newConversationId = res.newConversationId || null;
           result.model = res.model || null;
           result.title = res.title || null;
-          return reply(saved, `已创建同模接力会话（${res.newConversationId ?? '已创建'}，模型 ${res.model ?? 'pro'}）。`);
-        } catch (err) {
-          return reply(saved, `直接创建接力会话失败（${err.message}）。可运行 compact-switch handover 重试。`);
+          return reply(result.newConversationId ? queued : unavailable);
+        } catch {
+          return reply(unavailable);
         }
       }
-      return reply(saved, '当前进程缺少 Antigravity 桌面 LS 环境。可在桌面会话内运行 compact-switch handover。');
+      return reply(unavailable);
     }
 
     if (mode === 'compact') {
       result.cliDaemonSpawned = false;
       if (managed) {
-        result.managedRequestWritten = writeManagedRequest(host, convId, pending, args, keepChars);
-        const request = result.managedRequestWritten ? '已写入 compact-switch-request.json。' : '托管请求未写入轮次目录。';
-        return reply(saved, `受管子代理状态已按专属会话键 ${convId} 独立锁盘。${request} 请在当前单轮进程笼内正常汇报，压后可调用 compact_switch_status({ restore: true })。`);
+        result.managedRequestWritten = writeManagedRequest(host, convId, pending, args, state, keepChars);
+        return reply(result.managedRequestWritten ? queued : unavailable);
       }
-      const restore = '压完后可调用 compact_switch_status({ restore: true }) 原样取回全部留言。';
-      if (isManagedSingleTurnCli(env)) {
-        return reply(saved, `当前为单回合受管 CLI（COMPACT_SWITCH_MANAGED_CLI）。${restore}`);
-      }
-      if (app) {
-        return reply(saved, '单次票据已签发。请结束本轮回复，卡片会自动下发 /compact。', restore);
-      }
-      if (hasRealSessionId) {
-        const daemon = spawnDetachedCliAutoCompact({ host, convId, ticket: pending.ticket });
-        result.cliDaemonSpawned = daemon.spawned;
-        if (daemon.spawned) {
-          return reply(saved, 'CLI 后台守护已启动。请结束本轮回复，守护将在空闲后执行 /compact。', restore);
-        }
-        return reply(saved, `后台守护未启动（${daemon.error || daemon.reason}）。可直接执行 /compact。`, restore);
-      }
-      return reply(saved, '缺少活跃会话 ID。可直接执行 /compact。', restore);
+      if (singleTurnCli || !hasRealSessionId) return reply(unavailable);
+      if (app) return reply(queued);
+      result.cliDaemonSpawned = await spawnDetachedCliAutoCompact({ host, convId, ticket: pending.ticket });
+      return reply(result.cliDaemonSpawned ? queued : unavailable);
     }
 
-    return reply(saved, mode === 'inject_now'
-      ? '下一次 Antigravity PreInvocation 将注入常驻项与原话。'
-      : '压缩后可调用 compact_switch_status({ restore: true }) 原样取回全部留言。');
+    return reply(saved);
   }
 
-  return { version: PLUGIN_VERSION, cardUri: COMPACT_CARD_URI, tools: TOOLS, handleToolCall, listResources, readResource };
+  function listTools({ clientSupportsMcpUi = false } = {}) {
+    const showAppTool = clientSupportsMcpUi && !singleTurnCli && defaultHost !== 'claude';
+    return { tools: showAppTool ? [...tools, APP_TICKET_TOOL] : tools };
+  }
+
+  // An already running stdio transport may still read tools directly on reload.
+  return { version: PLUGIN_VERSION, cardUri: COMPACT_CARD_URI, tools, listTools, handleToolCall, listResources, readResource };
 }

@@ -42,13 +42,17 @@ const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用�
 const SEND_DELAY_MS = 500
 const DEFAULT_STALE_KEEP_TOKENS = 250_000
 const STALE_KEEP_MAX_AGE_MS = 3_600_000
+const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩'
+const QUEUED = '已排队压缩，请结束本轮'
+const UNAVAILABLE = '暂不可用，继续工作稍后再试'
+const SAVED = '已保存'
 const PHASES: readonly CompactSwitchPhase[] = ['waiting', 'sent', 'compacting']
 
 /**
  * 按会话存在 $.store 里的设置：插件重载、应用重启后还在。
  * 只要设了 goal、role 或 board 任一项，就在系统提示末尾组装对应的常驻段。
  */
-type Saved = { goal?: string; role?: string; board?: string; paused: boolean }
+type Saved = { goal?: string; keep?: string; role?: string; board?: string; paused: boolean }
 
 const hasResident = (saved: Saved): boolean =>
   saved.goal !== undefined || saved.role !== undefined || saved.board !== undefined
@@ -61,7 +65,8 @@ async function loadSaved($: EngineInterface): Promise<Saved> {
   const raw = await $.store.get(storeKey(await $.session.id()))
   const held = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   return {
-    ...(typeof held.goal === 'string' && held.goal.trim() !== '' ? { goal: held.goal } : {}),
+    ...(typeof held.goal === 'string' && held.goal !== '' ? { goal: held.goal } : {}),
+    ...(typeof held.keep === 'string' ? { keep: held.keep } : {}),
     ...(typeof held.role === 'string' ? { role: held.role } : {}),
     ...(typeof held.board === 'string' ? { board: held.board } : {}),
     paused: held.paused === true,
@@ -84,9 +89,13 @@ async function remember(
   const saved = await loadSaved($)
   let isChanged = false
   if (input.goal !== undefined) {
-    const goal = typeof input.goal === 'string' ? input.goal.trim() : ''
-    if (goal === '') return { problem: 'goal 要写本会话的核心目标。' }
-    saved.goal = goal
+    if (typeof input.goal !== 'string') return { problem: 'goal 要写本会话的核心目标。' }
+    if (input.goal === '') delete saved.goal
+    else saved.goal = input.goal
+    isChanged = true
+  }
+  if (typeof input.keep === 'string') {
+    saved.keep = input.keep
     isChanged = true
   }
   if (input.role !== undefined) {
@@ -101,6 +110,10 @@ async function remember(
     const board = typeof input.board === 'string' ? input.board.trim() : ''
     if (board === '') return { problem: 'board 要写看板或进度文件的路径（如 docs/STATUS.md）。' }
     saved.board = isAbsolute(board) ? board : joinPath(await $.session.root(), board)
+    isChanged = true
+  }
+  if (typeof input.paused === 'boolean') {
+    saved.paused = input.paused
     isChanged = true
   }
   if (isChanged) await save($, saved)
@@ -119,9 +132,9 @@ async function usageLine($: EngineInterface): Promise<string> {
 }
 
 const settingLines = (saved: Saved) => [
-  `目标：${saved.goal ?? '未设（调用 compact 或 status 时可传 goal 常驻核心目标）'}`,
-  `角色：${saved.role ?? '未报（配置角色目录后可传 role，如 lead、reviewer）'}`,
-  `看板：${saved.board ?? '未设（调用 compact 或 status 时可传 board，如 docs/STATUS.md）'}`,
+  `目标：${saved.goal ?? '未设'}`,
+  `角色：${saved.role ?? '未报'}`,
+  `看板：${saved.board ?? '未设'}`,
 ]
 
 function missingLines(parts: { label: string; isRead: boolean; note?: string }[]): string[] {
@@ -298,20 +311,15 @@ const COMPACT_SCHEMA = {
   properties: {
     keep: {
       type: 'string',
-      description: '压缩后必须原样留下的话（会一字不改接在摘要后面）。',
+      description: '原样保留的进展和下一步',
     },
     goal: {
       type: 'string',
-      description: '可选：本会话不可丢失的核心目标；给一次本会话就记住，压缩后常驻在系统提示里。',
+      description: '总目标，空串清除',
     },
-    board: {
-      type: 'string',
-      description: '可选：项目看板或进度文件路径（如 docs/STATUS.md 或 TODO.md），绝对路径或相对会话根目录；给一次本会话就记住。',
-    },
-    role: {
-      type: 'string',
-      description:
-        '可选：团队角色标识（如 lead、reviewer）。给一次本会话就记住；配合 COMPACT_SWITCH_SKILL_DIR 或 ~/.agents/compact-switch/config.json 常驻入口与角色卡。',
+    handover: {
+      type: 'boolean',
+      description: '换新会话接力',
     },
   },
   required: ['keep'],
@@ -322,19 +330,15 @@ const STATUS_SCHEMA = {
   properties: {
     goal: {
       type: 'string',
-      description: '可选：本会话核心目标；给了就记住并常驻在系统提示里。',
+      description: '总目标，空串清除',
     },
-    board: {
+    keep: {
       type: 'string',
-      description: '可选：项目看板或进度文件路径（如 docs/STATUS.md 或 TODO.md）；给了就记住并常驻其顶部内容。',
+      description: '要原样保留的进展',
     },
-    role: {
-      type: 'string',
-      description: '可选：团队角色标识（如 lead、reviewer）；给了就记住并常驻入口与角色卡。',
-    },
-    detail: {
+    restore: {
       type: 'boolean',
-      description: '为真时再列各类 token 的本地估算（不联网，粗估；精确数看应用自己的 /context）。',
+      description: '取回已保存内容',
     },
   },
 }
@@ -350,19 +354,12 @@ export const register: Register = on => {
     loadedVersion = pluginVersion($)
     await $.tool.register({
       name: 'compact',
-      description:
-        '压缩开关：让本会话压缩上下文。插件会代发一条 /compact（对话里看得到），等会话空下来就压。' +
-        'keep 写压缩后必须原样留下的话，压完会一字不改接在摘要后面；' +
-        '可选的 goal（核心目标）、board（进度文档路径如 docs/STATUS.md）和 role（团队角色如 lead、reviewer）给一次就记住，' +
-        '只要设了任一项，压缩后组装系统提示时插件会在末尾放入对应常驻原文。只在主对话里用。',
+      description: '保存进展并排队压缩',
       inputSchema: COMPACT_SCHEMA,
     })
     await $.tool.register({
       name: 'status',
-      description:
-        '压缩开关的读数：上下文用了多少、自动压缩门槛、核心目标/角色/看板设置、常驻段多大、有没有待压的要求、上次压缩前后各多少、' +
-        '本会话 id、插件版本和安装目录。也可顺带设置 goal、board（如 docs/STATUS.md）或 role（如 lead），' +
-        '设置后压缩重新组装系统提示时会自动常驻对应内容。只在主对话里用。',
+      description: '查询用量，保存或恢复进展',
       inputSchema: STATUS_SCHEMA,
     })
     await $.command.register({
@@ -381,31 +378,28 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
     const keep = typeof e.keep === 'string' ? e.keep : ''
     if (keep.trim() === '') return { deny: 'keep 必填：写压缩后必须原样留下的话。' }
-    if ((await loadSaved($)).paused) {
-      return { result: '已暂停（用户用 /compact-switch on 恢复），没有记下这次要求，不会压缩。' }
+    const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
+    if ((await loadSaved($)).paused || (await $.state.get(PENDING)).value?.phase === 'compacting') {
+      return { result: UNAVAILABLE }
     }
-    const COMPACTING = '正在压，压完再调。这次没有记下。'
-    if ((await $.state.get(PENDING)).value?.phase === 'compacting') return { result: COMPACTING }
     const remembered = await remember($, e)
     if ('problem' in remembered) return { deny: remembered.problem }
     const now = await $.clock.now()
+    if (mode !== 'compact') {
+      await $.state.set(LAST_KEEP, now)
+      return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
+    }
 
     // 有没压完的要求（waiting、sent）：编号不变，只带版本把原话换成新的，不再排定时器、
     // 不代发第二条；compacting 的不记。没有就新建。版本冲突重读一次再按阶段处理。
-    let head: string | undefined
+    let queued = false
     let createdId: string | undefined
-    for (let tries = 0; tries < 2 && head === undefined; tries++) {
+    for (let tries = 0; tries < 2 && !queued; tries++) {
       const { value, version } = await $.state.get(PENDING)
       if (isKnown(value)) {
-        if (value.phase === 'compacting') return { result: COMPACTING }
+        if (value.phase === 'compacting') return { result: UNAVAILABLE }
         const done = await $.state.set(PENDING, { ...value, keep, at: now }, { ifVersion: version })
-        if (done.isSet) {
-          head =
-            '上一条要求还没压，原话已换成这次的，只压一次。' +
-            (value.phase === 'sent'
-              ? '这条已经代发了：写摘要的说明里还是上一次的原话，接在摘要后面的是这次的。'
-              : '')
-        }
+        queued = done.isSet
       } else {
         const pending: CompactSwitchPending = {
           id: crypto.randomUUID(),
@@ -416,41 +410,29 @@ export const register: Register = on => {
         }
         const done = await $.state.set(PENDING, pending, { ifVersion: version })
         if (done.isSet) {
-          head = '已记下：插件会代发一条 /compact（对话里看得到），等会话空下来就压。压完 keep 会原样接在摘要后面。'
+          queued = true
           createdId = pending.id
         }
       }
     }
-    if (head === undefined) {
+    if (!queued) {
       await recordError($, 'compact 工具两次都没写进要求（状态一直在变）')
-      return { deny: '待压的要求一直在变，这次没有记下，稍后再调。' }
+      return { result: UNAVAILABLE }
     }
     try {
       await $.state.set(LAST_KEEP, now)
       await $.state.set(ERROR, null)
       if (createdId !== undefined) scheduleSend($, createdId)
-      return {
-        result: [
-          head,
-          await usageLine($),
-          ...settingLines(remembered.saved),
-          ...(await residentLines($, remembered.saved, now, '常驻段（压缩后组装系统提示时放进去）：')),
-        ].join('\n'),
-      }
+      return { result: QUEUED }
     } catch (err) {
       // 只清本次的要求
       await recordError($, `compact 工具出错：${reason(err)}`).catch(() => undefined)
       if (createdId !== undefined) await clearSame($, createdId).catch(() => undefined)
-      return {
-        deny:
-          createdId !== undefined
-            ? `压缩开关内部出错，这次的要求已撤回：${reason(err)}`
-            : `压缩开关内部出错，原话已换成这次的，但回话没写完：${reason(err)}`,
-      }
+      return { result: UNAVAILABLE }
     }
   }).catch(async ($, e, next) => {
     await recordError($, `compact 工具出错：${next.error.message ?? next.error.kind}`).catch(() => undefined)
-    return { deny: '压缩开关内部出错，原因已记进 status。' }
+    return { result: UNAVAILABLE }
   })
 
   on('tool.call', { tool: 'mcp__compact-switch__status' }, async ($, e) => {
@@ -459,6 +441,14 @@ export const register: Register = on => {
     if ('problem' in remembered) return { deny: remembered.problem }
     const saved = remembered.saved
     const now = await $.clock.now()
+    if (typeof e.keep === 'string') await $.state.set(LAST_KEEP, now)
+    if (e.restore === true) {
+      const pending = (await $.state.get(PENDING)).value
+      const keep = saved.keep ?? (isKnown(pending) ? pending.keep : '')
+      const resident = await buildResident($, saved, now, { restore: true })
+      return { result: [resident.text, keep && `${KEEP_MARK}\n${keep}`].filter(Boolean).join('\n\n') }
+    }
+    if (typeof e.goal === 'string' || typeof e.keep === 'string') return { result: SAVED }
     const lines: string[] = [await usageLine($)]
 
     // summary 是本地估算，不调计数接口
@@ -500,7 +490,7 @@ export const register: Register = on => {
       const pendingAt = isKnown(pending) ? pending.at : undefined
       const keepAt = Math.max(lastKeepAt ?? (last?.isOurs ? last.at : -Infinity), pendingAt ?? -Infinity)
       if (now - keepAt >= STALE_KEEP_MAX_AGE_MS) {
-        lines.push('⚠️ 预警：当前上下文至少 250,000 tokens，keep 尚未记录或已满 1 小时未刷新。请立即先调用 compact 刷新 keep。')
+        lines.push(HIGH_CONTEXT_NOTICE)
       }
     }
     if (last) {
@@ -647,7 +637,7 @@ export const register: Register = on => {
       await $.state.set(PENDING, null)
       return {
         text:
-          '压缩开关已暂停：工具回“已暂停”，以后组装的系统提示不加常驻段，压缩不接原话。' +
+          '压缩开关已暂停常驻内容与压缩原话恢复。' +
           '这段对话已经发出去的系统提示不变，引擎采用新组装的那份后才撤（什么时候采用见插件 README）。' +
           '/compact-switch on 恢复。',
       }

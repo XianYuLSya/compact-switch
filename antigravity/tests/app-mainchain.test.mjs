@@ -13,8 +13,8 @@ import test from 'node:test';
 import * as core from '../src/core.mjs';
 import { installAntigravityAppPlugin } from '../install.mjs';
 
-const queued = '已排队，请结束本轮回复。';
-const unavailable = '自动压缩暂不可用，先别结束本轮，继续干活，稍后再调';
+const queued = '已排队压缩，请结束本轮';
+const unavailable = '暂不可用，继续工作稍后再试';
 const idle = 'RUN_STATE_IDLE';
 const running = 'RUN_STATE_RUNNING';
 const owned = 'native-a';
@@ -1262,6 +1262,7 @@ test('a prior target with ambiguous delivery blocks a new ticket until a passive
   const oldTicket = f.job().ticket;
   assert.equal(checks, 0);
   const blocked = await f.compact(owned, { keep: '新任务' });
+  assert.equal(blocked.content[0].text, unavailable);
   assert.equal(blocked.structuredContent.reason, 'prior_target_unresolved');
   assert.equal(blocked.structuredContent.targetId, targetId);
   assert.equal(f.job().ticket, oldTicket);

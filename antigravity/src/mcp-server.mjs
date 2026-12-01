@@ -106,7 +106,7 @@ async function dispatchMessage(msg) {
       reply(runtime.readResource(msg.params?.uri, cardPath));
       break;
     case 'tools/list':
-      reply({ tools: runtime.tools });
+      reply(runtime.listTools({ clientSupportsMcpUi }));
       break;
     case 'tools/call':
       try {

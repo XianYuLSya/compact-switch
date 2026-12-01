@@ -136,7 +136,7 @@ if (
 
 if (opts.cmd === 'restore' || opts.restore) {
   const resident = buildResidentPayload(state, process.env, { restore: true, transcript });
-  process.stdout.write(`${resident.text || '（无已锁存恢复内容）'}\n`);
+  if (resident.text) process.stdout.write(`${resident.text}\n`);
 } else if (opts.cmd === 'status' || opts.cmd === 'save') {
   const resident = buildResidentPayload(state, process.env);
   process.stdout.write(
