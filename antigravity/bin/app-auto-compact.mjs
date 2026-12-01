@@ -14,6 +14,7 @@ const idle = 'RUN_STATE_IDLE';
 const cancelled = /^(?:RUN_STATE_CANCEL(?:LING|LED|ED)|TURN_ABORTED|TASK_ABORTED|USER_CANCEL(?:LED|ED)|CANCEL(?:LED|ED)|ABORTED)$/;
 const failed = /^(?:TURN_FAILED|TURN_REJECTED|FAILED|REJECTED|ERROR)$/;
 const modelDone = /^(?:DONE|COMPLETED|SUCCESS|OK)$/;
+const modelStarted = /^(?:RUNNING|IN_PROGRESS|STARTED|DONE|COMPLETED|SUCCESS|OK)$/;
 const unauthorized = error => [401, 403].includes(error?.statusCode);
 const minute = 60000;
 const timings = {
@@ -111,11 +112,35 @@ function observeSource(job, transcript) {
       aborted: stop === 'cancelled' || cancelled.test(input.status),
     };
   }));
-  const otherInput = inputs.find(step => !recognized.has(step));
+  const priorSteps = new Set();
+  const priorPending = [];
+  let priorStarted = false;
+  let otherInput;
+  for (const input of inputs) {
+    if (recognized.has(input)) continue;
+    if (!inheritedInput(job, input)) {
+      otherInput ??= input;
+      continue;
+    }
+    priorSteps.add(input);
+    if (failed.test(input.status) || cancelled.test(input.status)) continue;
+    const turn = core.readAppCompactTurn(transcript, input);
+    // An explicitly identified turn can start after another input is queued.
+    const priorTurn = input.turnId ? [...turn.steps, ...transcript.steps.filter(step => step.stepIndex > input.stepIndex &&
+      !step.isTurnInput && step.turnId === input.turnId)] : turn.steps;
+    for (const step of priorTurn) priorSteps.add(step);
+    if (priorTurn.some(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
+      modelStarted.test(step.status))) {
+      priorStarted = true;
+    } else if (!priorTurn.some(step => cancelled.test(step.type) || cancelled.test(step.status) ||
+      (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && failed.test(step.status)))) {
+      priorPending.push(input);
+    }
+  }
   const aborted = turns.some(turn => turn.aborted) || steps.some(step => step.type !== 'CHECKPOINT' &&
-    (cancelled.test(step.type) || cancelled.test(step.status)));
+    !priorSteps.has(step) && (cancelled.test(step.type) || cancelled.test(step.status)));
   const resume = turns.find(turn => turn.started);
-  return { checkpoint, otherInput, aborted, resume, turns };
+  return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns };
 }
 
 function inheritedInput(job, input) {
@@ -126,6 +151,13 @@ function inheritedInput(job, input) {
       /^[0-9a-f]{32}$/.test(opRef) && ['resume', 'source_model_unavailable'].some(purpose =>
         [undefined, 1, 2, 3].some(attemptNo => input.text === core.appCompactResumeText({ opRef, purpose, attemptNo }))));
 }
+
+function sourceInterruption(observed) {
+  if (observed.otherInput) return 'source_user_input';
+  if (observed.aborted) return 'source_cancelled';
+  if (observed.priorStarted) return 'prior_source_delivery';
+}
+
 function coversSource(job, transcript) {
   const watermark = Math.max(job.armedAtStepIndex, job.compactAttempt?.watermark ?? -1,
     job.resumeAttempt?.watermark ?? -1, job.sourceWakeAttempt?.watermark ?? historicalWake(job)?.watermark ?? -1,
@@ -297,9 +329,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (cancelled.test(runState)) return { status: 'superseded', reason: 'source_cancelled' };
     const transcript = readTranscript({ conversationId, env });
     const observed = observeSource(job, transcript);
-    if (observed.otherInput) return { status: 'superseded', reason: inheritedInput(job, observed.otherInput)
-      ? 'prior_source_delivery' : 'source_user_input' };
-    if (observed.aborted) return { status: 'superseded', reason: 'source_cancelled' };
+    const superseded = sourceInterruption(observed);
+    if (superseded) return { status: 'superseded', reason: superseded };
     // A start verifies that attempt. Admission separately accounts for every issued delivery.
     if (transcript.complete && observed.resume && !possibleTarget(job)) {
       const reason = observed.resume.purpose === 'resume' ? 'resumed_in_place' : 'resumed_by_source_wake';
@@ -335,13 +366,13 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       snapshotSignature(transcript) === signature;
   }
 
-  function quietStatus(key, job, signature) {
+  function quietStatus(key, job, signature, field = 'quiet') {
     const now = nowMs();
-    const last = job.quiet;
+    const last = job[field];
     const continuous = last?.signature === signature && now - last.observedAtMs <= timing.observationGapMs &&
       now >= last.observedAtMs;
     const sinceMs = continuous ? last.sinceMs : now;
-    patch(key, { quiet: { signature, sinceMs, observedAtMs: now } });
+    patch(key, { [field]: { signature, sinceMs, observedAtMs: now } });
     return now - sinceMs >= timing.quietMs;
   }
 
@@ -488,11 +519,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         const changed = stateChanged(current);
         if (changed) return cancelSource(key, changed);
         const observed = observeSource(current, readTranscript({ conversationId, env }));
-        if (observed.otherInput || observed.aborted) {
-          const reason = observed.otherInput && inheritedInput(current, observed.otherInput)
-            ? 'prior_source_delivery' : observed.otherInput ? 'source_user_input' : 'source_cancelled';
-          return cancelSource(key, reason);
-        }
+        const interrupted = sourceInterruption(observed);
+        if (interrupted) return cancelSource(key, interrupted);
       } else if (current.owner && core.appCompactOwnerIsCurrent(current.owner, current.claimedAtMs) !== false) {
         return timing.pollMs;
       }
@@ -539,13 +567,20 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       patch(key, budgetTerminal(job, end, now));
       return;
     }
-    if (source.status !== 'ok') return wait(key, source.reason, { abnormal: true });
+    if (source.status !== 'ok') return wait(key, source.reason, {
+      abnormal: true, fields: job.priorSourceQuiet && { priorSourceQuiet: null },
+    });
     const { transcript, observed, signature } = source;
+    if (observed.priorPending.length &&
+        !quietStatus(key, job, snapshotSignature({ steps: observed.priorPending }), 'priorSourceQuiet')) {
+      return wait(key, 'waiting_for_new_turn');
+    }
     if (job.phase === 'waiting') {
       const final = transcript.steps.find(step => step.stepIndex === transcript.terminalStepIndex);
       if (!final || final.stepIndex <= job.armedAtStepIndex ||
         (job.armedAtStepIndex < 0 && final.timestampMs < job.createdAtMs) ||
-        transcript.steps.some(step => step.stepIndex > final.stepIndex && step.type === 'PLANNER_RESPONSE')) {
+        transcript.steps.some(step => step.stepIndex > final.stepIndex && step.type === 'PLANNER_RESPONSE' &&
+          !observed.priorSteps.has(step))) {
         return wait(key, 'waiting_for_final_response', { abnormal: true });
       }
       const r = advance(key, 'compact');

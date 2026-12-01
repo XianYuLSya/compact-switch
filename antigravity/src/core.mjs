@@ -1725,10 +1725,39 @@ export function hasAppNativePrefixThrough(transcript, stepIndex) {
 export function appCompactNativeActive(transcript) {
   const active = status => IN_PROGRESS_STEP_STATUSES.has(status) || status === 'STARTED' || status === 'QUEUED';
   if (transcript.compactionRunning || active(transcript.steps.at(-1)?.status)) return true;
-  const input = transcript.steps.findLast(step => step.isTurnInput);
-  const planner = transcript.steps.findLast(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
-    (!input || step.stepIndex > input.stepIndex));
-  return active(planner?.status);
+  const turnEnded = /^(?:TURN_(?:ABORTED|CANCELLED|CANCELED|FAILED|REJECTED)|TASK_ABORTED|USER_CANCEL(?:LED|ED))$/;
+  const endStep = /^(?:CANCEL(?:LED|ED)|ABORTED)$/;
+  // A queued input can advance the log while an earlier turn is still executing.
+  const running = new Map();
+  let turn = -1;
+  let previousIndex;
+  let contiguousSince = -1;
+  for (const step of transcript.steps) {
+    if (previousIndex !== undefined && step.stepIndex !== previousIndex + 1) {
+      contiguousSince = step.stepIndex;
+      turn = step.stepIndex;
+    }
+    previousIndex = step.stepIndex;
+    if (step.isTurnInput) {
+      turn = step.turnId ?? step.stepIndex;
+      continue;
+    }
+    const key = step.turnId ?? turn;
+    const planner = step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
+    if (planner && active(step.status)) {
+      running.set(key, step);
+      continue;
+    }
+    const pending = running.get(key);
+    const sameTurn = pending && ((step.turnId && step.turnId === pending.turnId) ||
+      (transcript.complete && pending.stepIndex >= contiguousSince));
+    if (sameTurn && (turnEnded.test(step.type) || turnEnded.test(step.status) || endStep.test(step.type) || (planner &&
+        (FAILED_STEP_STATUSES.has(step.status) || step.status === 'REJECTED' ||
+          (SUCCEEDED_STEP_STATUSES.has(step.status) && !step.hasToolCalls))))) {
+      running.delete(key);
+    }
+  }
+  return running.size > 0;
 }
 
 function inspectAntigravityTranscript(candidates, native) {

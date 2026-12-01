@@ -1249,6 +1249,37 @@ test('RPC IDLE is insufficient while the latest native planner is still running'
   assert.equal(taskWrites.length, 1);
 });
 
+test('a queued second input does not release an earlier running source planner', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const h = await fixtureHost(f);
+  const prompts = [];
+  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+    const text = items[0].text;
+    if (!text) {
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+      return h.reply(response, 200, {});
+    }
+    prompts.push(text);
+    return h.reply(response, 429, { message: 'Unconfirmed' });
+  };
+  f.start({ timing: { ...timing, anomalyBudgetMs: 600 } });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => prompts.length === 2 && f.job().resumeAttempt.attempts[1].outcome === 'unknown');
+  f.add(owned, { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: prompts[0], status: 'DONE', turn_id: 'turn-one' });
+  f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'RUNNING', turn_id: 'turn-one' });
+  f.add(owned, { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: prompts[1], status: 'DONE', turn_id: 'turn-two' });
+  const native = core.readAppCompactTranscript({ conversationId: owned, env: f.env });
+  assert.equal(h.source.state.runState, idle);
+  assert.equal(core.appCompactNativeActive(native), true);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'failed');
+  assert.equal(f.job().reason, 'waiting_for_idle');
+  assert.equal(prompts.length, 2);
+});
+
 test('write authorization rejects native activity arriving after the fresh IDLE RPC', async t => {
   const f = await fixture(t);
   f.seed(owned);
@@ -1378,6 +1409,79 @@ test('an earlier success retains the location of every later unconfirmed deliver
       assert.equal(f.job(destination).executionConversationId, undefined);
     });
   }
+});
+
+test('a late native receipt only yields an accepted source ticket when its old model starts', async t => {
+  for (const outcome of ['rejected', 'received', 'started']) await t.test(outcome, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    const h = await fixtureHost(f);
+    const oldPrompts = [];
+    const newSends = [];
+    const task = { keep: 'same preserved task' };
+    let original;
+    let quietElapsed;
+    let creates = 0;
+    h.handlers.CreateConversation = (_body, response) => {
+      creates++;
+      h.reply(response, 404, {});
+    };
+    h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+      const text = items[0].text;
+      if (!text && f.job().ticket === original.ticket) {
+        f.user(owned, '/compact');
+        f.checkpoint(owned);
+        return h.reply(response, 200, {});
+      }
+      if (!text) return h.reply(response, 429, { code: 'resource_exhausted', message: 'Too many requests' });
+      if (text.includes(original.opRef)) {
+        oldPrompts.push(text);
+        return h.reply(response, 429, { message: 'Unconfirmed' });
+      }
+      newSends.push({ cascadeId, text });
+      quietElapsed = Date.now() - f.job().priorSourceQuiet?.sinceMs;
+      f.user(cascadeId, text);
+      f.model(cascadeId);
+      return h.reply(response, 200, {});
+    };
+    const quietMs = 140;
+    f.start({ timing: { ...timing, quietMs, anomalyBudgetMs: 1600 } });
+    assert.equal((await f.compact(owned, task)).content[0].text, queued);
+    original = f.job();
+    f.model(owned);
+    await until(() => oldPrompts.length === 2 && f.job().resumeAttempt.attempts[1].outcome === 'unknown');
+    h.source.state.runState = running;
+    f.user(owned, oldPrompts[0]);
+    f.model(owned, true);
+    await until(() => f.job().phase === 'completed');
+    assert.equal((await f.compact(owned, task)).content[0].text, queued);
+    const next = f.job();
+    assert.notEqual(next.ticket, original.ticket);
+    assert.equal(next.executionConversationId, owned);
+    f.model(owned);
+    h.source.state.runState = idle;
+    f.user(owned, oldPrompts[1], outcome === 'rejected' ? 'REJECTED' : 'DONE');
+    if (outcome !== 'rejected') {
+      await until(() => f.job().priorSourceQuiet);
+      assert.equal(f.job().finishedAtMs, undefined);
+      assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 3);
+    }
+    if (outcome === 'started') {
+      f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING' });
+    }
+    await until(() => f.job().finishedAtMs !== undefined);
+    assert.equal(f.job().executionConversationId, owned);
+    assert.equal(creates, 0);
+    if (outcome === 'started') {
+      assert.equal(f.job().phase, 'cancelled');
+      assert.equal(f.job().reason, 'prior_source_delivery');
+      assert.deepEqual(newSends, []);
+    } else {
+      assert.equal(f.job().phase, 'completed');
+      assert.deepEqual(newSends, [{ cascadeId: owned, text: resumeText(next, 'source_model_unavailable') }]);
+      if (outcome === 'received') assert.ok(quietElapsed >= quietMs);
+    }
+  });
 });
 
 test('a uniquely rediscovered and archived legacy target releases the next MCP ticket', async t => {

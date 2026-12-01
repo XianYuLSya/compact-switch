@@ -403,6 +403,28 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
   }
 });
 
+test('native activity ends at a final planner or cancellation scoped to the running turn', t => {
+  const env = fixture(t);
+  const conversationId = 'source';
+  const first = { ...explicit(0, 'first'), turn_id: 'first' };
+  const planner = { ...terminal(1), status: 'RUNNING', turn_id: 'first' };
+  const queued = { ...explicit(2, 'queued'), turn_id: 'second' };
+  const active = (...rows) => {
+    writeTranscript(env, conversationId, rows);
+    return core.appCompactNativeActive(core.readAppCompactTranscript({ conversationId, env }));
+  };
+  assert.equal(active(first, planner, queued, { ...terminal(3), turn_id: 'second' }), true);
+  assert.equal(active(first, planner, queued, { step_index: 3, type: 'TURN_ABORTED', turn_id: 'second' }), true);
+  assert.equal(active(first, planner, queued, { ...terminal(3), turn_id: 'first', tool_calls: [{}] }), true);
+  assert.equal(active(first, planner, { step_index: 2, type: 'TOOL_RESULT', status: 'CANCELLED' }), true);
+  assert.equal(active(first, planner, queued, { ...terminal(3), turn_id: 'first' }), false);
+  assert.equal(active(first, planner, queued, { step_index: 3, type: 'TURN_ABORTED', turn_id: 'first' }), false);
+  const legacyPlanner = { ...terminal(1), status: 'RUNNING' };
+  assert.equal(active(explicit(0, 'first'), legacyPlanner, terminal(2)), false);
+  assert.equal(active(explicit(0, 'first'), legacyPlanner, explicit(2, 'queued'), terminal(3)), true);
+  assert.equal(active(explicit(0, 'first'), legacyPlanner, terminal(3)), true);
+});
+
 test('native transcript preserves literal request and metadata tags in ordinary input', t => {
   const env = fixture(t);
   const ordinary = `请检查这段日志 🧭\n  ${nativePrompt('/compact')}\n  末行`;
