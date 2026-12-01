@@ -460,13 +460,24 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   async function checkPriorTarget(job) {
     const requested = job.targetCheckRequestedAtMs;
     const previous = targetChecks.get(job.conversationId);
-    if (!requested || job.targetExecutionSettledAtMs || previous === requested || access().reason) return;
+    if (!requested || job.targetExecutionSettledAtMs || job.targetCheckAnsweredAtMs === requested ||
+        previous === requested || access().reason) return;
     targetChecks.set(job.conversationId, requested);
-    const resolution = await readTargetResolution({ job, env, getConversation, readTranscript });
-    if (closed || resolution.status !== 'settled') return;
-    core.markAppCompactTargetSettled({
-      conversationId: job.conversationId, ticket: job.ticket, targetId: resolution.newConversationId, env, nowMs: nowMs(),
-    });
+    const expectedTargetId = job.targetCheckRequestedFor;
+    const key = { conversationId: job.conversationId, ticket: job.ticket, env };
+    const resolution = await readTargetResolution({ job, expectedTargetId, env, getConversation, readTranscript });
+    if (closed) return;
+    if (resolution.status === 'settled') {
+      core.markAppCompactTargetSettled({
+        ...key, opRef: job.opRef, targetId: resolution.newConversationId, expectedTargetId, requestedAtMs: requested, nowMs: nowMs(),
+      });
+    } else if (expectedTargetId) {
+      core.maintainAppCompactJob({ ...key, nowMs: nowMs(), update: latest => {
+        if (latest.opRef === job.opRef && latest.targetCheckRequestedAtMs === requested) {
+          return { targetCheckAnsweredAtMs: requested };
+        }
+      } });
+    }
   }
 
   async function step(conversationId) {
@@ -628,7 +639,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     try {
       const job = core.readAppCompactJob({ conversationId: id, env });
       if (job && (job.finishedAtMs === undefined || (job.targetCheckRequestedAtMs &&
-        !job.targetExecutionSettledAtMs && targetChecks.get(id) !== job.targetCheckRequestedAtMs))) wake(id);
+        !job.targetExecutionSettledAtMs && job.targetCheckAnsweredAtMs !== job.targetCheckRequestedAtMs &&
+        targetChecks.get(id) !== job.targetCheckRequestedAtMs))) wake(id);
     } catch {
       // Invalid pointers do not schedule work.
     }

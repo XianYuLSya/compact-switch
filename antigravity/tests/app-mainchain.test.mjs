@@ -1416,6 +1416,89 @@ test('a uniquely rediscovered and archived legacy target releases the next MCP t
   assert.ok(h.calls.every(call => ['GetConversation', 'ListConversations'].includes(call.method)));
 });
 
+test('a successor MCP request checks legacy handover settlement before choosing its route', async t => {
+  for (const evidence of ['settled', 'input only', 'unknown target']) await t.test(evidence, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    const h = await fixtureHost(f);
+    h.source.state.runState = running;
+    const first = f.start();
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    await first.close();
+
+    const old = f.job();
+    const tag = `compact-switch-${old.opRef}`;
+    const successor = fixtureConversation('legacy-successor', [tag]);
+    const laterTarget = 'independent-target';
+    h.conversations.set(successor.id, successor);
+    const fields = ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'updatedAtMs', 'armedAtStepIndex', 'state'];
+    const restored = {
+      ...Object.fromEntries(fields.map(field => [field, old[field]])),
+      owner: null, phase: 'handover', createIntent: {
+        opRef: old.opRef, tag, stage: 'submitted', responseId: successor.id, projectId: h.source.metadata.projectId,
+        sourceTitle: h.source.annotations.title, sourceModel: 'flash_lite', model: 'flash_lite', deliveryPolicy: 2,
+      },
+    };
+    core.writeJsonAtomically(journalFile(f, old), restored);
+    f.user(successor.id, core.buildAppHandoverPrompt({ job: restored }));
+    const nativeFile = core.readAppCompactTranscript({ conversationId: successor.id, env: f.env }).path;
+    const originalFinal = f.model(successor.id);
+    f.model(owned);
+    h.source.state.runState = idle;
+
+    h.handlers.CreateConversation = (body, response) => {
+      const target = fixtureConversation(laterTarget, body.tags);
+      h.conversations.set(target.id, target);
+      h.reply(response, 200, { conversation: target });
+    };
+    h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+      const text = items[0].text;
+      if (!text) return h.reply(response, 429, { code: 'resource_exhausted', message: 'Too many requests' });
+      f.user(cascadeId, text);
+      f.model(cascadeId);
+      h.reply(response, 200, {});
+    };
+    f.start();
+    await until(() => f.job().phase === 'completed');
+    assert.equal(f.job().reason, 'resumed_in_new_conversation');
+    assert.equal(f.job().newConversationId, successor.id);
+    assert.equal(f.job().targetExecutionSettledAtMs, undefined);
+
+    f.user(successor.id, 'independent successor task');
+    f.model(successor.id, true);
+    if (evidence === 'input only') {
+      const rows = fs.readFileSync(nativeFile, 'utf8').split('\n');
+      rows[originalFinal] = JSON.stringify({ step_index: originalFinal, source: 'SYSTEM', type: 'EVENT', status: 'DONE' });
+      fs.writeFileSync(nativeFile, rows.join('\n'));
+    }
+    if (evidence === 'unknown target') successor.metadata.projectId = 'other-project';
+    successor.state.runState = running;
+    const before = h.calls.length;
+    assert.equal((await f.compact(successor.id, { keep: 'independent work' })).content[0].text, queued);
+    const resolved = evidence === 'settled';
+    assert.equal(f.job(successor.id).executionConversationId, resolved ? undefined : successor.id);
+    const origin = f.job();
+    assert.equal(origin.ticket, old.ticket);
+    assert.equal(origin.opRef, old.opRef);
+    assert.equal(origin.settledTargetId, resolved ? successor.id : undefined);
+    assert.equal(origin.targetExecutionSettledAtMs != null, resolved);
+    assert.ok(origin.targetCheckRequestedAtMs);
+    if (!resolved) assert.equal(origin.targetCheckAnsweredAtMs, origin.targetCheckRequestedAtMs);
+
+    f.model(successor.id);
+    successor.state.runState = idle;
+    await until(() => f.job(successor.id).finishedAtMs != null);
+    const ended = f.job(successor.id);
+    const calls = h.calls.slice(before);
+    assert.equal(ended.executionConversationId, resolved ? laterTarget : successor.id);
+    assert.equal(ended.reason, resolved ? 'resumed_in_new_conversation' : 'resumed_by_source_wake');
+    assert.ok(!calls.some(call => call.body.conversationId === owned || call.body.cascadeId === owned));
+    assert.equal(calls.filter(call => call.method === 'CreateConversation').length, resolved ? 1 : 0);
+    assert.deepEqual(calls.filter(call => call.method === 'SendUserCascadeMessage' && call.body.items[0].text)
+      .map(call => call.body.cascadeId), [ended.executionConversationId]);
+  });
+});
+
 test('actual installed worker reclaims a dead PID using its durable attempt and exact native wire shapes', async t => {
   const f = await fixture(t);
   f.seed(owned);
