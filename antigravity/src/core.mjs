@@ -762,6 +762,43 @@ export function runAppCompactJobEffect({ conversationId, ticket, owner, run, env
   });
 }
 
+function appResumeStopInputs(job, transcript, text, wake) {
+  const watermark = wake ? (job.sourceWakeAttempt?.firstWatermark ?? job.createIntent?.wake?.sentAfter) :
+    job.resumeAttempt?.firstWatermark;
+  if (!Number.isSafeInteger(watermark)) return [];
+  return transcript.explicitInputs.filter(input => input.text === text &&
+    input.stepIndex > Math.max(watermark, job.armedAtStepIndex) &&
+    (job.armedAtStepIndex >= 0 || input.timestampMs >= job.createdAtMs));
+}
+
+function canAttributeAppResumeStopByText(job, transcript, input, wake) {
+  const latestInput = transcript.steps.findLast(step => step.isTurnInput);
+  if (latestInput?.stepIndex !== input.stepIndex) return false;
+  const attempt = wake ? job.sourceWakeAttempt : job.resumeAttempt;
+  // Older retry policies could send again before the prior attempt had
+  // settled. A unique row in the current snapshot does not rule that out.
+  if (attempt?.count > 1 && attempt.deliveryPolicy !== 1) return false;
+  return input.stepIndex > (attempt?.watermark ?? -1) || ['not_sent', 'rejected'].includes(attempt?.outcome);
+}
+
+export function appCompactStopOutcome(job, transcript, input, wake = false) {
+  const records = wake ? job.sourceWakeStops : job.resumeStops;
+  const recorded = records?.find(stop => stop.stepIndex === input.stepIndex &&
+    (!stop.turnId || stop.turnId === input.turnId));
+  if (recorded) return recorded.outcome;
+  // Older hooks chose the last same-text input. Reuse their evidence only
+  // while there is still exactly one possible input for that callback.
+  const legacy = wake ? job.sourceWakeStop : job.resumeStop;
+  if (legacy?.stepIndex === input.stepIndex && appResumeStopInputs(job, transcript, input.text, wake).length === 1 &&
+    canAttributeAppResumeStopByText(job, transcript, input, wake)) {
+    return legacy.outcome;
+  }
+}
+
+function normalizeAppTurnId(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
 function recordAppCompactStop(payload, env, nowMs) {
   const { conversationId, transcriptPath, fullyIdle, terminationReason } = payload;
   if (!isAppConversationId(conversationId) || fullyIdle !== true ||
@@ -778,18 +815,30 @@ function recordAppCompactStop(payload, env, nowMs) {
   const paths = appJobPaths(conversationId, env);
   withCurrentAppJob({ conversationId, ticket: job.ticket, env }, (current, save) => {
     if (current.finishedAtMs !== undefined) return;
-    const watermark = wake ? (current.sourceWakeAttempt?.firstWatermark ?? current.createIntent?.wake?.sentAfter) :
-      current.resumeAttempt?.firstWatermark;
-    if (!Number.isSafeInteger(watermark)) return;
     const native = readAppCompactTranscript({ conversationId, env });
     if (!native.complete || path.relative(native.path, requestedPath) !== '') return;
-    const input = native.lastExplicitInput;
-    if (input?.text !== text || input.stepIndex <= watermark) return;
-    const field = wake ? 'sourceWakeStop' : 'resumeStop';
-    const outcome = terminationReason === 'USER_CANCELED' ? 'cancelled' : 'failed';
-    if (current[field]?.stepIndex === input.stepIndex &&
-      (current[field].outcome === outcome || current[field].outcome === 'cancelled')) return;
-    save({ ...current, [field]: { stepIndex: input.stepIndex, outcome }, updatedAtMs: nowMs });
+    const inputStepIndex = payload.inputStepIndex ?? payload.input_step_index;
+    const rawTurnId = payload.turnId ?? payload.turn_id;
+    const turnId = normalizeAppTurnId(rawTurnId);
+    if ((inputStepIndex !== undefined && !Number.isSafeInteger(inputStepIndex)) ||
+      (rawTurnId !== undefined && !turnId)) return;
+    // Stop can arrive after a replay. Without a unique match, let the
+    // worker continue reconciling native evidence for each candidate.
+    const candidates = appResumeStopInputs(current, native, text, wake).filter(input =>
+      (inputStepIndex === undefined || input.stepIndex === inputStepIndex) && (!turnId || input.turnId === turnId));
+    if (candidates.length !== 1) return;
+    const [input] = candidates;
+    if (inputStepIndex === undefined && !turnId && !canAttributeAppResumeStopByText(current, native, input, wake)) return;
+    const field = wake ? 'sourceWakeStops' : 'resumeStops';
+    const previous = appCompactStopOutcome(current, native, input, wake);
+    const outcome = terminationReason === 'USER_CANCELED' || previous === 'cancelled' ? 'cancelled' : 'failed';
+    const journal = current[field] ?? [];
+    if (journal.some(stop => stop.stepIndex === input.stepIndex && stop.turnId === input.turnId &&
+      stop.outcome === outcome)) return;
+    const records = journal.filter(stop => stop.stepIndex !== input.stepIndex);
+    records.push({ stepIndex: input.stepIndex, ...(input.turnId ? { turnId: input.turnId } : {}), outcome });
+    records.sort((a, b) => a.stepIndex - b.stepIndex);
+    save({ ...current, [field]: records, updatedAtMs: nowMs });
     // Wake only this ticket. Ordinary journal writes do not wake the worker.
     writeJsonAtomically(paths.current, { conversationId, ticket: current.ticket });
   });
@@ -1292,6 +1341,19 @@ export function readAppCompactTranscript({ conversationId, afterStepIndex = -1, 
   return inspectAntigravityTranscript(bound ? [file] : [], { conversationId, afterStepIndex });
 }
 
+export function readAppCompactTurn(transcript, input) {
+  // Summary rows are part of the turn. Other native inputs are boundaries
+  // even when they have no user-visible request text.
+  const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex);
+  const otherTurnIds = !input.turnId && new Set(transcript.steps.filter(step =>
+    step.turnId && (step.stepIndex < input.stepIndex || (step.isTurnInput && step.stepIndex !== input.stepIndex)))
+    .map(step => step.turnId));
+  const steps = transcript.steps.filter(step => step.stepIndex > input.stepIndex &&
+    (!next || step.stepIndex < next.stepIndex) &&
+    (!step.turnId || (input.turnId ? step.turnId === input.turnId : !otherTurnIds.has(step.turnId))));
+  return { steps, latest: !next };
+}
+
 function inspectAntigravityTranscript(candidates, native) {
   let found = '';
   let readRes = null;
@@ -1374,6 +1436,7 @@ function inspectAntigravityTranscript(candidates, native) {
     const parsedTs =
       typeof rawTs === 'string' ? Date.parse(rawTs) : typeof rawTs === 'number' ? rawTs : Number.NaN;
     const stepTs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+    const summary = recoverySummary(entry.content);
 
     if (nativeSteps) {
       const rowId = entry.conversation_id ?? entry.conversationId;
@@ -1383,10 +1446,13 @@ function inspectAntigravityTranscript(candidates, native) {
         continue;
       }
       const source = entry.source;
-      const explicit = typeStr === 'USER_INPUT' && source === 'USER_EXPLICIT' && !recoverySummary(entry.content);
+      const isTurnInput = typeStr === 'USER_INPUT' && !summary;
+      const turnId = normalizeAppTurnId(entry.turn_id ?? entry.turnId);
       nativeSteps.set(stepIndex, {
         stepIndex, type: typeStr, status, source, timestampMs: stepTs, hasToolCalls,
-        ...(explicit ? { text: appPromptText(entry.content) } : {}),
+        ...(isTurnInput ? { isTurnInput: true } : {}),
+        ...(isTurnInput && source === 'USER_EXPLICIT' ? { text: appPromptText(entry.content) } : {}),
+        ...(turnId ? { turnId } : {}),
         ...(source === 'MODEL' && typeof entry.model === 'string' ? { model: entry.model } : {}),
       });
     }
@@ -1407,7 +1473,6 @@ function inspectAntigravityTranscript(candidates, native) {
       if (!firstUserRequest) firstUserRequest = extractCleanUserRequest(entry.content);
     }
 
-    const summary = recoverySummary(entry.content);
     const isCompactRecord =
       typeStr === 'CHECKPOINT' ||
       typeStr.includes('COMPACT') ||
@@ -2183,13 +2248,13 @@ function inspectAppHandoverHook({ conversationId, state, lastInput, transcript, 
   }
 
   const native = readAppCompactTranscript({ conversationId, env });
-  const first = native.firstExplicitInput;
+  const first = native.steps.find(step => step.isTurnInput);
   const trustedHookInput = nativeHookId === conversationId && (state.lastStepIndex ?? -1) < 0 &&
     (!transcriptPath || path.resolve(transcriptPath) === appTranscriptPath(conversationId, env).file);
   const emptyTrace = !native.exists || (native.complete && native.lastStepIndex < 0);
   const prompt = first?.text ?? (trustedHookInput && emptyTrace ? input : '');
   const header = parseAppHandoverHeader(prompt);
-  const automatic = Boolean(state.appHandover) || automaticInput || Boolean(first?.text.startsWith(APP_HANDOVER_HEADER));
+  const automatic = Boolean(state.appHandover) || automaticInput || Boolean(first?.text?.startsWith(APP_HANDOVER_HEADER));
   if (!header || (native.exists && !native.complete)) return { automatic };
 
   let merged = false;
@@ -2208,7 +2273,7 @@ function inspectAppHandoverHook({ conversationId, state, lastInput, transcript, 
   }
 
   const firstDelivery = (!input || input === prompt) &&
-    (!first || (native.lastExplicitInput.stepIndex === first.stepIndex &&
+    (!first || (!native.steps.some(step => step.isTurnInput && step.stepIndex > first.stepIndex) &&
       native.terminalStepIndex <= first.stepIndex &&
       !native.steps.some(step => step.stepIndex > first.stepIndex &&
         step.type === 'CHECKPOINT' && step.source === 'SYSTEM' && step.status === 'DONE')));

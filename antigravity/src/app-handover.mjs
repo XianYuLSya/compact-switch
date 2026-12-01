@@ -1,5 +1,6 @@
 import {
   appCompactResumeText,
+  appCompactStopOutcome,
   bindAppHandoverTarget,
   buildAppHandoverPrompt,
   getAppCompactConversation,
@@ -7,6 +8,7 @@ import {
   parseLoopbackLsAddress,
   postConversationService,
   readAppCompactTranscript,
+  readAppCompactTurn,
   runAppCompactJobEffect,
   updateAppCompactJob,
 } from './core.mjs';
@@ -105,28 +107,24 @@ function rejectedModel(error) {
 }
 
 function modelTurn(transcript, input) {
-  const nextInput = transcript.lifecycleEvents.reduce((next, event) =>
-    event.kind === 'user' && event.stepIndex > input.stepIndex ? Math.min(next, event.stepIndex) : next, Infinity);
-  const steps = transcript.steps.filter(step => step.stepIndex > input.stepIndex && step.stepIndex < nextInput);
+  const { steps, latest } = readAppCompactTurn(transcript, input);
   const planner = steps.filter(isPlannerModelStep);
-  return { steps, planner, latest: nextInput === Infinity };
+  return { steps, planner, latest };
 }
 
 function isPlannerModelStep(step) {
   return step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
 }
 
-function resumeFailed(job, input, turn) {
+function resumeFailed(input, turn, stopOutcome) {
   return FAILED_STEP.test(input.status) ||
     (turn.planner.length > 0 && turn.planner.every(step => FAILED_STEP.test(step.status))) ||
     turn.steps.some(step => FAILED_TURN.test(step.type)) ||
-    (job.resumeStop?.stepIndex === input.stepIndex && job.resumeStop.outcome === 'failed');
+    stopOutcome === 'failed';
 }
 
 function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
-  const transcript = readAppCompactTranscript({
-    conversationId: job.conversationId, afterStepIndex: job.armedAtStepIndex, env,
-  });
+  const transcript = readAppCompactTranscript({ conversationId: job.conversationId, env });
   const compact = job.compactAttempt;
   const resume = job.resumeAttempt;
   const wake = job.createIntent?.wake;
@@ -134,7 +132,8 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
     job.armedAtStepIndex, compact?.watermark ?? -1, resume?.watermark ?? -1, wake?.sentAfter ?? -1,
   )) return { result: waiting('source_transcript_unavailable') };
 
-  const steps = transcript.steps.filter(step => job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs);
+  const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
+    (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
   const inputs = steps.filter(step => step.text !== undefined);
   const resumeText = resume && appCompactResumeText({ opRef: job.opRef, purpose: resume.purpose });
   const wakeText = appCompactResumeText({ opRef: job.opRef, purpose: MODEL_UNAVAILABLE });
@@ -157,21 +156,25 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
     }
   }
 
-  const resumeTurns = resumeInputs.map(input => ({ input, turn: modelTurn(transcript, input) }));
+  const resumeTurns = resumeInputs.map(input => ({
+    input, turn: modelTurn(transcript, input), stopOutcome: appCompactStopOutcome(job, transcript, input),
+  }));
   const failedResumeSteps = new Set(resumeTurns.flatMap(({ turn }) => turn.steps.filter(step =>
     !INTERRUPTED_STEP.test(step.type) && !INTERRUPTED_STEP.test(step.status) &&
     (FAILED_TURN.test(step.type) || (isPlannerModelStep(step) && FAILED_STEP.test(step.status))))
     .map(step => step.stepIndex)));
   const state = conversation.state?.runState;
-  if (state === 'RUN_STATE_CANCELLING' || resumeTurns.some(({ input }) => INTERRUPTED_STEP.test(input.status) ||
-    (job.resumeStop?.stepIndex === input.stepIndex && job.resumeStop.outcome === 'cancelled')) ||
+  if (state === 'RUN_STATE_CANCELLING' ||
+    resumeTurns.some(({ input, stopOutcome }) => INTERRUPTED_STEP.test(input.status) || stopOutcome === 'cancelled') ||
+    (wakeInput && (INTERRUPTED_STEP.test(wakeInput.status) ||
+      appCompactStopOutcome(job, transcript, wakeInput, true) === 'cancelled')) ||
     transcript.lifecycleEvents.some(event =>
     event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
     (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs) && !failedResumeSteps.has(event.stepIndex))) {
     return { result: { status: 'superseded', reason: 'source_cancelled' } };
   }
-  const started = (input, turn) => input.status === 'DONE' && (
-    (state === 'RUN_STATE_RUNNING' && turn.latest) || turn.planner.some(step => MODEL_STARTED.test(step.status)));
+  const started = (input, turn) => input.status === 'DONE' &&
+    turn.planner.some(step => MODEL_STARTED.test(step.status));
   if (resumeTurns.some(({ input, turn }) => started(input, turn))) {
     return { result: completed(undefined, 'source_resumed') };
   }
@@ -187,7 +190,8 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
       ['not_sent', 'rejected'].includes(resume.outcome);
     const rejectedTurn = exhausted?.basis === 'turn_failed' && Array.isArray(failedInputs) &&
       failedInputs.length > 0 && failedInputs.length === resumeTurns.length &&
-      resumeTurns.every(({ input, turn }, i) => input.stepIndex === failedInputs[i] && resumeFailed(job, input, turn));
+      resumeTurns.every(({ input, turn, stopOutcome }, i) =>
+        input.stepIndex === failedInputs[i] && resumeFailed(input, turn, stopOutcome));
     // A's two IDLE observations cover only the input steps in its snapshot.
     // A late copy needs fresh observations unless it already proves a turn.
     if ((!notDelivered && !rejectedTurn) || !Number.isSafeInteger(exhausted.stepIndex) ||
@@ -205,7 +209,7 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
     step.source === 'SYSTEM' && step.status === 'DONE' && compactInputs.some(input => input.stepIndex < step.stepIndex))) {
     return { result: waiting('source_checkpoint_observed') };
   }
-  return { transcript };
+  return { transcript: { ...transcript, steps } };
 }
 
 function writeIntent(key, before, patch) {
@@ -265,7 +269,7 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
   }
 
   const transcript = readAppCompactTranscript({ conversationId: newConversationId, env: key.env });
-  const first = transcript.firstExplicitInput;
+  const first = transcript.steps.find(step => step.isTurnInput);
   if (!transcript.complete || !first) return waiting('target_prompt_pending');
   if (first.text !== buildAppHandoverPrompt({ job }).trim()) {
     return waiting('target_prompt_mismatch');

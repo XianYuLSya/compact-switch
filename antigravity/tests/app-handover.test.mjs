@@ -248,6 +248,10 @@ test('the first target prompt needs a started turn and same-model proof before t
   const next = { ...input(2, '新任务'), source: 'OTHER_USER_INPUT' };
   f.write(targetId, [input(0, f.prompt), next, terminal(3)]);
   assert.equal((await f.run()).reason, 'target_turn_pending');
+  f.write(targetId, [next, input(3, f.prompt), terminal(4)]);
+  assert.equal((await f.run()).reason, 'target_prompt_mismatch');
+  f.write(targetId, [{ ...input(0, f.prompt), turn_id: 'first-turn' }, { ...terminal(1), turn_id: 'other-turn' }]);
+  assert.equal((await f.run()).reason, 'target_model_unconfirmed');
   f.write(targetId, [input(0, f.prompt), terminal(1, 'different-model'), next, terminal(3)]);
   assert.equal((await f.run()).reason, 'target_model_mismatch');
   assert.equal(f.readJob().newConversationId, undefined);
@@ -309,6 +313,9 @@ test('an existing delegated wake is observed without repeating its write', { tim
   const text = core.appCompactResumeText({ opRef: f.job.opRef, purpose: 'source_model_unavailable' });
   assert.equal((await f.run()).reason, 'source_wake_pending');
   f.write(sourceId, [...f.sourceRows, input(7, text)]);
+  assert.equal((await f.run()).reason, 'source_wake_pending');
+  f.source.state.runState = 'RUN_STATE_RUNNING';
+  f.write(sourceId, [...f.sourceRows, input(7, text), { ...input(8, 'unrelated input'), source: 'SYSTEM_SDK' }, terminal(9)]);
   assert.equal((await f.run()).reason, 'source_wake_pending');
   f.write(sourceId, [...f.sourceRows, input(7, text), terminal(8)]);
   assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_wake_observed' });
@@ -560,7 +567,7 @@ test('a model turn that started before a repeated resume takes precedence over e
   assert.deepEqual(f.writes(), []);
 });
 
-test('a repeated resume can start running, but a model response after a foreign input belongs to that input', { timeout: 10000 }, async t => {
+test('a repeated resume needs a scoped planner step even when the conversation is running', { timeout: 10000 }, async t => {
   const f = await fixture(t);
   core.updateAppCompactJob({ ...f.key, owner, update: () => ({
     resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 4 },
@@ -570,6 +577,8 @@ test('a repeated resume can start running, but a model response after a foreign 
   const copies = [...f.sourceRows, input(6, text), input(8, text)];
   f.source.state.runState = 'RUN_STATE_RUNNING';
   f.write(sourceId, copies);
+  assert.equal((await f.run()).reason, 'source_resume_unconfirmed');
+  f.write(sourceId, [...copies, { ...terminal(9), status: 'RUNNING' }]);
   assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
 
   f.source.state.runState = idle;

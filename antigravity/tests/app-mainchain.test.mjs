@@ -487,11 +487,11 @@ test('an installed Stop hook supplies scoped terminal evidence without another s
     assert.equal(hook({ fullyIdle: false }), '{}');
     assert.equal(hook({ transcriptPath: path.join(f.homeDir, 'other.jsonl') }), '{}');
     assert.equal(hook({ lastUserInput: 'ordinary user message' }), '{}');
-    assert.equal(f.job().resumeStop, undefined);
+    assert.equal(f.job().resumeStops, undefined);
     assert.equal(hook({}), '{}');
     const cancelled = terminationReason === 'USER_CANCELED';
     await until(() => f.job().phase === (cancelled ? 'cancelled' : 'completed'));
-    assert.equal(f.job().resumeStop.outcome, cancelled ? 'cancelled' : 'failed');
+    assert.deepEqual(f.job().resumeStops, [{ stepIndex: delivered.stepIndex, outcome: cancelled ? 'cancelled' : 'failed' }]);
     assert.deepEqual([writes, handovers], [1, cancelled ? 0 : 1]);
   });
 });

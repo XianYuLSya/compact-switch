@@ -62,16 +62,13 @@ function observeJob(job, transcript, runState) {
   }).sort((a, b) => a.stepIndex - b.stepIndex);
   const otherInput = inputs.find(step => !compactInputs.includes(step) && !resumeInputs.includes(step));
   const turns = resumeInputs.map(input => {
-    const nextInput = inputs.find(step => step.stepIndex > input.stepIndex);
-    const later = steps.filter(step => step.stepIndex > input.stepIndex &&
-      (!nextInput || step.stepIndex < nextInput.stepIndex));
+    const { steps: later } = core.readAppCompactTurn(transcript, input);
     const sourceWake = wakeAttempt && input.text === core.appCompactResumeText({
       opRef: job.opRef, purpose: 'source_model_unavailable',
     });
-    const stop = (sourceWake ? job.sourceWakeStop : job.resumeStop);
-    const stopOutcome = stop?.stepIndex === input.stepIndex ? stop.outcome : undefined;
+    const stopOutcome = core.appCompactStopOutcome(job, transcript, input, sourceWake);
     const planner = later.filter(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
-    const started = planner.some(step => /^(?:DONE|COMPLETED|SUCCESS|OK)$/.test(step.status));
+    const started = !failed.test(input.status) && planner.some(step => /^(?:DONE|COMPLETED|SUCCESS|OK)$/.test(step.status));
     const aborted = stopOutcome === 'cancelled' || cancelled.test(input.status) ||
       later.some(step => cancelled.test(step.type) || (step.type !== 'CHECKPOINT' && cancelled.test(step.status)));
     const rejected = !started && runState === idle && (stopOutcome === 'failed' ||
