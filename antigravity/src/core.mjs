@@ -478,6 +478,7 @@ function appJobPaths(conversationId, env) {
   const locks = path.join(dir, '.locks');
   return {
     current: path.join(dir, `${conversationId}.current.json`),
+    incoming: path.join(dir, `${conversationId}.incoming.json`),
     job: ticket => path.join(dir, `${conversationId}.${ticket}.json`),
     locks,
     lock: path.join(locks, conversationId),
@@ -666,6 +667,47 @@ export function readAppCompactJob({ conversationId, ticket, env = process.env })
 }
 
 const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'keep', 'keepUpdatedAt', 'role', 'board'];
+const APP_COMPACT_MINUTE = 60_000;
+
+export function appCompactLifecycleReason(job, nowMs, {
+  ticketDeadlineMs = 45 * APP_COMPACT_MINUTE,
+  receiptDeadlineMs = 2 * APP_COMPACT_MINUTE,
+  pickupDeadlineMs = 6 * APP_COMPACT_MINUTE,
+} = {}) {
+  if (nowMs >= job.createdAtMs + ticketDeadlineMs) return 'ticket_deadline';
+  if (!job.receiptRequired) return undefined;
+  if (job.receiptConfirmedAtMs == null && nowMs >= job.createdAtMs + receiptDeadlineMs) return 'receipt_expired';
+  if (job.receiptConfirmedAtMs != null && job.workStartedAtMs == null &&
+    nowMs >= job.receiptConfirmedAtMs + pickupDeadlineMs) return 'pickup_expired';
+}
+
+function expireAppAdmission(job, nowMs, timing) {
+  let reason = appCompactLifecycleReason(job, nowMs, timing);
+  if (!reason && (!job.receiptRequired || job.workStartedAtMs != null)) {
+    const { phaseDeadlineMs = 12 * APP_COMPACT_MINUTE, anomalyBudgetMs = 6 * APP_COMPACT_MINUTE } = timing;
+    const handover = job.phase === 'handover' ? job.handoverProgress : undefined;
+    const source = job.sourceProgress?.stage === (handover?.stage ?? job.phase) ? job.sourceProgress : undefined;
+    const startedAtMs = source?.startedAtMs ?? handover?.startedAtMs ?? job.workStartedAtMs ?? job.createdAtMs;
+    const elapsed = since => since == null ? 0 : Math.max(0, nowMs - since);
+    if ((source?.abnormalMs ?? 0) + elapsed(source?.abnormalSinceMs) >= anomalyBudgetMs) {
+      reason = source.abnormalReason || 'no_progress';
+    } else if ((handover?.anomalyMs ?? 0) + (handover?.abnormal ? elapsed(handover.checkedAtMs) : 0) >= anomalyBudgetMs) {
+      reason = handover.reason || 'no_progress';
+    } else if (nowMs >= startedAtMs + phaseDeadlineMs) {
+      reason = (source?.abnormalSinceMs != null && source.abnormalReason) ||
+        (handover?.abnormal && handover.reason) || 'phase_deadline';
+    }
+  }
+  if (!reason) return job;
+  const verifiedTarget = job.newConversationId && (job.createIntent?.mode === 'empty' ||
+    job.handoverProgress?.verifiedTargetAtMs !== undefined);
+  return {
+    ...job,
+    phase: verifiedTarget ? 'completed' : reason === 'receipt_expired' ? 'cancelled' : 'failed',
+    reason: verifiedTarget ? 'source_title_unconfirmed' : reason,
+    finishedAtMs: nowMs, lastCheckedAtMs: nowMs, updatedAtMs: nowMs, nextCheckAtMs: null, quiet: null,
+  };
+}
 
 export function legacyAppTargetMayHaveTask(job) {
   if (job.routingPolicy === 3 || job.createIntent?.mode === 'empty') return false;
@@ -681,6 +723,106 @@ function appSourceMayHaveTask(job) {
     Number.isSafeInteger(job.createIntent?.wake?.sentAfter));
 }
 
+function appTicketRef(job) {
+  return { conversationId: job.conversationId, ticket: job.ticket, opRef: job.opRef };
+}
+
+function historicalAppJobs(conversationId, env) {
+  const paths = appJobPaths(conversationId, env);
+  const prefix = `${conversationId}.`;
+  return fs.readdirSync(path.dirname(paths.current)).flatMap(name => {
+    if (!name.startsWith(prefix) || !name.endsWith('.json')) return [];
+    const ticket = name.slice(prefix.length, -5);
+    if (!APP_JOB_ID_RE.test(ticket)) return [];
+    const job = readAppJobJson(paths.job(ticket));
+    return job?.version === 1 && job.conversationId === conversationId && job.ticket === ticket ? [job] : [];
+  });
+}
+
+function retainedAppJob(ref, env) {
+  if (!isAppConversationId(ref.conversationId) || !APP_JOB_ID_RE.test(ref.opRef)) return undefined;
+  if (!ref.ticket) {
+    const current = readAppCompactJob({ conversationId: ref.conversationId, env });
+    return current?.opRef === ref.opRef ? current : historicalAppJobs(ref.conversationId, env).find(job => job.opRef === ref.opRef);
+  }
+  if (!APP_JOB_ID_RE.test(ref.ticket)) return undefined;
+  const job = readAppJobJson(appJobPaths(ref.conversationId, env).job(ref.ticket));
+  return job?.version === 1 && job.conversationId === ref.conversationId && job.ticket === ref.ticket &&
+    job.opRef === ref.opRef ? job : undefined;
+}
+
+function appIncomingRef(conversationId, env) {
+  const stored = readAppJobJson(appJobPaths(conversationId, env).incoming);
+  if (stored) return stored;
+  const restored = readRawSessionState(conversationId, env, 'antigravity', false).appHandover;
+  if (!isAppConversationId(restored?.sourceConversationId) || restored.sourceConversationId === conversationId ||
+      !APP_JOB_ID_RE.test(restored.opRef)) return undefined;
+  return { conversationId: restored.sourceConversationId, ticket: restored.sourceTicket, opRef: restored.opRef };
+}
+
+function appDeliveryHasEnded(job, transcript, input, kind) {
+  const failed = status => FAILED_STEP_STATUSES.has(status) || status === 'REJECTED';
+  if (failed(input.status)) return true;
+  const turn = readAppCompactTurn(transcript, input);
+  const planner = turn.steps.findLast(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL');
+  const stop = appCompactStopOutcome(job, transcript, input, kind === 'target' ? 'target' : kind !== 'resume');
+  return Boolean(stop || (planner && (failed(planner.status) ||
+    (SUCCEEDED_STEP_STATUSES.has(planner.status) && !planner.hasToolCalls))));
+}
+
+function appDeliveryUnsettled(job, transcript, journal, kind) {
+  const count = journal?.count ?? 0;
+  const last = Math.max(count, job.deliveryIssued?.[kind] ?? 0);
+  if (!Number.isSafeInteger(last) || last > 3) return true;
+  const used = new Set();
+  for (let number = 1; number <= last; number++) {
+    const recorded = appDeliveryAttempt(journal, number);
+    if (['not_sent', 'rejected'].includes(recorded?.outcome)) continue;
+    const legacyEarlier = !recorded && !journal?.attempts && number < count;
+    const watermark = legacyEarlier ? journal.firstWatermark : recorded?.watermark ?? recorded?.firstWatermark;
+    if (!Number.isSafeInteger(watermark)) return true;
+    const text = kind === 'target' ? appPromptText(buildAppHandoverPrompt({ job, attemptNo: number })) :
+      appCompactResumeText({ opRef: job.opRef, purpose: kind, attemptNo: recorded?.attemptNo });
+    const input = transcript.complete && transcript.explicitInputs.find(row => !used.has(row.stepIndex) &&
+      row.text === text && row.stepIndex > watermark && (!legacyEarlier || row.stepIndex <= journal.watermark));
+    if (!input || !appDeliveryHasEnded(job, transcript, input, kind)) return true;
+    used.add(input.stepIndex);
+  }
+  return false;
+}
+
+function appPendingRouteDependencies({ conversationId, previous, env }) {
+  const incoming = appIncomingRef(conversationId, env);
+  const refs = previous?.routingDependencies ? [...previous.routingDependencies] : [];
+  if (previous?.inheritedSourceExecution && !previous.routingDependencies) {
+    refs.push(...historicalAppJobs(conversationId, env).filter(job => job.createdAtMs <= previous.createdAtMs).map(appTicketRef));
+  }
+  if (previous && appSourceMayHaveTask(previous)) refs.push(appTicketRef(previous));
+  if (incoming) refs.push(incoming);
+  if (!refs.length) return [];
+
+  const transcript = readAppCompactTranscript({ conversationId, env });
+  const pending = new Map();
+  for (const ref of refs) {
+    const job = retainedAppJob(ref, env);
+    let unresolved = !job;
+    if (job?.conversationId === conversationId) {
+      if (job.sourceExecutionSettledAtMs !== undefined) continue;
+      const wake = job.createIntent?.wake;
+      const wakeJournal = job.sourceWakeAttempt ?? (wake && { count: 1, watermark: wake.sentAfter });
+      unresolved = appDeliveryUnsettled(job, transcript, job.resumeAttempt, 'resume') ||
+        appDeliveryUnsettled(job, transcript, wakeJournal, 'source_model_unavailable');
+    } else if (job) {
+      if (job.targetExecutionSettledAtMs !== undefined && job.settledTargetId === conversationId) continue;
+      unresolved = legacyAppTargetMayHaveTask(job) || (job.executionConversationId === conversationId &&
+        ((job.finishedAtMs === undefined && !job.newConversationId) ||
+          appDeliveryUnsettled(job, transcript, job.targetAttempt, 'target')));
+    }
+    if (unresolved) pending.set(ref.opRef, job ? appTicketRef(job) : ref);
+  }
+  return [...pending.values()];
+}
+
 function priorAppTargetUnresolved(job) {
   if (job.targetExecutionSettledAtMs !== undefined) return false;
   if (legacyAppTargetMayHaveTask(job) || (job.newConversationId && job.newConversationId !== job.conversationId)) return true;
@@ -694,7 +836,7 @@ function priorAppTargetUnresolved(job) {
 }
 
 export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, receiptRequired = false,
-  beforeIssue, env = process.env, nowMs = Date.now() }) {
+  beforeIssue, env = process.env, nowMs = Date.now(), timing = {} }) {
   if (typeof state?.keep !== 'string' || !state.keep.trim()) throw new TypeError('App compact job requires keep');
   const paths = appJobPaths(conversationId, env);
   const job = {
@@ -715,15 +857,20 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     owner: null,
   };
   return withAppJobLock(paths, env, () => {
-    const previous = readAppCompactJob({ conversationId, env });
+    let previous = readAppCompactJob({ conversationId, env });
+    if (previous && previous.finishedAtMs === undefined) {
+      const maintained = expireAppAdmission(previous, nowMs, timing);
+      if (maintained !== previous) writeJsonAtomically(paths.job(previous.ticket), maintained);
+      previous = maintained;
+    }
     if (previous && previous.finishedAtMs === undefined) return previous;
     if (previous && priorAppTargetUnresolved(previous)) {
       return { ...previous, issueBlockedReason: 'prior_target_unresolved' };
     }
-    if (previous && previous.sourceExecutionSettledAtMs === undefined && previous.phase !== 'completed' &&
-      (previous.inheritedSourceExecution || appSourceMayHaveTask(previous))) {
+    const dependencies = appPendingRouteDependencies({ conversationId, previous, env });
+    if (dependencies.length) {
       job.executionConversationId = conversationId;
-      job.inheritedSourceExecution = true;
+      job.routingDependencies = dependencies;
     }
     beforeIssue?.(job);
     writeJsonAtomically(paths.job(job.ticket), job);
@@ -756,8 +903,8 @@ export function settleAppCompactReceipt({ conversationId, ticket, reason, deny =
   env = process.env, nowMs = Date.now() }) {
   const paths = appJobPaths(conversationId, env);
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
-    if (job.receiptConfirmedAtMs !== undefined) return { status: 'ok', job };
     if (job.finishedAtMs !== undefined) return { status: 'finished', job };
+    if (job.receiptConfirmedAtMs !== undefined) return { status: 'ok', job };
     if (!job.receiptRequired) return { status: 'not_required', job };
     const accepted = !deny && job.acceptedAtMs !== undefined && (!verifyOwner ||
       job.acceptedInstanceId === job.owner?.instanceId && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true);
@@ -787,11 +934,36 @@ export function maintainAppCompactJob({ conversationId, ticket, update, notify =
   });
 }
 
+export function scannedLegacyAppHandoverTargetId(job) {
+  const intent = job.createIntent;
+  const scan = intent?.scan;
+  const targetId = scan?.candidateIds?.[0];
+  if (legacyAppTargetMayHaveTask(job) && intent?.opRef === job.opRef && intent.tag === `compact-switch-${job.opRef}` &&
+    typeof intent.projectId === 'string' && intent.projectId.trim() && scan?.complete === true && !scan.nextPageToken &&
+    Array.isArray(scan.pageTokens) && scan.pageTokens.length === 0 && Array.isArray(scan.candidateIds) && scan.candidateIds.length === 1 &&
+    isAppConversationId(targetId) && targetId !== job.conversationId) return targetId;
+}
+
+export function recordLegacyAppHandoverTarget({ conversationId, ticket, owner, targetId, env = process.env, nowMs = Date.now() }) {
+  return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
+    const status = appJobEffectStatus(job, owner);
+    if (status !== 'ok' || !owner) return { status: status === 'ok' ? 'not_owner' : status, job };
+    const known = job.verifiedLegacyTargetId ?? job.newConversationId ?? job.createIntent?.responseId;
+    if (!isAppConversationId(targetId) || targetId !== scannedLegacyAppHandoverTargetId(job) || (known && known !== targetId)) {
+      return { status: 'target_conflict', job };
+    }
+    if (job.verifiedLegacyTargetId === targetId) return { status: 'ok', job };
+    const next = { ...job, verifiedLegacyTargetId: targetId, updatedAtMs: nowMs };
+    save(next);
+    return { status: 'ok', job: next };
+  });
+}
+
 export function markAppCompactTargetSettled({ conversationId, ticket, targetId, env = process.env, nowMs = Date.now() }) {
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
-    const known = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId;
-    if (!isAppConversationId(targetId) || targetId === conversationId || (known && known !== targetId) ||
-      (!known && !legacyAppTargetMayHaveTask(job))) return { status: 'target_conflict', job };
+    const known = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId ??
+      job.verifiedLegacyTargetId ?? scannedLegacyAppHandoverTargetId(job);
+    if (!isAppConversationId(targetId) || targetId === conversationId || known !== targetId) return { status: 'target_conflict', job };
     if (job.targetExecutionSettledAtMs !== undefined) return { status: 'ok', job };
     const next = { ...job, targetExecutionSettledAtMs: nowMs, settledTargetId: targetId, updatedAtMs: nowMs };
     save(next);
@@ -832,7 +1004,8 @@ export function updateAppCompactJob({ conversationId, ticket, owner, update, env
     const next = { ...job, ...patch, updatedAtMs: nowMs };
     for (const key of ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'armedAtStepIndex', 'state',
       'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy',
-      'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution']) {
+      'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution',
+      'routingDependencies', 'verifiedLegacyTargetId']) {
       next[key] = job[key];
     }
     save(next);
@@ -858,7 +1031,8 @@ export function selectAppCompactExecution({ conversationId, ticket, owner, execu
     if (!isAppConversationId(executionConversationId) || legacyAppTargetMayHaveTask(job) ||
       (job.executionConversationId && job.executionConversationId !== executionConversationId) ||
       (atSource ? (job.phase === 'handover' || (emptyCreate && job.phase !== 'source_wake')) :
-        (job.phase === 'source_wake' || appSourceMayHaveTask(job) || !emptyCreate || job.createIntent.opRef !== job.opRef))) {
+        (job.phase === 'source_wake' || appSourceMayHaveTask(job) || !emptyCreate || job.createIntent.opRef !== job.opRef ||
+          appPendingRouteDependencies({ conversationId, previous: job, env }).length > 0))) {
       return { status: 'execution_conflict', job };
     }
     if (authorizeWrite && authorizeWrite(job) !== true) return { status: 'write_unauthorized', job };
@@ -1544,6 +1718,14 @@ export function readAppCompactTurn(transcript, input) {
 export function hasAppNativePrefixThrough(transcript, stepIndex) {
   return transcript.complete && transcript.steps[stepIndex]?.stepIndex === stepIndex &&
     transcript.steps.slice(0, stepIndex).every((step, index) => step.stepIndex === index);
+}
+
+export function appCompactNativeActive(transcript) {
+  if (transcript.compactionRunning || IN_PROGRESS_STEP_STATUSES.has(transcript.steps.at(-1)?.status)) return true;
+  const input = transcript.steps.findLast(step => step.isTurnInput);
+  const planner = transcript.steps.findLast(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
+    (!input || step.stepIndex > input.stepIndex));
+  return IN_PROGRESS_STEP_STATUSES.has(planner?.status);
 }
 
 function inspectAntigravityTranscript(candidates, native) {
@@ -2478,6 +2660,7 @@ function registerAppHandoverTarget({ conversationId, ticket, owner, newConversat
       }
       merged.appHandover = {
         sourceConversationId: conversationId,
+        sourceTicket: job.ticket,
         opRef: job.opRef,
         promptSig: textSignature(expectedPrompt),
         ...(pendingHook ? {} : { firstPromptDeliveredAtMs: nowMs }),
@@ -3261,14 +3444,15 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
   const result = withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
     const status = appJobEffectStatus(job, owner);
     if (status !== 'ok') return { status };
-    if (typeof authorizeWrite !== 'function' || authorizeWrite(job) !== true) return { status: 'write_unauthorized' };
     const compact = kind === 'compact';
     const target = kind === 'target';
+    if (!target && (typeof authorizeWrite !== 'function' || authorizeWrite(job) !== true)) return { status: 'write_unauthorized' };
     if (legacyAppTargetMayHaveTask(job) || (compact ?
       ((job.executionConversationId && job.executionConversationId !== conversationId) ||
         appSourceMayHaveTask(job) || job.phase === 'handover' || job.createIntent?.mode === 'empty') :
       job.executionConversationId !== targetId)) return { status: 'execution_conflict' };
-    if (target && (targetId === conversationId || job.createIntent?.mode !== 'empty' || job.createIntent.opRef !== job.opRef)) {
+    if (target && (targetId === conversationId || job.createIntent?.mode !== 'empty' || job.createIntent.opRef !== job.opRef ||
+      appPendingRouteDependencies({ conversationId, previous: job, env }).length > 0)) {
       return { status: 'execution_conflict' };
     }
     if (target ? job.phase === 'source_wake' : !compact && (job.phase === 'handover' ||
@@ -3280,12 +3464,37 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
       if (!validAppAttemptNo(attemptNo) || attempt?.count !== attemptNo) return { status: 'attempt_mismatch' };
       if ((job.deliveryIssued?.[kind] ?? 0) >= attemptNo) return { status: 'attempt_already_dispatched' };
     }
-    const items = itemsForJob(job);
-    if (attemptNo !== undefined) save({ ...job, deliveryIssued: { ...job.deliveryIssued, [kind]: attemptNo } });
-    const value = postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
-      cascadeId: targetId, items,
-    }, env, true);
-    return { status: 'ok', value };
+    const dispatch = () => {
+      const items = itemsForJob(job);
+      if (attemptNo !== undefined) save({ ...job, deliveryIssued: { ...job.deliveryIssued, [kind]: attemptNo } });
+      const value = postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
+        cascadeId: targetId, items,
+      }, env, true);
+      return { status: 'ok', value };
+    };
+    if (!target) return dispatch();
+    const incoming = appJobPaths(targetId, env);
+    const fromThisTicket = ref => ref?.conversationId === conversationId && ref.ticket === ticket && ref.opRef === job.opRef;
+    const origin = readAppJobJson(incoming.incoming);
+    const authorized = () => typeof authorizeWrite === 'function' && authorizeWrite(job) === true;
+    if (origin) {
+      if (!fromThisTicket(origin)) return { status: 'target_conflict' };
+      return authorized() ? dispatch() : { status: 'write_unauthorized' };
+    }
+    // An unbound receiver must still be empty of its own active job. Check
+    // before taking the second lock so crossed source/target claims cannot deadlock.
+    const hasActiveReceiver = () => {
+      const receiver = readAppCompactJob({ conversationId: targetId, env });
+      return receiver && receiver.finishedAtMs === undefined;
+    };
+    if (hasActiveReceiver()) return { status: 'target_conflict' };
+    return withAppJobLock(incoming, env, () => {
+      const current = readAppJobJson(incoming.incoming);
+      if ((current && !fromThisTicket(current)) || (!current && hasActiveReceiver())) return { status: 'target_conflict' };
+      if (!authorized()) return { status: 'write_unauthorized' };
+      if (!current) writeJsonAtomically(incoming.incoming, appTicketRef(job));
+      return dispatch();
+    });
   });
   if (result.status !== 'ok') return result;
   return { status: 'ok', response: await result.value };
