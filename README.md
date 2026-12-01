@@ -82,7 +82,7 @@ node compact-switch/antigravity/install.mjs
 
 1. **真实用量直读 + 零操作目标兜底 + 高水位提醒**：Antigravity 首轮自动锁死用户原始目标，普通轮次消耗 **0 额外 Token**，突破预警线（默认 `300,000` tokens）时自动提醒收尾自压；Codex 端自动按 `CODEX_THREAD_ID` 或当前 `cwd` 匹配 `~/.codex/sessions/` 最新 rollout 日志直读真实 `input_tokens` 与模型名（支持 `COMPACT_SWITCH_ROLE` 默认回填角色）。
 2. **原地压缩续跑（默认 `mode: "compact"`）**。Agent 调用 `compact_switch_compact({ keep: "...", board: "/path/to/repo/docs/STATUS.md" })` 锁存护盾后，按当前宿主执行。
-   - **Antigravity App**。调用一次，已排队就结束本轮；暂不可用时继续工作，稍后再调。压完首轮 `PreInvocation` 自动注回总目标、`keep`、续跑指令及已配置的角色卡和看板顶；原地失败时自动尝试新会话续跑。需要主动新建同模会话接力时使用 `mode: "handover"`。
+   - **Antigravity App**。调用一次，已排队就结束本轮。暂不可用时继续工作，稍后再调。压完首轮 `PreInvocation` 原样注回总目标、`keep` 和续跑说明。原地压缩失败时可自动换新。一旦发出续跑消息，后续重试只在同一会话进行。调用 `compact_switch_status` 可查看进度或停止原因。主动新建同模型会话可用 `mode: "handover"`。
    - **Codex App**。结束本轮回复，卡片在收尾后消费单次票据并自动代发 `/compact`。历史回看保留卡片结果。
    - **Antigravity CLI (`agy`)**：后台守护在本轮收尾后自动调用 `agy --conversation <id> -p "/compact ..."` 完成原地压缩续跑，压完首轮 `PreInvocation` 钩子自动把【总目标 + `keep` 原话 + 角色卡/看板顶】原样注回。
    - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑；压缩后调用 `compact_switch_status({ restore: true })` 即可一键 100% 原样捞回磁盘锁存的全部内容。

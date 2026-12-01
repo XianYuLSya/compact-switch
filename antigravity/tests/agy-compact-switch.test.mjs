@@ -2010,6 +2010,7 @@ test('root README describes unattended Antigravity and explicit handover separat
   const codex = lines.find(line => line.includes('**Codex App**'));
   assert.ok(lines.includes('node --test "antigravity/tests/*.test.mjs"'));
   assert.match(antigravity, /已排队.*结束本轮.*暂不可用.*继续工作.*稍后再调.*PreInvocation.*mode: "handover"/);
+  assert.match(antigravity, /后续重试只在同一会话进行.*compact_switch_status/);
   assert.match(codex, /结束本轮回复.*单次票据.*自动代发 `\/compact`/);
 });
 

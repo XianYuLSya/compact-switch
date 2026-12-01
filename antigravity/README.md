@@ -9,7 +9,7 @@
    - **Codex 端**：独立会话按 `CODEX_THREAD_ID` 或当前工作目录 `cwd` 自动匹配 `~/.codex/sessions/` 最新活跃 `rollout-*.jsonl`，直读 OpenAI Responses 最新 `last_token_usage.input_tokens`（不重复叠加 `cached_input_tokens`）、模型名与首轮目标，并支持从 `COMPACT_SWITCH_ROLE` 自动回填角色标识。
 2. **自主按需压缩与原样恢复（`compact_switch_compact` + `compact_switch_status`）**：
    - `mode: "compact"`（默认）写入必留原话 `keep`，再按宿主执行压缩。
-     - **Antigravity 桌面端**：调用一次后，已排队就结束本轮；暂不可用时继续工作，稍后再调。压完首轮 `PreInvocation` 原样注回总目标、`keep`、预设续跑指令和已配置的角色卡与看板顶；原地压缩失败时自动尝试新会话续跑。显式 `mode: "handover"` 仍可主动换新。
+     - **Antigravity 桌面端**。调用一次，已排队就结束本轮。暂不可用时继续工作，稍后再调。压完首轮 `PreInvocation` 原样注回总目标、`keep`、预设续跑指令和已配置的角色卡与看板顶。原地压缩失败时可自动换新。一旦发出续跑消息，插件只在该会话空闲后重试，次数耗尽时可从 `compact_switch_status` 查看原因。显式 `mode: "handover"` 可主动换新。
      - **Codex App**：卡片等待本轮收尾，消费单次票据并自动下发 `/compact`。
      - **Antigravity CLI (`agy`) 态**：后台守护在本轮收尾后自动调用真实 `%LOCALAPPDATA%\agy\bin\agy.exe --conversation <id> -p "/compact ..."` 原地压缩续跑，压完首轮钩子精准识别 `CHECKPOINT` 原样注回总目标与 `keep`（第 2 拍不重复触发）。
      - **Codex CLI (`codex`) 态**：后台守护在本轮 `task_complete` 后自动调用最新 `codex.exe queue --thread <threadId> --message "/compact ..." --resume` 入队压缩续跑；压完后调用 `compact_switch_status({ restore: true })` 一键 100% 原样取回磁盘锁存的【总目标 + `keep` 原话 + 角色卡 + 看板顶】（`COMPACT_SWITCH_MANAGED_CLI` 单回合受管态下自动只锁盘不抢占进程）。
