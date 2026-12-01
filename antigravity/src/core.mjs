@@ -851,6 +851,7 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     createdAtMs: nowMs,
     updatedAtMs: nowMs,
     armedAtStepIndex: transcript?.lastStepIndex ?? -1,
+    handoverGoal: state.goal || '',
     state: {
       ...Object.fromEntries(APP_RECOVERY_FIELDS.filter(key => state[key] !== undefined).map(key => [key, state[key]])),
       continuePrompt: continuePrompt ?? state.pendingContinuePrompt,
@@ -1009,7 +1010,7 @@ export function updateAppCompactJob({ conversationId, ticket, owner, update, env
     if (!patch || Object.getPrototypeOf(patch) !== Object.prototype) throw new TypeError('Expected a synchronous App job patch');
     const next = { ...job, ...patch, updatedAtMs: nowMs };
     for (const key of ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'armedAtStepIndex', 'state',
-      'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy',
+      'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy', 'handoverGoal',
       'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution',
       'routingDependencies', 'verifiedLegacyTargetId']) {
       next[key] = job[key];
@@ -1320,6 +1321,7 @@ const MIGRATABLE_SESSION_KEYS = [
   'armImmediateInject',
   'peakContextTokens',
   'lastContextTokens',
+  'lastRecoveryTokenUsage',
   'lastHighWaterWarnTokens',
   'lastStaleKeepWarnTokens',
   'pendingContinuePrompt',
@@ -1641,6 +1643,13 @@ export function extractCleanUserRequest(rawText) {
   return [...body].slice(0, 1500).join('');
 }
 
+function extractInitialUserGoal(rawText) {
+  const body = appPromptText(rawText);
+  if (HANDOVER_PROMPT_HEADER_RE.test(body) || body.startsWith(APP_HANDOVER_HEADER) ||
+    body.startsWith('【压缩开关 · 自动续跑】 ref=')) return '';
+  return extractCleanUserRequest(rawText);
+}
+
 function recoverySummary(text) {
   if (typeof text !== 'string') return '';
   const trimmed = text.trim();
@@ -1821,6 +1830,7 @@ function inspectAntigravityTranscript(candidates, native) {
   let terminalCreatedAtMs = 0;
   const completedModelSteps = [];
   const compactEntries = [];
+  const tokenReadings = [];
   const lifecycleEvents = [];
   const nativeSteps = native && new Map();
   let complete = true;
@@ -1880,7 +1890,7 @@ function inspectAntigravityTranscript(candidates, native) {
 
     if (entry.source === 'USER_EXPLICIT' && typeStr === 'USER_INPUT') {
       firstExplicitInput ??= typeof entry.content === 'string' ? entry.content : '';
-      if (!firstUserRequest) firstUserRequest = extractCleanUserRequest(entry.content);
+      if (!firstUserRequest) firstUserRequest = extractInitialUserGoal(entry.content);
     }
 
     const isCompactRecord =
@@ -1934,6 +1944,7 @@ function inspectAntigravityTranscript(candidates, native) {
       maxContextTokensSeen = ctx;
     }
     if (ctx > 0 && !isCompactRecord && !isExplicitCompact && !FAILED_STEP_STATUSES.has(status) && !IN_PROGRESS_STEP_STATUSES.has(status)) {
+      tokenReadings.push({ stepIndex, tokens: ctx });
       if (stepIndex >= lastTokenStepIndex) {
         lastTokenStepIndex = stepIndex;
         lastNonCompactTokens = ctx;
@@ -1963,6 +1974,14 @@ function inspectAntigravityTranscript(candidates, native) {
   }
   const latestContextTokens =
     lastCompactStepIndex >= 0 && lastCompactStepIndex >= lastTokenStepIndex ? 0 : lastNonCompactTokens;
+  let preCompactContextTokens = 0;
+  let preCompactTokenStepIndex = -1;
+  for (const reading of tokenReadings) {
+    if (reading.stepIndex < lastCompactStepIndex && reading.stepIndex >= preCompactTokenStepIndex) {
+      preCompactTokenStepIndex = reading.stepIndex;
+      preCompactContextTokens = reading.tokens;
+    }
+  }
 
   let nativeEvidence;
   if (nativeSteps) {
@@ -1989,6 +2008,8 @@ function inspectAntigravityTranscript(candidates, native) {
     lineCount: lines.length,
     lastStepIndex,
     latestContextTokens,
+    lastTokenStepIndex,
+    preCompactContextTokens,
     maxContextTokensSeen,
     firstUserRequest,
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
@@ -2028,7 +2049,7 @@ export function staleKeepWarning(state, contextTokens, env = process.env, nowMs 
   if (contextTokens < threshold || (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge)) {
     return '';
   }
-  return `⚠️ 预警：当前上下文已达 ${contextTokens.toLocaleString('en-US')} tokens，keep 未保存或更新已满 1 小时。请立即先调用 compact_switch_compact 刷新 keep。`;
+  return `⚠️ 预警：${contextTokens.toLocaleString('en-US')} tokens，立即调用 compact_switch_compact({ keep: "..." })。`;
 }
 
 export function resolveCodexHome(env = process.env) {
@@ -2196,6 +2217,7 @@ export function inspectCodexTranscript({
   let resolvedCwd;
   let lastStepIndex = -1;
   let latestContextTokens = 0;
+  let preCompactContextTokens = 0;
   let maxContextTokensSeen = 0;
   let firstUserRequest = '';
   let lastCompactStepIndex = -1;
@@ -2209,6 +2231,12 @@ export function inspectCodexTranscript({
   let activeTurnId;
   let terminalTurnId;
   const lifecycleEvents = [];
+  function markCompaction(stepIndex) {
+    if (stepIndex < lastCompactStepIndex) return;
+    preCompactContextTokens = latestContextTokens || preCompactContextTokens;
+    lastCompactStepIndex = stepIndex;
+    latestContextTokens = 0;
+  }
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     let entry;
@@ -2274,11 +2302,10 @@ export function inspectCodexTranscript({
           if (inTok > maxContextTokensSeen) maxContextTokensSeen = inTok;
         }
       } else if (subType === 'user_message' && typeof payload.message === 'string') {
-        const cleaned = extractCleanUserRequest(payload.message);
+        const cleaned = extractInitialUserGoal(payload.message);
         if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
         if (/^\s*\/compact\b/i.test(payload.message.trim())) {
-          lastCompactStepIndex = stepIdx;
-          latestContextTokens = 0;
+          markCompaction(stepIdx);
         }
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       } else if (subType === 'item_completed' && payload.item?.type === 'UserMessage') {
@@ -2287,11 +2314,10 @@ export function inspectCodexTranscript({
           .map((b) => (typeof b?.text === 'string' ? b.text : ''))
           .filter(Boolean)
           .join('\n');
-        const cleaned = extractCleanUserRequest(joined);
+        const cleaned = extractInitialUserGoal(joined);
         if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
         if (/^\s*\/compact\b/i.test(joined.trim())) {
-          lastCompactStepIndex = stepIdx;
-          latestContextTokens = 0;
+          markCompaction(stepIdx);
         }
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       } else if (subType === 'task_started' || subType === 'turn_started') {
@@ -2308,12 +2334,10 @@ export function inspectCodexTranscript({
         terminalTurnId = eventTurnId || activeTurnId;
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'terminal', turnId: terminalTurnId, timestampMs: stepTs });
       } else if (subType === 'context_compacted' || subType === 'compacted') {
-        lastCompactStepIndex = stepIdx;
-        latestContextTokens = 0;
+        markCompaction(stepIdx);
       }
     } else if (topType === 'compacted') {
-      lastCompactStepIndex = stepIdx;
-      latestContextTokens = 0;
+      markCompaction(stepIdx);
     } else if (topType === 'response_item') {
       if (subType === 'function_call' || subType === 'custom_tool_call') {
         lastStepType = 'TOOL_CALL';
@@ -2325,7 +2349,7 @@ export function inspectCodexTranscript({
           .map((b) => (typeof b?.text === 'string' ? b.text : ''))
           .filter(Boolean)
           .join('\n');
-        const cleaned = extractCleanUserRequest(joined);
+        const cleaned = extractInitialUserGoal(joined);
         if (!firstUserRequest && cleaned) firstUserRequest = cleaned;
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       }
@@ -2342,6 +2366,7 @@ export function inspectCodexTranscript({
     lineCount: lines.length,
     lastStepIndex,
     latestContextTokens,
+    preCompactContextTokens,
     maxContextTokensSeen,
     firstUserRequest,
     hasExplicitCompactStep: lastCompactStepIndex >= 0,
@@ -2466,11 +2491,15 @@ export function boardTop(text, limit = BOARD_LIMIT) {
   };
 }
 
-export function buildResidentPayload(state, env = process.env, { includeContinuePrompt = true } = {}) {
+export function buildResidentPayload(state, env = process.env, {
+  includeContinuePrompt = true,
+  allowAutoGoal = state.compactionCount > 0,
+  transcript,
+} = {}) {
   const blocks = [];
   const parts = [];
 
-  const effectiveGoal = state.goal || state.autoGoal;
+  const effectiveGoal = state.goal || (allowAutoGoal && !state.keep ? state.autoGoal : undefined);
   if (effectiveGoal) {
     blocks.push(`${GOAL_MARK}\n${effectiveGoal}`);
     parts.push({ label: '总目标', chars: [...effectiveGoal].length, ok: true });
@@ -2491,30 +2520,24 @@ export function buildResidentPayload(state, env = process.env, { includeContinue
     if (!resolved.configured) {
       parts.push({ label: `角色卡 ${state.role}`, chars: 0, ok: false, note: resolved.note || '未配置角色目录' });
     } else {
-      if (resolved.entryError) {
-        parts.push({ label: '入口', chars: 0, ok: false, note: resolved.entryError });
-      } else if (resolved.entryPath) {
-        const entryRes = safeReadTextFile(resolved.entryPath);
-        if (entryRes.ok) {
-          const t = entryRes.text.trimEnd();
-          blocks.push(`――― 入口（${resolved.entryPath}）―――\n${t}`);
-          parts.push({ label: '入口', path: resolved.entryPath, chars: [...t].length, ok: true });
-        } else {
-          parts.push({ label: '入口', path: resolved.entryPath, chars: 0, ok: false, note: entryRes.error });
+      for (const [label, file, error] of [
+        [`角色卡 ${state.role}`, resolved.rolePath, resolved.roleError],
+        ['入口', resolved.entryPath, resolved.entryError],
+      ]) {
+        if (error) {
+          parts.push({ label, chars: 0, ok: false, note: error });
+          continue;
         }
-      }
-
-      if (resolved.roleError) {
-        parts.push({ label: `角色卡 ${state.role}`, chars: 0, ok: false, note: resolved.roleError });
-      } else if (resolved.rolePath) {
-        const roleRes = safeReadTextFile(resolved.rolePath);
-        if (roleRes.ok) {
-          const t = roleRes.text.trimEnd();
-          blocks.push(`――― 角色卡 ${state.role}（${resolved.rolePath}）―――\n${t}`);
-          parts.push({ label: `角色卡 ${state.role}`, path: resolved.rolePath, chars: [...t].length, ok: true });
-        } else {
-          parts.push({ label: `角色卡 ${state.role}`, path: resolved.rolePath, chars: 0, ok: false, note: roleRes.error });
+        if (!file) continue;
+        const read = safeReadTextFile(file);
+        if (!read.ok) {
+          parts.push({ label, path: file, chars: 0, ok: false, note: read.error });
+          continue;
         }
+        const body = read.text.trimEnd();
+        blocks.push(`――― ${label}（${file}）―――\n${body}`);
+        parts.push({ label, path: file, chars: [...body].length, ok: true });
+        break;
       }
     }
   }
@@ -2537,10 +2560,20 @@ export function buildResidentPayload(state, env = process.env, { includeContinue
     }
   }
 
-  const hostLabel = state.host === 'codex' ? 'Codex 压缩开关' : '反重力压缩开关';
-  const header = `【${hostLabel} · 防失忆原样恢复】检测到上下文压缩或换新恢复（时间：${new Date().toISOString()}）。以下总目标、你压缩前给自己的留言与常驻规范均为磁盘原样读取，严禁遗忘或偏离：`;
-  const fullText = blocks.length > 0 ? [header, ...blocks].join('\n\n') : '';
-  return { text: fullText, parts, totalChars: [...fullText].length };
+  const recorded = state.lastRecoveryTokenUsage;
+  const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
+  const before = recovery?.before ?? transcript?.preCompactContextTokens;
+  const current = recovery?.afterTokenStepIndex !== undefined &&
+    !(transcript?.lastTokenStepIndex > recovery.afterTokenStepIndex)
+    ? 0
+    : transcript?.latestContextTokens ?? state.lastContextTokens;
+  const numbers = [
+    Number.isFinite(before) && before > 0 && `压前 ${before.toLocaleString('en-US')}`,
+    Number.isFinite(current) && current > 0 && `当前 ${current.toLocaleString('en-US')}`,
+  ].filter(Boolean);
+  const header = numbers.length ? `上下文：${numbers.join(' → ')} tokens` : '上下文：暂无 token 读数';
+  const fullText = blocks.length || before ? [header, ...blocks].join('\n\n') : '';
+  return { text: fullText, parts, totalChars: [...fullText].length, currentContextTokens: current ?? 0 };
 }
 
 export function cleanContinuePrompt(continuePrompt) {
@@ -2560,7 +2593,7 @@ export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt 
 }
 
 export function buildHandoverPrompt({ conversationId, state, env = process.env }) {
-  const resident = buildResidentPayload(state, env);
+  const resident = buildResidentPayload(state, env, { allowAutoGoal: false });
   const ownerId = antigravityOwnerIdFor(conversationId);
   const adoptHint = ownerId
     ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 将原会话名下的运行中/空闲成员、worktree 与团队黑板整包过户到本会话（若未派团队或返回 \`agent-not-found\` 则忽略）。`
@@ -2568,7 +2601,7 @@ export function buildHandoverPrompt({ conversationId, state, env = process.env }
   return [
     `【压缩开关 · 主动换新接力会话】（接棒自原会话 \`${conversationId}\`）`,
     resident.text ||
-      `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
+      `${GOAL_MARK}\n${state.goal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
     ...(adoptHint ? [adoptHint] : []),
     '请直接从上方【压缩前要求原样保留的话】中的“下一步第一件事”无缝继续推进，无需重复寒暄。',
   ].join('\n\n');
@@ -2589,9 +2622,12 @@ export function buildAppHandoverPrompt({ job, attemptNo }) {
   const continuePrompt = typeof state.continuePrompt === 'string' && state.continuePrompt.trim()
     ? state.continuePrompt
     : cleanContinuePrompt();
+  // Older jobs may already have sent this exact body. Keep their wire text stable.
+  const legacyGoal = job.createIntent || job.targetAttempt ? state.autoGoal : undefined;
+  const goal = job.handoverGoal ?? (state.goal || legacyGoal);
   return [
     `${APP_HANDOVER_HEADER} source=${conversationId} ref=${opRef}${marker}\n原会话无法原地压缩，已自动换新会话接续`,
-    `${GOAL_MARK}\n${state.goal || state.autoGoal || '（未记录）'}`,
+    `${GOAL_MARK}\n${goal || '（未记录）'}`,
     `${KEEP_MARK}\n${state.keep}`,
     `【压缩前预设的压后续跑指令】\n${continuePrompt}`,
   ].join('\n\n');
@@ -3026,7 +3062,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   const transcript = inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
   let dirty = false;
 
-  // Auto-lock the initial user goal so even unexpected auto-compaction never drops the goal!
+  // Keep the first request as a fallback for compactions without a saved goal or keep.
   const lastInput = payload.lastUserInput ?? payload.last_user_input;
   const appHandover = !managed && isAppConversationId(conversationId) && inspectAppHandoverHook({
     conversationId, state, lastInput, transcript, transcriptPath,
@@ -3045,12 +3081,8 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   ) {
     if (isRegularFile(sessionFilePath(handoverSourceId, env, 'antigravity'))) {
       const sourceState = readRawSessionState(handoverSourceId, env, 'antigravity');
-      if (!state.goal && (sourceState.goal || sourceState.autoGoal)) {
-        state.goal = sourceState.goal || sourceState.autoGoal;
-      }
-      if (!state.autoGoal && (sourceState.autoGoal || sourceState.goal)) {
-        state.autoGoal = sourceState.autoGoal || sourceState.goal;
-      }
+      if (state.goal === undefined) state.goal = sourceState.goal;
+      if (!state.autoGoal) state.autoGoal = sourceState.autoGoal;
       if (!state.role && sourceState.role) state.role = sourceState.role;
       if (!state.board && sourceState.board) state.board = sourceState.board;
       if (!state.keep && sourceState.keep) {
@@ -3083,9 +3115,8 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     dirty = true;
   }
 
-  const automaticInput = appPromptText(lastInput).startsWith(APP_HANDOVER_HEADER);
-  const candidateGoal = automaticHandover && !state.appHandover ?
-    (automaticInput ? '' : extractCleanUserRequest(lastInput)) : transcript.firstUserRequest || extractCleanUserRequest(lastInput);
+  const candidateGoal = (!automaticHandover || state.appHandover ? transcript.firstUserRequest : '') ||
+    extractInitialUserGoal(lastInput);
   if (!state.autoGoal && candidateGoal) {
     state.autoGoal = candidateGoal;
     dirty = true;
@@ -3137,6 +3168,11 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   const newCompactStep = compactStep > Math.max(state.lastInjectedCompactStep ?? -1, pendingBaseline ?? -1);
   const modelStep = transcript.lastModelStepIndex;
   const canRecover = !transcript.compactionRunning && !slashInput;
+  const tokenDrop =
+    state.peakContextTokens >= 30000 &&
+    transcript.latestContextTokens > 0 &&
+    transcript.latestContextTokens <= state.peakContextTokens * 0.7 &&
+    state.peakContextTokens - transcript.latestContextTokens >= 15000;
 
   // Both recovery signals belong to the completed model step preceding compaction.
   // Once a newer completed model step is observed, clear per-cycle summary deduplication
@@ -3194,12 +3230,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
       state.lastInjectedSummaryModelStep = payloadSig ? modelStep : transcript.lastCompactModelStepIndex;
     }
     dirty = true;
-  } else if (canRecover &&
-    state.peakContextTokens >= 30000 &&
-    transcript.latestContextTokens > 0 &&
-    transcript.latestContextTokens <= state.peakContextTokens * 0.7 &&
-    state.peakContextTokens - transcript.latestContextTokens >= 15000
-  ) {
+  } else if (canRecover && tokenDrop) {
     compactionReason = `token-drop-${state.peakContextTokens}-to-${transcript.latestContextTokens}`;
   } else if (canRecover &&
     state.lastTranscriptLines > 10 &&
@@ -3221,7 +3252,21 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   let resident;
   if (compactionReason) {
     const actualCompaction = compactionReason !== 'explicit-inject-armed';
-    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction });
+    if (actualCompaction) {
+      const explicitCheckpoint = compactionReason.startsWith('transcript-compact-step-');
+      const summaryOnly = compactionReason === 'hook-compaction-summary';
+      const unmeteredSummary = summaryOnly && !(tokenDrop && transcript.lastTokenStepIndex > state.lastStepIndex);
+      const priorTokens = state.lastContextTokens || state.peakContextTokens;
+      state.lastRecoveryTokenUsage = {
+        before: explicitCheckpoint
+          ? transcript.preCompactContextTokens || state.lastContextTokens
+          : (unmeteredSummary && transcript.latestContextTokens) || priorTokens,
+        observedStepIndex: transcript.lastStepIndex,
+        afterTokenStepIndex: explicitCheckpoint ? compactStep
+          : unmeteredSummary ? transcript.lastStepIndex : (transcript.lastTokenStepIndex ?? -1) - 1,
+      };
+    }
+    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction, allowAutoGoal: actualCompaction, transcript });
     state.armImmediateInject = false;
     if (actualCompaction) {
       state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
@@ -3293,7 +3338,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   }
 
   if (warning || shouldWarnHighWater) {
-    const warnText = warning || `【压缩开关 · 高水位提醒】当前会话上下文已达 ${transcript.latestContextTokens.toLocaleString('en-US')} tokens（预警线 ${warnTokens.toLocaleString('en-US')} tokens）。请在当前小节收尾后调用 \`compact_switch_compact({ keep: "...", mode: "compact" })\` 锁存关键进展与下一步第一件事，再按工具提示完成原地 \`/compact\`。`;
+    const warnText = warning || `【高水位提醒】${transcript.latestContextTokens.toLocaleString('en-US')} tokens，收尾后调用 compact_switch_compact({ keep: "..." })。`;
     return {
       injectSteps: [
         {
@@ -4007,8 +4052,8 @@ export async function performProactiveHandover({
       {
         conversationId: newId,
         paused: false,
-        autoGoal: state.goal || state.autoGoal,
-        goal: state.goal || state.autoGoal,
+        autoGoal: state.autoGoal,
+        goal: state.goal,
         role: state.role,
         board: state.board,
         keep: state.keep,

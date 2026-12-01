@@ -219,31 +219,29 @@ const cardResource = {
 const TOOLS = [
   {
     name: 'compact_switch_status',
-    description:
-      '查看当前会话（Antigravity 或 Codex）的真实上下文 Token 用量、当前模型、已锁定的总目标、可选团队角色与进度看板路径、给自己留的必留原话（keep）及历史压缩恢复次数。也可顺手更新 goal / board / role；传 `restore: true` 可一键将磁盘锁存的完整【总目标 + keep 原话 + 角色卡 + 看板顶】原样返回。',
+    description: '查真实上下文用量，绑定 goal、role 和 board，或用 restore 取回常驻内容。',
     inputSchema: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: '可选：显式锁定/更新本会话不可丢失的总目标',
+          description: '总目标。空串清除，省略保留。',
         },
         board: {
           type: 'string',
-          description: '可选：绑定项目看板或进度 Markdown 文件的完整绝对路径（如 /path/to/repo/docs/STATUS.md）',
+          description: '看板 Markdown 文件的绝对路径。',
         },
         role: {
           type: 'string',
-          description: '可选：绑定团队角色标识（如 lead、reviewer；未设时可自动读取 COMPACT_SWITCH_ROLE）',
+          description: '角色标识，默认可读 COMPACT_SWITCH_ROLE。',
         },
         paused: {
           type: 'boolean',
-          description: '可选：true 暂停本会话自动注入，false 恢复',
+          description: 'true 暂停自动注入，false 恢复。',
         },
         restore: {
           type: 'boolean',
-          description:
-            '可选：true 时直接将磁盘锁存的完整【总目标 + keep 自留原话 + 角色卡 + 看板顶】原样返回（适用于无 PreInvocation 钩子的 CLI 压缩后一键 100% 捞回全部原话）',
+          description: 'true 取回常驻内容及 keep 原话。无钩子 CLI 压缩后首步调用。',
         },
       },
     },
@@ -251,55 +249,52 @@ const TOOLS = [
   {
     name: 'compact_switch_compact',
     description:
-      '写入压缩后必须原样保留的 keep 留言。默认 mode="compact" 原地压缩。Antigravity App 接单后请结束本轮，暂不可用时请继续干活。Codex App 和独立 CLI 可自动触发，FutureAide CLI 写入托管请求。mode="arm" 仅锁存，mode="handover" 在 Antigravity 创建同模接力新会话。',
+      '原样存 keep，默认原地压缩。Antigravity App 已排队就结束本轮，暂不可用就继续工作并稍后再调。手动压缩时在聊天框输入 /compact 并回车。',
     inputSchema: {
       type: 'object',
       properties: {
         keep: {
           type: 'string',
-          description:
-            '压缩或换新后必须一字不改原样留给自己的话（建议写清：当前身份与任务、下一步第一件事、在途事项、关键路径与提交号）',
+          description: '逐字保留的留言，写清进展、下一步、在途事项和关键路径。',
         },
         goal: {
           type: 'string',
-          description: '可选：本会话不可丢失的总目标（不填则沿用已锁定目标或首轮用户原话）',
+          description: '总目标。空串清除，省略保留。',
         },
         board: {
           type: 'string',
-          description: '可选：项目看板或进度 Markdown 文件的完整绝对路径（如 /path/to/repo/docs/STATUS.md）',
+          description: '看板 Markdown 文件的绝对路径。',
         },
         role: {
           type: 'string',
-          description: '可选：团队角色标识（如 lead、reviewer）',
+          description: '角色标识，例如 lead。',
         },
         mode: {
           type: 'string',
           enum: ['compact', 'arm', 'handover', 'inject_now'],
           description:
-            'compact（默认）：锁存护盾并按当前宿主的提示执行原地 /compact；arm：仅锁存防失忆护盾不主动压缩；handover：立即新建同模型干净接力会话续跑；inject_now：下一轮立即强制注入一次常驻段与原话',
+            'compact 原地 /compact（默认），arm 仅保存，handover 换新接力，inject_now 下轮注入。',
         },
         continuePrompt: {
           type: 'string',
-          description: '可选：mode="compact" 压缩完成后继续执行的具体提示语',
+          description: '压后续跑指令。',
         },
         title: {
           type: 'string',
-          description: 'mode="handover" 时新接力会话的标题（可选，省略则自动读取原标题按 `<基础名字> <数字>` 递增命名，如 `Foo Bar 2`）',
+          description: '接力标题，默认按原标题递增编号。',
         },
         model: {
           type: 'string',
-          description: 'mode="handover" 时新会话模型（可选，省略则自动继承当前会话真实模型，400 时回退 pro）',
+          description: '接力模型，默认继承当前模型，收到 400 时回退 pro。',
         },
         cleanupOld: {
           type: 'string',
           enum: ['archive', 'delete', 'keep'],
-          description:
-            'mode="handover" 时新会话确认存活后对上一棒旧会话的静默处理方式：archive（默认，自动归档隐藏）、delete（直接物理删除）、keep（保留不归档）',
+          description: '接力确认后处理前任：archive（默认）、delete 或 keep。',
         },
         maxArchived: {
           type: 'number',
-          description:
-            'mode="handover" 时同项目同基础名下最多保留最近创建的几个已归档前任会话（默认 3，超出自动物理删除释放磁盘）',
+          description: '同项目同基础名的归档前任保留上限，默认 3。',
         },
       },
       required: ['keep'],
@@ -313,8 +308,7 @@ const TOOLS = [
   },
   {
     name: 'compact_switch_consume_ticket',
-    description:
-      'Internal MCP App tool for consuming a single-use ticket after the turn finishes and reporting card actions.',
+    description: 'Internal card tool to consume a ticket after the turn or report an action.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -393,7 +387,6 @@ export function createMcpRuntime(core, {
         host: 'antigravity', mode: 'compact', cardAction: 'app_auto_compact',
         appStatus: accepted ? 'queued' : 'unavailable', ...details,
       },
-      _meta: { ui: { resourceUri: COMPACT_CARD_URI } },
     };
   }
 
@@ -477,7 +470,7 @@ export function createMcpRuntime(core, {
     const detail = { conversationId, keepChars: [...keep].length };
     const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
-      applyUpdates(state, args, { preserveGoal: true });
+      const changed = applyUpdates(state, args, { preserveGoal: true });
       const transcript = core.readAppCompactTranscript({ conversationId, env });
       state.autoGoal ||= transcript.firstUserRequest || undefined;
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
@@ -492,10 +485,19 @@ export function createMcpRuntime(core, {
         host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
         armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
       };
-      return core.issueAppCompactJob({
+      let saved = false;
+      const job = core.issueAppCompactJob({
         conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
-        beforeIssue: () => saveSessionState(conversationId, state, env, 'antigravity', nowMs),
+        beforeIssue: () => {
+          saveSessionState(conversationId, state, env, 'antigravity', nowMs);
+          saved = true;
+        },
       });
+      if (!saved && changed && args.goal === '') {
+        const latest = loadSessionState(conversationId, env, 'antigravity');
+        if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
+      }
+      return job;
     });
     let job;
     try {
@@ -686,7 +688,7 @@ export function createMcpRuntime(core, {
     if (typeof args.board === 'string' && args.board.trim()) {
       nextBoard = validateAndResolveBoardPath(args.board);
     }
-    if (typeof args.goal === 'string' && args.goal.trim()) {
+    if (args.goal === '' || (typeof args.goal === 'string' && args.goal.trim())) {
       nextGoal = preserveGoal ? args.goal : args.goal.trim();
     }
     if (typeof args.paused === 'boolean') {
@@ -715,9 +717,10 @@ export function createMcpRuntime(core, {
 
   function formatStatusReport(host, convId, state, transcript, resident) {
     const peak = Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0);
+    const current = resident.currentContextTokens;
     const ctxStr =
-      transcript.latestContextTokens > 0
-        ? `${transcript.latestContextTokens.toLocaleString('en-US')} tokens（历史峰值 ${peak.toLocaleString('en-US')} tokens，日志 ${(transcript.bytes / 1024).toFixed(1)} KB / ${transcript.lineCount} 行）`
+      current > 0
+        ? `${current.toLocaleString('en-US')} tokens（历史峰值 ${peak.toLocaleString('en-US')} tokens，日志 ${(transcript.bytes / 1024).toFixed(1)} KB / ${transcript.lineCount} 行）`
         : peak > 0
           ? `刚完成压缩待新轮读数（历史峰值 ${peak.toLocaleString('en-US')} tokens，日志 ${(transcript.bytes / 1024).toFixed(1)} KB / ${transcript.lineCount} 行）`
           : '尚无 token 读数（首轮或新会话）';
@@ -728,13 +731,13 @@ export function createMcpRuntime(core, {
         ? '开启（真实 rollout Token 直读 + CLI/App 自主触发 /compact + restore 一键原样恢复）'
         : '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）';
 
-    const stale = staleKeepWarning(state, transcript.latestContextTokens, env);
+    const stale = staleKeepWarning(state, current, env);
     const lines = [
       `压缩开关（${hostTitle} v${PLUGIN_VERSION}）｜会话：${convId}${transcript.model ? `｜模型：${transcript.model}` : ''}`,
       `- 当前上下文用量：${ctxStr}`,
       ...(stale ? [stale] : []),
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
-      `- 锁定总目标：${(state.goal || state.autoGoal) ? `${[...(state.goal || state.autoGoal)].slice(0, 100).join('')}${[...(state.goal || state.autoGoal)].length > 100 ? '…' : ''}` : '待首轮自动捕获'}`,
+      `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
       `- 角色 / 看板：role=${state.role ?? '未报'} ｜ board=${state.board ?? '未设'}`,
       `- 自留原话（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
       ...(host === 'antigravity'
@@ -783,11 +786,14 @@ export function createMcpRuntime(core, {
 
     if (name === 'compact_switch_status') {
       if (changed) saveSessionState(convId, state, env, host);
-      const resident = buildResidentPayload(state, env);
+      const resident = buildResidentPayload(state, env, {
+        allowAutoGoal: args.restore === true && (transcript.hasExplicitCompactStep || state.compactionCount > 0),
+        transcript,
+      });
       const status = formatStatusReport(host, convId, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
       const body = resident.text || '（当前会话尚未锁存总目标、keep 自留原话或角色/看板常驻项。）';
-      return { content: [{ type: 'text', text: args.restore === true ? `${status}\n\n${body}` : status }] };
+      return { content: [{ type: 'text', text: args.restore === true ? `${body}\n\n${status}` : status }] };
     }
 
     const keep = typeof args.keep === 'string' ? args.keep : '';
@@ -828,7 +834,7 @@ export function createMcpRuntime(core, {
     }
 
     saveSessionState(convId, state, env, host);
-    const resident = buildResidentPayload(state, env);
+    const resident = buildResidentPayload(state, env, { allowAutoGoal: false, transcript });
     const result = {
       mode,
       host,

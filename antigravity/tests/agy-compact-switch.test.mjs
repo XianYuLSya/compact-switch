@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   PLUGIN_VERSION,
   BOARD_LIMIT,
@@ -31,7 +31,7 @@ import {
   saveSessionState,
 } from '../src/core.mjs';
 import * as core from '../src/core.mjs';
-import { createMcpRuntime } from '../src/mcp-runtime.mjs';
+import { buildAppCompactManifest, createMcpRuntime } from '../src/mcp-runtime.mjs';
 import {
   installAntigravityCompactSwitch,
   refreshAntigravityMcpServer,
@@ -230,6 +230,7 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   };
   const assertResident = result => {
     const text = result.injectSteps[0].systemMessage.systemMessage;
+    assert.equal(text.split('\n')[0], '上下文：压前 200,000 tokens');
     for (const part of [goal, keep, '【压缩前预设的压后续跑指令】\n' + continuePrompt, '角色卡原话', '第一段']) {
       assert.ok(text.includes(part), `Missing recovery text: ${part}`);
     }
@@ -251,10 +252,15 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   const afterDesktop = loadSessionState(desktop, env);
   assert.equal(afterDesktop.pendingContinuePrompt, undefined);
   assert.ok(afterDesktop.lastInjectedSummarySig);
+  const restoreSummary = () => runtime.handleToolCall('compact_switch_status', { restore: true },
+    { params: { _meta: { 'antigravity.google/conversation_id': desktop } } }).then(res => res.content[0].text);
+  assert.equal((await restoreSummary()).split('\n')[0], '上下文：压前 200,000 tokens');
   assert.deepEqual(evaluateHookPayload(summaryPayload, env), {});
   fs.appendFileSync(desktopLog, JSON.stringify({ type: 'CHECKPOINT', step_index: 11, input_tokens: 200000 }) + '\n');
   assert.deepEqual(evaluateHookPayload({ transcript_path: desktopLog, lastUserInput: '' }, env), {});
   assert.equal(loadSessionState(desktop, env).compactionCount, 1);
+  fs.appendFileSync(desktopLog, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 12, input_tokens: 17000 }) + '\n');
+  assert.equal((await restoreSummary()).split('\n')[0], '上下文：压前 200,000 → 当前 17,000 tokens');
 
   const agy = 'agy-checkpoint';
   const agyLog = makeTranscript(agy);
@@ -281,6 +287,134 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   const headingLog = makeTranscript(heading);
   await arm(heading, true);
   assertResident(evaluateHookPayload({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }, env));
+});
+
+test('bare compaction can reuse the first request without turning a legacy handover into an explicit goal', async t => {
+  const home = testDirectory(t, 'cs-bare-goal-');
+  const id = 'bare-goal';
+  const env = { ...fixtureEnv, USERPROFILE: home, HOME: home, ANTIGRAVITY_CONVERSATION_ID: id };
+  const transcriptPath = resolveTranscriptCandidates(id, undefined, env)[0];
+  fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+  const append = entry => fs.appendFileSync(transcriptPath, JSON.stringify(entry) + '\n');
+  const original = '首条请求，仅供裸压缩';
+  append({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 0, content: original });
+  append({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 100000 });
+  const runtime = createMcpRuntime(core, { env, argv: [] });
+  const status = args => runtime.handleToolCall('compact_switch_status', args).then(res => res.content[0].text);
+  assert.doesNotMatch(await status({ restore: true }), /仅供裸压缩/);
+  append({ type: 'CHECKPOINT', step_index: 2 });
+  const recovered = evaluateHookPayload({ conversationId: id, transcriptPath }, env).injectSteps[0].systemMessage.systemMessage;
+  assert.equal(recovered.split('\n')[0], '上下文：压前 100,000 tokens');
+  assert.ok(recovered.includes(original));
+  assert.ok((await status({ restore: true })).includes(original));
+  assert.equal(loadSessionState(id, env).goal, undefined);
+
+  const keep = ' 逐字恢复 😀\r\n\t第二行  ';
+  await status({ goal: '待清除的显式目标' });
+  const arm = args => runtime.handleToolCall('compact_switch_compact', { keep, mode: 'arm', ...args });
+  await arm({});
+  assert.equal(loadSessionState(id, env).goal, '待清除的显式目标');
+  await arm({ goal: '' });
+  assert.equal(loadSessionState(id, env).goal, '');
+  await status({ goal: '再次设置' });
+  await status({});
+  assert.equal(loadSessionState(id, env).goal, '再次设置');
+  await status({ goal: '' });
+  const cleared = await status({ restore: true });
+  assert.doesNotMatch(cleared, /再次设置|仅供裸压缩/);
+  assert.ok(cleared.includes(`${core.KEEP_MARK}\n${keep}\n\n`));
+
+  const source = loadSessionState('legacy-source', env);
+  Object.assign(source, { autoGoal: original, keep });
+  saveSessionState('legacy-source', source, env);
+  const legacyPrompt = '【压缩开关 · 主动换新接力会话】（接棒自原会话 `legacy-source`）\n\n' +
+    `${core.GOAL_MARK}\n${original}\n\n${core.KEEP_MARK}\n${keep}`;
+  const summary = evaluateHookPayload({
+    conversationId: 'legacy-target', lastUserInput: legacyPrompt, contextSummary: '<CONTEXT_SUMMARY>接力摘要</CONTEXT_SUMMARY>',
+  }, env).injectSteps[0].systemMessage.systemMessage;
+  const inherited = loadSessionState('legacy-target', env);
+  assert.equal(inherited.goal, undefined);
+  assert.equal(inherited.autoGoal, original);
+  assert.doesNotMatch(summary, /仅供裸压缩/);
+  assert.ok(summary.endsWith(keep));
+  const appJob = core.issueAppCompactJob({ conversationId: 'native-source', state: source, env });
+  assert.doesNotMatch(core.buildAppHandoverPrompt({ job: appJob }), /仅供裸压缩/);
+  const { handoverGoal, ...legacyJob } = appJob;
+  assert.doesNotMatch(core.buildAppHandoverPrompt({ job: legacyJob }), /仅供裸压缩/);
+  const dispatchedLegacyJob = { ...legacyJob, createIntent: { opRef: appJob.opRef } };
+  assert.ok(core.buildAppHandoverPrompt({ job: dispatchedLegacyJob }).includes(original));
+});
+
+test('Codex restore uses the last metered input before and after a real rollout compaction', async t => {
+  const home = testDirectory(t, 'cs-codex-ledger-');
+  const id = 'codex-ledger-thread';
+  const codex = path.join(home, '.codex');
+  const env = { ...fixtureEnv, USERPROFILE: home, HOME: home, CODEX_HOME: codex, CODEX_THREAD_ID: id };
+  const file = path.join(codex, 'sessions', `rollout-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const append = entry => fs.appendFileSync(file, JSON.stringify(entry) + '\n');
+  const tokens = input_tokens => append({
+    type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens, cached_input_tokens: 5000 } } },
+  });
+  append({ type: 'session_meta', payload: { id, cwd: home } });
+  append({ type: 'event_msg', payload: { type: 'user_message', message: 'PLAIN-INITIAL-REQUEST' } });
+  tokens(173000);
+  const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
+  const keep = '  Keep exact 🤝\r\n\tTrailing spaces  ';
+  await runtime.handleToolCall('compact_switch_compact', { keep, mode: 'arm' });
+  append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
+  append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
+  const restore = () => runtime.handleToolCall('compact_switch_status', { restore: true }).then(res => res.content[0].text);
+  const before = await restore();
+  assert.equal(before.split('\n')[0], '上下文：压前 173,000 tokens');
+  assert.ok(before.includes(`${core.KEEP_MARK}\n${keep}\n\n`));
+  assert.doesNotMatch(before, /PLAIN-INITIAL-REQUEST/);
+  tokens(19000);
+  assert.equal((await restore()).split('\n')[0], '上下文：压前 173,000 → 当前 19,000 tokens');
+});
+
+test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {
+  const home = testDirectory(t, 'cs-app-native-reply-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
+  const config = path.join(home, '.gemini', 'config');
+  const plugin = path.join(config, 'plugins', 'compact-switch');
+  const write = (file, body) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+  };
+  const manifest = buildAppCompactManifest({ pluginRoot: plugin, revision: `${Date.now()}-fixture` });
+  write(core.appCompactManifestPath(plugin), JSON.stringify(manifest));
+  write(manifest.args[0], '');
+  write(path.join(plugin, 'plugin.json'), '{}');
+  write(path.join(config, 'config.json'), JSON.stringify({
+    sidecars: { 'compact-switch/app-auto-compact': { enabled: true } },
+  }));
+  for (const file of ['core.mjs', 'mcp-runtime.mjs']) {
+    write(path.join(plugin, 'src', file), fs.readFileSync(path.join(ROOT, 'src', file)));
+  }
+  const installed = await import(pathToFileURL(path.join(plugin, 'src', 'mcp-runtime.mjs')).href);
+  const runtime = installed.createMcpRuntime(core, { env, argv: [], appTiming: { warmMs: 500, coldMs: 1500, readMs: 5 } });
+  const conversationId = 'native-no-card';
+  const params = { _meta: { 'antigravity.google/conversation_id': conversationId } };
+  const compact = args => runtime.handleToolCall('compact_switch_compact', args, { params }, { clientSupportsMcpUi: true });
+  const keep = 'keep the original ticket';
+  const first = compact({ keep, goal: 'clear this goal' });
+  const job = core.readAppCompactJob({ conversationId, env });
+  const owner = core.createAppCompactOwner();
+  const key = { conversationId, env, ticket: job.ticket, owner };
+  assert.equal(core.claimAppCompactJob(key).status, 'ok');
+  assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+    acceptedAtMs: Date.now(), acceptedInstanceId: owner.instanceId,
+  }) }).status, 'ok');
+  for (const response of [await first, await compact({ keep: 'coalesced request', goal: '' })]) {
+    assert.equal(response.content[0].text, '已排队，请结束本轮回复。');
+    assert.equal(response.structuredContent.appStatus, 'queued');
+    assert.equal(response._meta?.ui, undefined);
+  }
+  const state = loadSessionState(conversationId, env);
+  assert.equal(state.goal, '');
+  assert.equal(state.keep, keep);
+  assert.equal(core.readAppCompactJob({ conversationId, env }).ticket, job.ticket);
 });
 
 test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summaries and RUNNING checkpoints', t => {
@@ -530,7 +664,7 @@ test('the same FutureAide agent gets fresh first-turn state for a different run 
   assert.equal(foreignReads, 0);
 });
 
-test('auto-locks initial user goal on turn 1, pays 0 token on normal turns, and resurrects goal + verbatim keep + role card + board on compaction token drop', () => {
+test('captures a bare fallback goal and restores verbatim keep, role card and board on compaction token drop', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-test-'));
   try {
     const convId = 'conv-test-001';
@@ -614,9 +748,11 @@ test('auto-locks initial user goal on turn 1, pays 0 token on normal turns, and 
     const r3 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续推进' }, env);
     assert.ok(Array.isArray(r3.injectSteps) && r3.injectSteps.length === 1, 'Must inject recovery message on compaction drop');
     const injected = r3.injectSteps[0].systemMessage.systemMessage;
-    assert.match(injected, /完成 V2 改造，绝不能删掉三处保护文件/);
+    assert.equal(injected.split('\n')[0], '上下文：压前 180,000 → 当前 22,000 tokens');
+    assert.doesNotMatch(injected, /完成 V2 改造，绝不能删掉三处保护文件/);
     assert.match(injected, /当前担任 lead，正在收尾模块④/);
     assert.match(injected, /# Lead 角色卡/);
+    assert.doesNotMatch(injected, /入口正文/);
     assert.match(injected, /当前处于第 2 期实现阶段/);
     assert.equal(injected.includes('第二节（不应截入）'), false);
 
@@ -754,7 +890,9 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
       env
     );
     assert.equal(recovery1.injectSteps?.length, 1);
-    assert.match(recovery1.injectSteps[0].systemMessage.systemMessage, /实现反重力自主压缩开关/);
+    const recoveryText = recovery1.injectSteps[0].systemMessage.systemMessage;
+    assert.equal(recoveryText.split('\n')[0], '上下文：压前 395,000 tokens');
+    assert.doesNotMatch(recoveryText, /实现反重力自主压缩开关/);
     assert.match(recovery1.injectSteps[0].systemMessage.systemMessage, /压完第一件事：直接跑双端回归测试/);
 
     const stAfter = loadSessionState(convId, env);
@@ -806,7 +944,7 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
 
     const baseEnv = { USERPROFILE: tmp, HOME: tmp };
     const fromConfig = buildResidentPayload({ role: 'lead', goal: '目标A' }, baseEnv);
-    assert.match(fromConfig.text, /自定义入口文档/);
+    assert.doesNotMatch(fromConfig.text, /自定义入口文档/);
     assert.match(fromConfig.text, /按 config\.json 读到的领队卡/);
 
     const genericDir = path.join(tmp, 'generic-skills');
@@ -833,6 +971,10 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
       COMPACT_SWITCH_ROLE_PATTERN: 'team/{role}/guide.md',
     };
     assert.match(buildResidentPayload({ role: 'scout' }, patEnv).text, /探测4: 唯一 md 文件/);
+    const fallback = buildResidentPayload({ role: 'lead' }, patEnv);
+    assert.match(fallback.text, /通用入口/);
+    assert.equal(fallback.parts[0].ok, false);
+    assert.equal(fallback.parts[1].ok, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1192,8 +1334,25 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
 
     const tools = responses[3].result.tools;
     assert.equal(tools.length, 3);
+    assert.deepEqual(Object.fromEntries(tools.map(({ name, inputSchema }) => [
+      name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
+    ])), {
+      compact_switch_status: { goal: 'string', board: 'string', role: 'string', paused: 'boolean', restore: 'boolean' },
+      compact_switch_compact: {
+        keep: 'string', goal: 'string', board: 'string', role: 'string', mode: 'string', continuePrompt: 'string',
+        title: 'string', model: 'string', cleanupOld: 'string', maxArchived: 'number',
+      },
+      compact_switch_consume_ticket: {
+        action: 'string', ticket: 'string', conversationId: 'string', reportStatus: 'string', detail: 'string', force: 'boolean',
+      },
+    });
     const compactTool = tools.find((t) => t.name === 'compact_switch_compact');
     const ticketTool = tools.find((t) => t.name === 'compact_switch_consume_ticket');
+    assert.deepEqual(compactTool.inputSchema.required, ['keep']);
+    assert.deepEqual(compactTool.inputSchema.properties.mode.enum, ['compact', 'arm', 'handover', 'inject_now']);
+    assert.deepEqual(compactTool.inputSchema.properties.cleanupOld.enum, ['archive', 'delete', 'keep']);
+    assert.deepEqual(ticketTool.inputSchema.required, ['action', 'ticket']);
+    assert.deepEqual(ticketTool.inputSchema.properties.action.enum, ['poll_and_consume', 'report']);
     assert.deepEqual(compactTool._meta.ui, {
       resourceUri: 'ui://compact-switch/compact-card.html',
       visibility: ['model', 'app'],
@@ -1203,7 +1362,9 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     const compactCallRes = responses[4].result;
     assert.match(compactCallRes.content[0].text, /暂不可用/);
     assert.match(compactCallRes.content[0].text, /继续.*稍后/);
-    assert.equal(compactCallRes._meta.ui.resourceUri, listedRes[0].uri);
+    assert.equal(compactCallRes._meta?.ui, undefined);
+    assert.equal(compactCallRes.structuredContent.cardAction, 'app_auto_compact');
+    assert.match(compactTool.description, /输入 \/compact.*回车/);
     const stateEnv = { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
     const armed = loadSessionState(convId, stateEnv);
     assert.ok(armed.pendingContinuePrompt);
@@ -1220,6 +1381,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     } });
     await waitCount(7);
     assert.equal(responses[5].result.structuredContent.status, 'recorded');
+    assert.equal(responses[6].result._meta.ui.resourceUri, listedRes[0].uri);
     const sc = responses[6].result.structuredContent;
     assert.equal(sc.mode, 'handover');
     assert.equal(sc.cardAction, 'auto_handover_new');
@@ -1402,9 +1564,10 @@ test('performProactiveHandover inherits transcript.model, derives <baseName> <se
     // Case 2: Internal model accepted directly -> uses `gemini-4-carbon-high` on first shot
     rejectInternalModel = false;
     requests.length = 0;
+    const autoGoal = '源会话首条请求';
     const res2 = await performProactiveHandover({
       conversationId: 'orig-conv-2',
-      state,
+      state: { ...state, goal: undefined, autoGoal },
       transcript,
       env,
     });
@@ -1412,6 +1575,10 @@ test('performProactiveHandover inherits transcript.model, derives <baseName> <se
     const createCalls2 = requests.filter((r) => r.url.endsWith('/CreateConversation'));
     assert.equal(createCalls2.length, 1);
     assert.equal(createCalls2[0].body.model, 'gemini-4-carbon-high');
+    const autoInheritedState = loadSessionState(res2.newConversationId, env);
+    assert.equal(autoInheritedState.goal, undefined);
+    assert.equal(autoInheritedState.autoGoal, autoGoal);
+    assert.doesNotMatch(JSON.stringify(createCalls2[0].body), /源会话首条请求/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -2174,6 +2341,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
           name: 'compact_switch_compact',
           arguments: {
             board: boardPath,
+            goal: '请对 compact-switch 做全量边界审查',
             keep: '审查已完成第 1 轮，下一步复核 TOML 幂等更新。',
           },
         },
@@ -2406,7 +2574,9 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     fs.writeFileSync(path.join(codexDir, 'config.toml'), initialToml, 'utf8');
     const sharedSkillDir = path.join(homeDir, '.agents', 'skills', 'compact-switch');
     fs.mkdirSync(sharedSkillDir, { recursive: true });
-    fs.writeFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'old version');
+    const sharedSkill = path.join(sharedSkillDir, 'SKILL.md');
+    const sharedSentinel = Buffer.from('shared skill stays unchanged\r\n');
+    fs.writeFileSync(sharedSkill, sharedSentinel);
 
     const inst1 = installAntigravityCompactSwitch({
       homeDir,
@@ -2416,7 +2586,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     assert.equal(inst1.agyCmdRepaired, true);
     assert.equal(inst1.codexMounted, true);
     assert.equal(fs.existsSync(path.join(inst1.targetRoot, 'src', 'mcp-runtime.mjs')), true);
-    assert.match(fs.readFileSync(path.join(sharedSkillDir, 'SKILL.md'), 'utf8'), /v1\.4\.0/);
+    assert.deepEqual(fs.readFileSync(sharedSkill), sharedSentinel);
 
     // Verify agy.cmd is repaired to pure ASCII `%LOCALAPPDATA%\agy\bin\agy.exe`
     const fixedAgyBytes = fs.readFileSync(path.join(binDir, 'agy.cmd'));
@@ -2453,7 +2623,11 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     assert.match(appendedToml, /\[mcp_servers\.compact-switch\]\ncommand = "node"\nargs = \["\/opt\/cs\/mcp-server\.mjs", "--host", "codex"\]/);
 
     // Verify ~/.codex/skills/compact-switch/SKILL.md synced & ~/.agents/mcp.json NEVER created
-    assert.equal(fs.existsSync(path.join(codexDir, 'skills', 'compact-switch', 'SKILL.md')), true);
+    assert.deepEqual(
+      fs.readFileSync(path.join(codexDir, 'skills', 'compact-switch', 'SKILL.md')),
+      fs.readFileSync(path.join(ROOT, 'skills', 'compact-switch', 'SKILL.md'))
+    );
+    assert.deepEqual(fs.readFileSync(sharedSkill), sharedSentinel);
     assert.equal(fs.existsSync(path.join(homeDir, '.agents', 'mcp.json')), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
