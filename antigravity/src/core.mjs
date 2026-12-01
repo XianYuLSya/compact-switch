@@ -2,7 +2,7 @@
 // Protects Antigravity App/CLI and Codex CLI/App conversations against goal-dropping / amnesia during compaction,
 // reads real context tokens from Antigravity `transcript.jsonl` or Codex `rollout-*.jsonl`,
 // manages single-use anti-replay auto-compact tickets, and supports same-model proactive handover.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -484,7 +484,12 @@ function appJobPaths(conversationId, env) {
   };
 }
 
-function processIsAlive(pid) {
+function validAppPid(pid) {
+  return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
+
+export function appCompactPidIsAlive(pid) {
+  if (!validAppPid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -492,6 +497,95 @@ function processIsAlive(pid) {
     // Failure to establish identity or liveness is not evidence of exit.
     return err.code !== 'ESRCH';
   }
+}
+
+const pidQueryOptions = { encoding: 'utf8', windowsHide: true, timeout: 4000 };
+// An installed MCP may reload this module while the process stays the same.
+const processIdentityKey = Symbol.for('compact-switch.app-compact-process-identity');
+
+function readAppProcessIdentity(pid) {
+  if (!validAppPid(pid)) return undefined;
+  try {
+    if (process.platform === 'win32') {
+      const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+      const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        `try { [System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToFileTimeUtc() } catch {}`], {
+        ...pidQueryOptions, env: { SystemRoot: systemRoot, WINDIR: systemRoot },
+      });
+      const ticks = result.stdout?.trim();
+      if (result.status === 0 && /^\d+$/.test(ticks || '')) {
+        return { generation: `win:${ticks}`, startedAtMs: Number((BigInt(ticks) - 116444736000000000n) / 10000n) };
+      }
+      return undefined;
+    }
+    if (process.platform === 'linux') {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (!/^\d+$/.test(started || '') || !boot) return undefined;
+      const bootTime = Number(/^btime (\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'))?.[1]);
+      // Linux /proc starttime is in USER_HZ units (100 ticks per second on supported architectures).
+      return { generation: `linux:${boot}:${started}`, startedAtMs: bootTime * 1000 + Number(started) * 10 };
+    }
+    const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'ucomm='], {
+      ...pidQueryOptions, env: { LC_ALL: 'C', TZ: 'UTC0' },
+    });
+    const row = result.stdout?.trim();
+    const startedAtMs = Date.parse(`${row?.slice(0, 24)} GMT`);
+    if (result.status === 0 && Number.isFinite(startedAtMs)) return { generation: `ps:${row}`, startedAtMs };
+  } catch {
+    // A missing process and a denied process query are distinguished by kill(0).
+  }
+  return undefined;
+}
+
+function appProcessIdentity(pid) {
+  if (pid === process.pid) return process[processIdentityKey] ??= readAppProcessIdentity(pid);
+  return readAppProcessIdentity(pid);
+}
+
+export function createAppCompactOwner() {
+  const generation = appProcessIdentity(process.pid)?.generation;
+  if (!generation) throw new Error('Unable to establish App executor process identity');
+  return { pid: process.pid, instanceId: crypto.randomUUID(), generation };
+}
+
+// undefined means the running process is not identifiable. Do not steal from
+// it or acknowledge a request on its behalf until its identity can be checked.
+export function appCompactOwnerIsCurrent(owner, recordedAtMs) {
+  if (!appCompactPidIsAlive(owner?.pid)) return false;
+  const identity = appProcessIdentity(owner.pid);
+  if (!identity) return undefined;
+  if (owner.generation) return owner.generation === identity.generation;
+  // Old tickets lack a generation. A process born after the recorded claim
+  // cannot own it. Linux and portable ps wall clocks are truncated to seconds.
+  if (Number.isFinite(recordedAtMs) && identity.startedAtMs > recordedAtMs) return false;
+  return undefined;
+}
+
+export function appCompactLockMember() {
+  const generation = process[processIdentityKey]?.generation;
+  return `${process.pid}-${crypto.randomUUID()}${generation ? `-${appProcessGenerationHash(generation)}` : ''}`;
+}
+
+function appProcessGenerationHash(generation) {
+  return crypto.createHash('sha256').update(generation).digest('hex').slice(0, 16);
+}
+
+export function staleAppCompactLockMember(file, checkGeneration) {
+  const member = /^(\d+)-[0-9a-f-]{36}(?:-([0-9a-f]{16}))?$/.exec(path.basename(file));
+  const pid = Number(member?.[1]);
+  if (!validAppPid(pid)) return false;
+  if (!appCompactPidIsAlive(pid)) return true;
+  if (!checkGeneration) return false;
+  const identity = appProcessIdentity(pid);
+  if (!identity) return false;
+  if (member[2]) return member[2] !== appProcessGenerationHash(identity.generation);
+  // A live PID normally means a short wait. Use PID generation evidence only
+  // for the lock we actually collided with, including directories from v1.
+  const metadata = fs.statSync(file, { throwIfNoEntry: false });
+  return metadata && identity.startedAtMs > metadata.mtimeMs;
 }
 
 function removeAppLock(dir, member) {
@@ -506,9 +600,10 @@ function removeAppLock(dir, member) {
 function withAppJobLock(paths, env, run) {
   fs.mkdirSync(paths.locks, { recursive: true });
   const candidate = fs.mkdtempSync(path.join(paths.locks, '.candidate-'));
-  const member = `${process.pid}-${crypto.randomUUID()}`;
+  const member = appCompactLockMember();
   const deadline = Date.now() + lockConfig(env).timeout;
   let acquired = false;
+  let checkedMember;
   try {
     fs.writeFileSync(path.join(candidate, member), '');
     for (;;) {
@@ -528,8 +623,9 @@ function withAppJobLock(paths, env, run) {
         }
         if (members?.length === 0) removeAppLock(paths.lock);
         if (members?.length === 1) {
-          const pid = Number(/^(\d+)-[0-9a-f-]{36}$/.exec(members[0])?.[1]);
-          if (Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff && !processIsAlive(pid)) {
+          const stale = staleAppCompactLockMember(path.join(paths.lock, members[0]), checkedMember !== members[0]);
+          checkedMember = members[0];
+          if (stale) {
             // Remove only this generation's unique member. rmdir cannot remove
             // a replacement generation published by another contender.
             removeAppLock(paths.lock, members[0]);
@@ -598,11 +694,12 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
 }
 
 function sameAppJobOwner(a, b) {
-  return Boolean(a && b && a.pid === b.pid && a.instanceId === b.instanceId);
+  return Boolean(a && b && a.pid === b.pid && a.instanceId === b.instanceId && a.generation === b.generation);
 }
 
 function isLocalAppJobOwner(owner) {
-  return owner?.pid === process.pid && typeof owner.instanceId === 'string' && Boolean(owner.instanceId);
+  return owner?.pid === process.pid && typeof owner.instanceId === 'string' && Boolean(owner.instanceId) &&
+    (!owner.generation || owner.generation === appProcessIdentity(process.pid)?.generation);
 }
 
 function withCurrentAppJob({ conversationId, ticket, env }, run) {
@@ -620,10 +717,10 @@ export function claimAppCompactJob({ conversationId, ticket, owner, env = proces
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
     if (job.finishedAtMs !== undefined) return { status: 'finished', job };
     if (sameAppJobOwner(job.owner, owner)) return { status: 'ok', job };
-    if (job.owner && processIsAlive(job.owner.pid)) return { status: 'busy', job };
+    if (job.owner && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) !== false) return { status: 'busy', job };
     const next = {
       ...job,
-      owner: { pid: owner.pid, instanceId: owner.instanceId },
+      owner: { pid: owner.pid, instanceId: owner.instanceId, ...(owner.generation ? { generation: owner.generation } : {}) },
       claimedAtMs: nowMs,
       updatedAtMs: nowMs,
     };
@@ -662,6 +759,39 @@ export function runAppCompactJobEffect({ conversationId, ticket, owner, run, env
   return withCurrentAppJob({ conversationId, ticket, env }, job => {
     const status = appJobWriteStatus(job, owner);
     return status === 'ok' ? { status, value: run(job) } : { status };
+  });
+}
+
+function recordAppCompactStop(payload, env, nowMs) {
+  const { conversationId, transcriptPath, fullyIdle, terminationReason } = payload;
+  if (!isAppConversationId(conversationId) || fullyIdle !== true ||
+    !['ERROR', 'USER_CANCELED'].includes(terminationReason) || isManagedSingleTurnCli(env)) return;
+  const text = appPromptText(payload.lastUserInput);
+  if (!/^【压缩开关 · 自动续跑】 ref=[0-9a-f]{32}。/.test(text)) return;
+  const job = readAppCompactJob({ conversationId, env });
+  if (!job || job.finishedAtMs !== undefined) return;
+  const kind = ['resume', 'source_model_unavailable'].find(purpose =>
+    appCompactResumeText({ opRef: job.opRef, purpose }) === text);
+  if (!kind || typeof transcriptPath !== 'string') return;
+  const wake = kind === 'source_model_unavailable';
+  const requestedPath = transcriptPath.startsWith('~/') ? path.join(resolveHomeDir(env), transcriptPath.slice(2)) : transcriptPath;
+  const paths = appJobPaths(conversationId, env);
+  withCurrentAppJob({ conversationId, ticket: job.ticket, env }, (current, save) => {
+    if (current.finishedAtMs !== undefined) return;
+    const watermark = wake ? (current.sourceWakeAttempt?.firstWatermark ?? current.createIntent?.wake?.sentAfter) :
+      current.resumeAttempt?.firstWatermark;
+    if (!Number.isSafeInteger(watermark)) return;
+    const native = readAppCompactTranscript({ conversationId, env });
+    if (!native.complete || path.relative(native.path, requestedPath) !== '') return;
+    const input = native.lastExplicitInput;
+    if (input?.text !== text || input.stepIndex <= watermark) return;
+    const field = wake ? 'sourceWakeStop' : 'resumeStop';
+    const outcome = terminationReason === 'USER_CANCELED' ? 'cancelled' : 'failed';
+    if (current[field]?.stepIndex === input.stepIndex &&
+      (current[field].outcome === outcome || current[field].outcome === 'cancelled')) return;
+    save({ ...current, [field]: { stepIndex: input.stepIndex, outcome }, updatedAtMs: nowMs });
+    // Wake only this ticket. Ordinary journal writes do not wake the worker.
+    writeJsonAtomically(paths.current, { conversationId, ticket: current.ticket });
   });
 }
 
@@ -1257,6 +1387,7 @@ function inspectAntigravityTranscript(candidates, native) {
       nativeSteps.set(stepIndex, {
         stepIndex, type: typeStr, status, source, timestampMs: stepTs, hasToolCalls,
         ...(explicit ? { text: appPromptText(entry.content) } : {}),
+        ...(source === 'MODEL' && typeof entry.model === 'string' ? { model: entry.model } : {}),
       });
     }
 
@@ -2321,6 +2452,11 @@ export function consumePendingCompactTicket({
   * - Injects at 0 token cost on ordinary turns, and 100% resurrects immediately after compaction!
   */
 export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
+  const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
+  if (rawHookEvent === 'Stop') {
+    recordAppCompactStop(payload, env, nowMs);
+    return {};
+  }
   const transcriptPath = payload.transcriptPath || payload.transcript_path;
   const pathId = typeof transcriptPath === 'string'
     ? transcriptPath.match(/(?:^|[\\/])brain[\\/]([^\\/]+)[\\/]/i)?.[1]
@@ -2404,7 +2540,6 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   // SessionStart (and any non-PreInvocation lifecycle event) cannot inject `injectSteps` into a model turn!
   // Never advance compaction watermarks or consume `pendingContinuePrompt` outside PreInvocation, otherwise
   // SessionStart on `agy --conversation` resume or App reload steals the one-shot post-CHECKPOINT recovery!
-  const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
   if (rawHookEvent && !/^pre[_-]?invocation$/i.test(rawHookEvent)) {
     if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
     return {};
@@ -2748,25 +2883,29 @@ export function appCompactResumeText({ opRef, purpose = 'resume' }) {
   throw new TypeError('Invalid App compact resume purpose');
 }
 
-async function sendAppCascadeMessage({ conversationId, ticket, owner, env }, itemsForJob) {
+async function sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite }, itemsForJob) {
   const result = runAppCompactJobEffect({
     conversationId, ticket, owner, env,
-    run: job => postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
-      cascadeId: job.conversationId,
-      items: itemsForJob(job),
-    }, env, true),
+    run: job => {
+      if (typeof authorizeWrite !== 'function' || authorizeWrite() !== true) return undefined;
+      return postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
+        cascadeId: job.conversationId,
+        items: itemsForJob(job),
+      }, env, true);
+    },
   });
-  return result.status === 'ok' ? { status: 'ok', response: await result.value } : result;
+  if (result.status !== 'ok') return result;
+  return result.value ? { status: 'ok', response: await result.value } : { status: 'write_unauthorized' };
 }
 
-export function sendAppCompact({ conversationId, ticket, owner, env = process.env }) {
-  return sendAppCascadeMessage({ conversationId, ticket, owner, env }, () => [
+export function sendAppCompact({ conversationId, ticket, owner, authorizeWrite, env = process.env }) {
+  return sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite }, () => [
     { item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } },
   ]);
 }
 
-export function sendAppCompactResume({ conversationId, ticket, owner, purpose = 'resume', env = process.env }) {
-  return sendAppCascadeMessage({ conversationId, ticket, owner, env }, job => [
+export function sendAppCompactResume({ conversationId, ticket, owner, authorizeWrite, purpose = 'resume', env = process.env }) {
+  return sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite }, job => [
     { text: appCompactResumeText({ opRef: job.opRef, purpose }) },
   ]);
 }

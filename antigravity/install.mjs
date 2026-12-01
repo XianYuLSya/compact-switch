@@ -234,6 +234,7 @@ export function installAntigravityAppPlugin({
     'compact-switch-guard': {
       SessionStart: [{ type: 'command', command: `${hookCmd} --event SessionStart`, timeout: 5 }],
       PreInvocation: [{ type: 'command', command: `${hookCmd} --event PreInvocation`, timeout: 5 }],
+      Stop: [{ type: 'command', command: `${hookCmd} --event Stop`, timeout: 5 }],
     },
   };
   fs.writeFileSync(path.join(targetRoot, 'hooks.json'), JSON.stringify(hooksJson, null, 2) + '\n', 'utf8');

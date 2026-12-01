@@ -2233,7 +2233,8 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     codexMcp.kill();
     await codexExited;
 
-    // 2) Verify Antigravity CLI (`agy`) auto-compact via `runCliAutoCompact` against `~/.gemini/antigravity-cli/brain/...`
+    // 2) Verify Antigravity CLI (`agy`) schedules its daemon through the actual
+    // MCP transport, with a native conversation ID and no UI capability.
     const agyConvId = 'agy-cli-conv-77';
     const agyLogDir = path.join(
       tmp,
@@ -2252,6 +2253,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
       LOCALAPPDATA: localAppData,
       COMPACT_SWITCH_AGY_EXE: mockAgyBin,
       COMPACT_SWITCH_CLI_POLL_MS: '50',
+      COMPACT_SWITCH_CLI_MAX_POLLS: '80',
     };
     fs.writeFileSync(
       agyTranscriptPath,
@@ -2265,39 +2267,32 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
       }) + '\n',
       'utf8'
     );
-    const agyState = loadSessionState(agyConvId, agyEnv, 'antigravity');
-    agyState.keep = 'agy CLI 终端角色自压测试';
-    const agyTicket = armPendingCompactTicket({
-      host: 'antigravity',
-      state: agyState,
-      transcript: inspectTranscript(agyConvId, undefined, agyEnv),
+    const agyMcp = spawn(process.execPath, [serverPath], {
+      cwd: projectCwd, env: { ...fixtureEnv, ...agyEnv, ANTIGRAVITY_CONVERSATION_ID: agyConvId },
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
-    saveSessionState(agyConvId, agyState, agyEnv, 'antigravity');
-
-    const daemonPromise = runCliAutoCompact({
-      host: 'antigravity',
-      id: agyConvId,
-      ticket: agyTicket.ticket,
-      cwd: projectCwd,
-      env: agyEnv,
+    servers.push(agyMcp);
+    const agyReplies = readline.createInterface({ input: agyMcp.stdout });
+    const agyRequest = async (id, method, params) => {
+      const reply = once(agyReplies, 'line', { signal: AbortSignal.timeout(4000) });
+      agyMcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      return JSON.parse((await reply)[0]).result;
+    };
+    await agyRequest(1, 'initialize', { capabilities: {} });
+    const agyCompact = await agyRequest(2, 'tools/call', {
+      name: 'compact_switch_compact',
+      _meta: { 'antigravity.google/conversation_id': agyConvId },
+      arguments: { keep: 'agy CLI 终端角色自压测试' },
     });
-    setTimeout(() => {
-      fs.appendFileSync(
-        agyTranscriptPath,
-        JSON.stringify({
-          step_index: 4,
-          source: 'MODEL',
-          type: 'PLANNER_RESPONSE',
-          status: 'DONE',
-          created_at: new Date().toISOString(),
-          content: '收尾完成。',
-        }) + '\n',
-        'utf8'
-      );
-    }, 90);
-
-    const agyDaemonRes = await daemonPromise;
-    assert.equal(agyDaemonRes.ok, true);
+    fs.appendFileSync(agyTranscriptPath, JSON.stringify({
+      step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+      created_at: new Date().toISOString(), content: '收尾完成。',
+    }) + '\n', 'utf8');
+    assert.equal(agyCompact.structuredContent.conversationId, agyConvId);
+    assert.equal(agyCompact.structuredContent.cliDaemonSpawned, true);
+    assert.equal(core.readAppCompactJob({ conversationId: agyConvId, env: agyEnv }), undefined);
+    const agyDeadline = Date.now() + 5000;
+    while (!fs.existsSync(agyCaptureFile) && Date.now() < agyDeadline) await new Promise(resolve => setTimeout(resolve, 20));
     const agyArgs = JSON.parse(fs.readFileSync(agyCaptureFile, 'utf8'));
     assert.equal(agyArgs[0], '--conversation');
     assert.equal(agyArgs[1], agyConvId);
@@ -2309,7 +2304,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     const agyReplayRes = await runCliAutoCompact({
       host: 'antigravity',
       id: agyConvId,
-      ticket: agyTicket.ticket,
+      ticket: agyCompact.structuredContent.ticket,
       cwd: projectCwd,
       env: agyEnv,
     });

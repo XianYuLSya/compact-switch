@@ -13,6 +13,13 @@
         "command": "node hooks/hook-runner.mjs --event PreInvocation",
         "timeout": 5
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node hooks/hook-runner.mjs --event Stop",
+        "timeout": 5
+      }
     ]
   }
 }

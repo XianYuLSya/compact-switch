@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { appCompactLockMember, appCompactOwnerIsCurrent, appCompactPidIsAlive, staleAppCompactLockMember } from './core.mjs';
 
 export const COMPACT_CARD_URI = 'ui://compact-switch/compact-card.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -18,16 +19,6 @@ export function readAppCompactJson(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return undefined;
-  }
-}
-
-export function appCompactPidIsAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code !== 'ESRCH';
   }
 }
 
@@ -78,10 +69,11 @@ export function withAppCompactLock(directory, name, run) {
   fs.mkdirSync(locks, { recursive: true });
   const lock = path.join(locks, name);
   const candidate = fs.mkdtempSync(path.join(locks, 'lock-'));
-  const member = `${process.pid}-${randomUUID()}`;
+  const member = appCompactLockMember();
   const deadline = Date.now() + 500;
   const wait = new Int32Array(new SharedArrayBuffer(4));
   let own = candidate;
+  let checkedMember;
   const release = (dir, entry) => {
     if (entry) fs.rmSync(path.join(dir, entry), { force: true });
     try { fs.rmdirSync(dir); } catch (err) {
@@ -102,8 +94,9 @@ export function withAppCompactLock(directory, name, run) {
         }
         if (members?.length === 0) release(lock);
         if (members?.length === 1) {
-          const pid = Number(/^(\d+)-[0-9a-f-]{36}$/.exec(members[0])?.[1]);
-          if (Number.isInteger(pid) && !appCompactPidIsAlive(pid)) release(lock, members[0]);
+          const stale = staleAppCompactLockMember(path.join(lock, members[0]), checkedMember !== members[0]);
+          checkedMember = members[0];
+          if (stale) release(lock, members[0]);
         }
         if (Date.now() >= deadline) throw new Error('App compact coordination busy');
         Atomics.wait(wait, 0, 0, 5);
@@ -147,6 +140,10 @@ const appReasonLabel = {
   waiting_for_resume_input: '正在查证续跑消息',
   waiting_for_new_turn: '续跑消息已落盘，正在查证新一轮',
   resume_delivery_unconfirmed: '正在核对续跑投递结果',
+  resume_delivery_unresolved: '宿主未确认续跑投递，正在复查，尚不能安全重发或换窗',
+  resume_turn_unresolved: '续跑已写入源会话，宿主未确认回合终态，正在复查',
+  source_resume_unconfirmed: '正在复查源会话的续跑终态',
+  source_wake_turn_failed: '原会话已收到续跑消息，宿主报告回合失败',
   waiting_for_handover: '正在查证换新结果',
   user_intervened: '用户已接手',
   turn_aborted: '原回合已取消',
@@ -155,7 +152,12 @@ const appReasonLabel = {
   resumed_in_place: '已确认原会话起新一轮',
   resumed_in_new_conversation: '已确认新会话接续',
   handover_unavailable: '自动换新模块暂不可用',
-  source_model_unavailable: '源模型暂不可用',
+  source_model_unavailable: '宿主无法用原模型创建新会话',
+  source_project_unavailable: '宿主无法在原项目创建新会话',
+  source_project_unconfirmed: '正在查证新会话能否留在原项目',
+  source_model_unconfirmed: '宿主未提供可用的原模型标识',
+  source_model_changed: '源会话模型已变化，无法确认同模创建',
+  write_unauthorized: '当前状态不允许执行自动写入',
 };
 
 const cardResource = {
@@ -350,19 +352,28 @@ export function createMcpRuntime(core, {
     const start = Date.now();
     const deadline = start + appTiming.coldMs;
     const host = readAppCompactHost(directory);
-    const warmUntil = Math.min(deadline, start + (appCompactPidIsAlive(host?.pid) ? appTiming.warmMs : 0));
+    const warmUntil = Math.min(deadline, start + (host?.generation && appCompactPidIsAlive(host.pid) ? appTiming.warmMs : 0));
     let consideredRevival = false;
+    let staleOwner;
+    const currentOwner = (job) => {
+      const owner = job.owner;
+      if (!owner?.generation || owner.instanceId !== job.acceptedInstanceId || owner.instanceId === staleOwner) return false;
+      const verified = appCompactOwnerIsCurrent(owner);
+      if (verified === false) staleOwner = owner.instanceId;
+      return verified === true;
+    };
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
       if (job.reason === 'permission_denied') return { reason: job.reason };
-      if (job.acceptedAtMs !== undefined && job.acceptedInstanceId === job.owner?.instanceId &&
-        (job.phase === 'completed' || (job.finishedAtMs === undefined && appCompactPidIsAlive(job.owner?.pid)))) {
-        return {};
-      }
-      if (job.finishedAtMs !== undefined) return { reason: job.reason || job.phase };
+      if (job.phase === 'completed') return {};
       const currentAccess = appCompactAccess(core, env, pluginRoot);
       if (currentAccess.reason) return { reason: currentAccess.reason };
+      if (job.acceptedAtMs !== undefined && job.finishedAtMs === undefined && currentOwner(job)) {
+        const latest = core.readAppCompactJob(key);
+        if (latest?.acceptedInstanceId === job.acceptedInstanceId && latest.finishedAtMs === undefined) return {};
+      }
+      if (job.finishedAtMs !== undefined) return { reason: job.reason || job.phase };
       const now = Date.now();
       if (now >= deadline) break;
       if (!consideredRevival && now >= warmUntil) {
@@ -370,8 +381,7 @@ export function createMcpRuntime(core, {
         withAppCompactLock(directory, 'manifest', () => {
           const latest = core.readAppCompactJob(key);
           if (!latest || latest.reason === 'permission_denied' || latest.finishedAtMs !== undefined ||
-            (latest.acceptedAtMs !== undefined && latest.acceptedInstanceId === latest.owner?.instanceId &&
-              appCompactPidIsAlive(latest.owner?.pid))) return;
+            (latest.acceptedAtMs !== undefined && currentOwner(latest))) return;
           const current = appCompactAccess(core, env, pluginRoot);
           if (current.reason || current.revision !== access.revision) return;
           const last = Number(/^(\d+)-/.exec(current.revision)?.[1]);
@@ -456,7 +466,9 @@ export function createMcpRuntime(core, {
       handover: '等待换新接续', completed: '已接续', cancelled: '已停止', source_wake: '等待原会话继续',
     }[job?.phase];
     const reason = access.reason || job?.reason;
-    const status = reason && (appReasonLabel[reason] || reason);
+    const fallback = job?.createIntent?.stage === 'model_unavailable' ? job.createIntent.reason : undefined;
+    const status = [...new Set([reason === 'source_model_unavailable' && fallback ? fallback : reason, fallback])]
+      .filter(Boolean).map(code => appReasonLabel[code] || code).join(' · ');
     const next = job?.phase === 'pending' && reason ? ` · ${unavailable}` : '';
     return `- App 自动压缩：${support}${phase ? ` · ${phase}` : ''}${status ? ` · ${status}` : ''}${next}` +
       (job?.newConversationId ? ` · 接续会话 ${job.newConversationId}` : '');
@@ -676,7 +688,7 @@ export function createMcpRuntime(core, {
     const nativeId = appNativeId(msg);
     const singleTurnCli = isManagedSingleTurnCli(env);
     const app = clientSupportsMcpUi && !singleTurnCli;
-    const appHost = !singleTurnCli && (Boolean(nativeId) || (app && defaultHost === 'antigravity'));
+    const appHost = app && (Boolean(nativeId) || defaultHost === 'antigravity');
     if (appHost && name === 'compact_switch_compact' && (!args.mode || args.mode === 'compact')) {
       return requestAppCompact(nativeId, args);
     }
