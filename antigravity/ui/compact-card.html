@@ -486,9 +486,15 @@ container holding the app. Specify either width or maxWidth, and either height o
     const data = { ...event?.structuredContent };
     data.mode ||= input.mode || 'compact';
     data.keepChars ??= [...String(input.keep || '')].length;
-    const manual = data.cardAction === 'manual_compact_copy' ||
-      (data.host === 'antigravity' && data.mode === 'compact' && data.cardAction !== 'auto_slash_compact');
-    if (manual) {
+    if (data.cardAction === 'app_auto_compact') {
+      generation += 1;
+      if (data.appStatus === 'queued') {
+        render('success', '已排队，请结束本轮回复。');
+      } else {
+        render('warning', '自动压缩暂不可用', '先别结束本轮，继续干活，稍后再调');
+      }
+    } else if (data.cardAction === 'manual_compact_copy' ||
+      (!data.cardAction && data.host === 'antigravity' && data.mode === 'compact')) {
       generation += 1;
       manualCompact(data);
     } else if (data.cardAction === 'auto_handover_new' || data.cardAction === 'auto_slash_compact') {
