@@ -1158,6 +1158,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
       method: 'tools/call',
       params: {
         name: 'compact_switch_compact',
+        _meta: { 'antigravity.google/conversation_id': convId },
         arguments: {
           role: 'lead',
           goal: '绝不丢目标',
@@ -1214,7 +1215,8 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
       arguments: { action: 'report', ticket: '', reportStatus: 'copied_slash_compact', conversationId: convId },
     } });
     sendLine({ jsonrpc: '2.0', id: 51, method: 'tools/call', params: {
-      name: 'compact_switch_compact', arguments: { mode: 'handover', keep: '第一件事：核对测试结果' },
+      name: 'compact_switch_compact', _meta: { 'antigravity.google/conversation_id': convId },
+      arguments: { mode: 'handover', keep: '第一件事：核对测试结果' },
     } });
     await waitCount(7);
     assert.equal(responses[5].result.structuredContent.status, 'recorded');
@@ -2749,7 +2751,8 @@ test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced o
       log,
       planner: (ix, tokens) => emit(log, { step_index: ix, type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: tokens }),
       row: (ix, type, extras = {}) => emit(log, { step_index: ix, type, ...extras }),
-      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' }, undefined, { clientSupportsMcpUi: true }),
+      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' },
+        { params: { _meta: { 'antigravity.google/conversation_id': id } } }, { clientSupportsMcpUi: true }),
       hook: runHook,
       state: () => loadSessionState(id, env),
     };
@@ -2830,7 +2833,8 @@ test('delayed smaller-index CHECKPOINT never double-injects, and any completed n
       log,
       planner: (ix, tokens) => emit(log, { step_index: ix, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Work complete', ...(tokens !== undefined ? { input_tokens: tokens } : {}) }),
       row: (ix, type, extras = {}) => emit(log, { step_index: ix, type, ...extras }),
-      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' }, undefined, { clientSupportsMcpUi: true }),
+      arm: () => rt.handleToolCall('compact_switch_compact', { keep: 'KEEP', continuePrompt: 'NEXT-STEP' },
+        { params: { _meta: { 'antigravity.google/conversation_id': id } } }, { clientSupportsMcpUi: true }),
       hook,
       state: () => loadSessionState(id, env),
     };
