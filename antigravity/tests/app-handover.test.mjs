@@ -568,6 +568,102 @@ test('unresolved legacy creation crosses restart without creating a target or wa
   assert.deepEqual(f.writes(), []);
 });
 
+test('a uniquely rediscovered archived legacy target is recorded without dispatching or binding', async t => {
+  const f = await fixture(t);
+  writeLegacyJob(f);
+  const target = f.addTarget({ projectId, tags: [f.readJob().createIntent.tag] });
+  target.annotations.archived = true;
+
+  assert.deepEqual(await f.run(), { status: 'superseded', reason: 'target_archived' });
+  const recovered = f.readJob();
+  assert.equal(recovered.verifiedLegacyTargetId, targetId);
+  assert.equal(recovered.settledTargetId, targetId);
+  assert.ok(recovered.targetExecutionSettledAtMs >= f.job.createdAtMs);
+  assert.equal(recovered.newConversationId, undefined);
+  assert.equal(recovered.createIntent.responseId, undefined);
+  assert.deepEqual(f.writes(), []);
+});
+
+test('two archived tagged targets cannot settle a legacy ticket by discovery', async t => {
+  const f = await fixture(t);
+  writeLegacyJob(f);
+  for (const id of [targetId, 'duplicate']) {
+    f.addTarget({ projectId, tags: [f.readJob().createIntent.tag] }, id).annotations.archived = true;
+  }
+  assert.equal((await f.run()).reason, 'legacy_target_ambiguous');
+  assert.equal(f.readJob().verifiedLegacyTargetId, undefined);
+  assert.equal(f.readJob().targetExecutionSettledAtMs, undefined);
+  assert.ok(!f.visits.some(({ body }) => [targetId, 'duplicate'].includes(body.conversationId)));
+  assert.deepEqual(f.writes(), []);
+});
+
+test('passive verification releases a finished legacy ticket from a complete unique scan', async t => {
+  const f = await fixture(t);
+  writeLegacyJob(f, { scan: { complete: true, pageTokens: [], candidateIds: [targetId] } }, {
+    finishedAtMs: f.timing.nowMs(), reason: 'target_archived',
+  });
+  const target = f.addTarget({ projectId, tags: [f.readJob().createIntent.tag] });
+  target.annotations.archived = true;
+  const issue = () => core.issueAppCompactJob({ conversationId: sourceId, state: { keep: 'independent work' }, env: f.env });
+  assert.equal(issue().issueBlockedReason, 'prior_target_unresolved');
+
+  const result = await readAppCompactTargetResolution({ job: f.readJob(), env: f.env });
+  assert.deepEqual(result, { status: 'settled', reason: 'target_archived', newConversationId: targetId });
+  assert.equal(core.markAppCompactTargetSettled({ ...f.key, targetId: result.newConversationId }).status, 'ok');
+  assert.equal(f.readJob().reason, 'target_archived');
+  assert.equal(f.readJob().settledTargetId, targetId);
+  assert.notEqual(issue().ticket, f.job.ticket);
+  assert.equal((await f.run()).status, 'superseded');
+  assert.deepEqual(f.writes(), []);
+});
+
+test('passive legacy verification rejects ambiguous scans and a mismatched authoritative identity', async t => {
+  const cases = [
+    { reason: 'target_unknown', scan: { complete: false, candidateIds: [targetId], nextPageToken: 'next' } },
+    { reason: 'target_unknown', scan: { complete: true, pageTokens: [], candidateIds: [targetId, 'duplicate'] } },
+    { reason: 'target_unknown', scan: { complete: true, pageTokens: [] } },
+    { reason: 'target_unconfirmed', overwrite: { id: 'unrelated' } },
+    { reason: 'target_unconfirmed', overwrite: { metadata: { projectId, tags: ['other-tag'] } } },
+    { reason: 'target_unconfirmed', overwrite: { metadata: { projectId: 'other-project', tags: [] } } },
+  ];
+  for (const { reason, scan, overwrite } of cases) await t.test(JSON.stringify(scan ?? overwrite), async t => {
+    const f = await fixture(t);
+    writeLegacyJob(f, { scan: scan ?? { complete: true, pageTokens: [], candidateIds: [targetId] } }, {
+      finishedAtMs: f.timing.nowMs(), reason: 'legacy_creation_unconfirmed',
+    });
+    let reads = 0;
+    const result = await readAppCompactTargetResolution({
+      job: f.readJob(), env: f.env,
+      getConversation: async () => {
+        reads++;
+        return {
+          id: targetId, annotations: { archived: true },
+          metadata: { projectId, tags: [f.readJob().createIntent.tag] }, ...overwrite,
+        };
+      },
+      readTranscript: assert.fail,
+    });
+    assert.deepEqual(result, { status: 'waiting', reason });
+    assert.equal(reads, scan ? 0 : 1);
+    assert.equal(f.readJob().targetExecutionSettledAtMs, undefined);
+    assert.equal(f.readJob().reason, 'legacy_creation_unconfirmed');
+    assert.deepEqual(f.writes(), []);
+  });
+});
+
+test('a legacy response ID can settle on its attributed cancellation after it reaches IDLE', async t => {
+  const f = await fixture(t);
+  writeLegacyJob(f, { responseId: targetId });
+  const target = f.addTarget({ projectId, tags: [] });
+  target.state.runState = 'RUN_STATE_CANCELLING';
+  f.write(targetId, [{ ...input(0, f.prompt()), status: 'CANCELLED' }]);
+  const resolve = () => readAppCompactTargetResolution({ job: f.readJob(), env: f.env });
+  assert.deepEqual(await resolve(), { status: 'waiting', reason: 'target_not_idle', newConversationId: targetId });
+  target.state.runState = idle;
+  assert.deepEqual(await resolve(), { status: 'settled', reason: 'target_turn_settled', newConversationId: targetId });
+  assert.deepEqual(f.writes(), []);
+});
+
 test('definite model rejection can retry the proven alias only after an empty scan and backoff', async t => {
   const f = await fixture(t);
   f.handlers.CreateConversation = (body, response) => {

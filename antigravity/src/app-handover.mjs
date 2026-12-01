@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  appCompactNativeActive as nativeActive,
   appCompactResumeText,
   appCompactStopOutcome,
   appRpcDelivery,
@@ -9,11 +10,14 @@ import {
   hasAppNativePrefixThrough,
   isSafeConversationId,
   loadSessionState,
+  markAppCompactTargetSettled,
   normalizeAppCompactModel as effectiveModel,
   postAppConversationService,
   readAppCompactTranscript,
   readAppCompactTurn,
+  recordLegacyAppHandoverTarget,
   runAppCompactJobEffect,
+  scannedLegacyAppHandoverTargetId,
   selectAppCompactExecution,
   sendAppHandoverPrompt,
   updateAppCompactJob,
@@ -26,7 +30,6 @@ const CANCELLING = 'RUN_STATE_CANCELLING';
 const INTERRUPTED = /^(?:CANCELLED|CANCELED|ABORTED|TURN_ABORTED|TASK_ABORTED)$/;
 const FAILED = /^(?:FAILED|ERROR|REJECTED|TURN_FAILED|TURN_REJECTED)$/;
 const MODEL_STARTED = /^(?:DONE|COMPLETED|SUCCESS|OK|RUNNING|IN_PROGRESS)$/;
-const STEP_ACTIVE = /^(?:RUNNING|IN_PROGRESS|PENDING|STARTED|QUEUED)$/;
 const MINUTE = 60_000;
 const DEFAULT_TIMING = {
   nowMs: Date.now,
@@ -91,10 +94,6 @@ function denseFromZero(transcript) {
 
 function reliablyEmpty(transcript) {
   return transcript.steps.length === 0 && (transcript.missing === true || denseFromZero(transcript));
-}
-
-function nativeActive(transcript) {
-  return transcript.compactionRunning || STEP_ACTIVE.test(transcript.steps.at(-1)?.status);
 }
 
 function targetTurns(job, transcript, legacy) {
@@ -291,7 +290,7 @@ function effect(key, job, source, target, run) {
 }
 
 function tagged(conversation, sourceId, intent) {
-  return isSafeConversationId(conversation?.id) && conversation.id !== sourceId &&
+  return intent && isSafeConversationId(conversation?.id) && conversation.id !== sourceId &&
     projectOf(conversation) === intent.projectId && Array.isArray(conversation.metadata?.tags) &&
     conversation.metadata.tags.includes(intent.tag);
 }
@@ -541,6 +540,18 @@ async function progressTarget(key, job, id, legacy, fromTag = false) {
   if ((!legacy || fromTag) && !tagged(conversation, key.conversationId, job.createIntent)) {
     return wait(key, job, 'target_tag_unconfirmed', true);
   }
+  if (fromTag) {
+    const recorded = recordLegacyAppHandoverTarget({ ...key, targetId: id, nowMs: key.timing.nowMs() });
+    if (recorded.status !== 'ok') {
+      const result = fenced(recorded.status);
+      return result.status === 'waiting' ? wait(key, job, result.reason, true) : result;
+    }
+    job = recorded.job;
+    if (conversation.annotations?.archived === true) {
+      const settled = markAppCompactTargetSettled({ ...key, targetId: id, nowMs: key.timing.nowMs() });
+      return settled.status === 'ok' ? superseded('target_archived') : fenced(settled.status);
+    }
+  }
   const transcript = readAppCompactTranscript({ conversationId: id, env: key.env });
   if (loadSessionState(id, key.env).paused) return superseded('target_paused');
   const state = targetState(job, conversation, transcript, legacy);
@@ -663,12 +674,18 @@ export async function readAppCompactTargetResolution({
   job, env = process.env, getConversation = getAppCompactConversation, readTranscript = readAppCompactTranscript,
 }) {
   const legacy = job.createIntent?.mode !== 'empty';
-  const id = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId;
-  const unresolved = reason => ({ status: 'waiting', reason, ...(id ? { newConversationId: id } : {}) });
-  if (!id || id === job.conversationId) return unresolved('target_unknown');
+  const knownId = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId;
+  let verifiedId = knownId ?? job.verifiedLegacyTargetId;
+  const id = verifiedId ?? scannedLegacyAppHandoverTargetId(job);
+  const unresolved = reason => ({ status: 'waiting', reason, ...(verifiedId ? { newConversationId: verifiedId } : {}) });
+  if (!isSafeConversationId(id) || id === job.conversationId) return waiting('target_unknown');
+  const expectedProject = job.createIntent?.projectId;
+  if (typeof expectedProject !== 'string' || !expectedProject) return unresolved('target_unconfirmed');
   try {
     const target = await getConversation({ conversationId: id, env });
-    if (target.id !== id || projectOf(target) !== job.createIntent?.projectId) return unresolved('target_unconfirmed');
+    if (target?.id !== id || projectOf(target) !== expectedProject ||
+        (!knownId && !tagged(target, job.conversationId, job.createIntent))) return unresolved('target_unconfirmed');
+    verifiedId = id;
     if (target.annotations?.archived === true) {
       return { status: 'settled', reason: 'target_archived', newConversationId: id };
     }
