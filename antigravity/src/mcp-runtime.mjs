@@ -555,7 +555,7 @@ export function createMcpRuntime(core, {
         agentId: env.FUTUREAIDE_PARENT_AGENT_ID || null,
         taskId: env.FUTUREAIDE_TASK_ID || env.FUTUREAIDE_PARENT_TASK_ID || null,
         runId: env.FUTUREAIDE_RUN_ID || env.FUTUREAIDE_PARENT_REQUEST_ID || null,
-        sessionId: convId,
+        sessionId: env.FUTUREAIDE_SESSION_ID || convId,
         ticket: pending.ticket,
         slashCommand: pending.slashCommand,
         continuePrompt: args.continuePrompt || null,

@@ -630,6 +630,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
     COMPACT_SWITCH_SKILL_DIR: skillDir, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
     FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
     FUTUREAIDE_TURN_DIR: codexTurn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-alpha',
+    FUTUREAIDE_SESSION_ID: 'logical-codex-session',
     FUTUREAIDE_CALLER_ROLE: '后端执行师1', FUTUREAIDE_PARENT_TASK_ID: 'task-1', FUTUREAIDE_RUN_ID: 'run-1',
   };
   assert.equal(detectHost({ env: codexEnv }), 'codex');
@@ -648,7 +649,14 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.match(resultBeforeId.structuredContent.conversationId, /^fa-agent-alpha-[a-f0-9]+$/);
   assert.equal(resultBeforeId.structuredContent.cliDaemonSpawned, false);
   assert.equal(resultBeforeId.structuredContent.managedRequestWritten, true);
-  assert.equal(loadSessionState(resultBeforeId.structuredContent.conversationId, codexEnv, 'codex').keep, '首拍原话');
+  const beforeInitRequest = JSON.parse(fs.readFileSync(path.join(codexTurn, 'compact-switch-request.json'), 'utf8'));
+  assert.equal(beforeInitRequest.sessionId, codexEnv.FUTUREAIDE_SESSION_ID);
+  assert.equal(beforeInitRequest.ticket, resultBeforeId.structuredContent.ticket);
+  assert.deepEqual(beforeInitRequest.recovery, { goal, keep: '首拍原话', roleCard });
+  const localBeforeInit = loadSessionState(resultBeforeId.structuredContent.conversationId, codexEnv, 'codex');
+  assert.equal(localBeforeInit.keep, '首拍原话');
+  assert.equal(localBeforeInit.pendingCompact.ticket, beforeInitRequest.ticket);
+  assert.equal(loadSessionState(codexEnv.FUTUREAIDE_SESSION_ID, codexEnv, 'codex').keep, undefined);
 
   write(codexTurn, 'state.json', { threadId: '../unsafe', workspace });
   write(codexTurn, 'terminal.json', { thread_id: 'own-codex' });
@@ -668,7 +676,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const request = JSON.parse(fs.readFileSync(path.join(codexTurn, 'compact-switch-request.json'), 'utf8'));
   assert.deepEqual(request, {
     version: 1, host: 'codex', target: 'codex-cli', agentId: 'agent-alpha', taskId: 'task-1', runId: 'run-1',
-    sessionId: 'own-codex', ticket: own.structuredContent.ticket, slashCommand: own.structuredContent.slashCommand,
+    sessionId: codexEnv.FUTUREAIDE_SESSION_ID, ticket: own.structuredContent.ticket, slashCommand: own.structuredContent.slashCommand,
     continuePrompt: '继续核对', keepChars: 4, recovery: { goal, keep: '专属原话', roleCard }, requestedAt: request.requestedAt,
   });
   assert.ok(Number.isFinite(Date.parse(request.requestedAt)));
@@ -676,6 +684,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
 
   const agyEnv = {
     ...codexEnv, FUTUREAIDE_MANAGED_TARGET: 'agy-cli', FUTUREAIDE_TURN_DIR: agyTurn,
+    FUTUREAIDE_SESSION_ID: undefined,
     FUTUREAIDE_PARENT_AGENT_ID: 'agent-beta', FUTUREAIDE_CALLER_ROLE: '调查员',
     COMPACT_SWITCH_AGY_DIR: path.join(dir, 'state-agy'), ANTIGRAVITY_CONVERSATION_ID: 'foreign',
   };
