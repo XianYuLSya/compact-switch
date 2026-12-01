@@ -363,6 +363,7 @@ export function createMcpRuntime(core, {
     loadSessionState,
     normalizeHandoverCleanupOptions,
     performProactiveHandover,
+    resolveClaudeCallerSession,
     resolveFutureAideTurnSession,
     safeReadTextFile,
     saveSessionState,
@@ -561,6 +562,12 @@ export function createMcpRuntime(core, {
 
   function resolveSessionContext(msg, explicitId) {
     const fromMeta = msg?.params?._meta?.['antigravity.google/conversation_id'];
+    if (defaultHost === 'claude' && !managed) {
+      const convId = resolveClaudeCallerSession({ cwd, env });
+      if (!convId) throw new Error('Claude Code did not provide a session ID.');
+      const transcript = inspectHostTranscript({ host: 'claude', conversationId: convId, cwd, env });
+      return { host: 'claude', convId, transcript, hasRealSessionId: true };
+    }
     const host = managed ? defaultHost : isSafeConversationId(fromMeta) ? 'antigravity' : defaultHost;
     const turn = managed ? resolveFutureAideTurnSession(env, host) : {};
     const fallback = managed ? futureAideSessionKey(env) : host === 'codex' ? 'codex-default' : 'default-session';
@@ -773,7 +780,7 @@ export function createMcpRuntime(core, {
 
     const nativeId = appNativeId(msg);
     const singleTurnCli = isManagedSingleTurnCli(env);
-    const app = clientSupportsMcpUi && !singleTurnCli;
+    const app = defaultHost !== 'claude' && clientSupportsMcpUi && !singleTurnCli;
     const appHost = app && (Boolean(nativeId) || defaultHost === 'antigravity');
     if (appHost && name === 'compact_switch_compact' && (!args.mode || args.mode === 'compact')) {
       return requestAppCompact(nativeId, args);

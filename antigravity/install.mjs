@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Installer for compact-switch (Antigravity App/CLI + Codex CLI/App):
+// Installer for compact-switch (Antigravity App/CLI + Codex CLI/App + Claude Code):
 // 1) Deploys plugin + inline MCP App UI + CLI daemon to ~/.gemini/config/plugins/compact-switch/
 // 2) Installs strictly pure-ASCII CLI shims (`compact-switch.cmd` & `compact-switch.ps1`) in ~/.local/bin/
 // 3) Repairs garbled `~/.local/bin/agy.cmd` (`C:\Users\??\...`) to pure-ASCII `%LOCALAPPDATA%\agy\bin\agy.exe` when applicable
@@ -7,16 +7,21 @@
 //    (when `~/.codex` exists; NEVER touches `~/.agents/mcp.json` to avoid duplicate mounting!)
 // 5) Hot-reloads `compact-switch_compact-switch` via `RefreshMcpServers` when Antigravity LS env vars are present.
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { PLUGIN_VERSION, appCompactManifestPath, parseLoopbackLsAddress, writeJsonAtomically } from './src/core.mjs';
 import { buildAppCompactManifest } from './src/mcp-runtime.mjs';
 import { enableAppCompactSidecar } from './install-sidecar-config.mjs';
 
 const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
+const CLAUDE_EVENTS = ['SessionStart', 'PreCompact', 'UserPromptSubmit', 'Stop', 'SessionEnd'];
+const LEGACY_CLAUDE_PLUGIN = 'compact-switch@work-workflow';
+const LEGACY_CLAUDE_VERSION = '0.2.0';
 
 function isPureAscii(str) {
   return typeof str === 'string' && str.length > 0 && /^[\x20-\x7E]+$/.test(str);
@@ -269,6 +274,143 @@ export function installAntigravityAppPlugin({
   return { ok: true, version: PLUGIN_VERSION, targetRoot, nodeExec, mcpServerPath, manifestPath, sidecarConfig };
 }
 
+export function installClaudeCompactSwitch({
+  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
+  nodeExec = process.execPath,
+} = {}) {
+  if (!path.isAbsolute(nodeExec)) throw new TypeError('Claude installation requires an absolute Node executable path');
+  nodeExec = safeRealpath(nodeExec);
+  const home = path.resolve(homeDir);
+  const claude = path.join(home, '.claude');
+  const targetRoot = path.join(claude, 'compact-switch');
+  const configPath = path.join(home, '.claude.json');
+  const settingsPath = path.join(claude, 'settings.json');
+  const registryPath = path.join(claude, 'plugins', 'installed_plugins.json');
+  const legacyCache = path.join(claude, 'plugins', 'cache', 'work-workflow', 'compact-switch', LEGACY_CLAUDE_VERSION);
+  const skillDir = path.join(claude, 'skills', 'compact-switch');
+  const skillPath = path.join(skillDir, 'SKILL.md');
+  const hookPath = path.join(targetRoot, 'hooks', 'claude-hook.mjs');
+  const mcpServerPath = path.join(targetRoot, 'src', 'mcp-server.mjs');
+  const edits = [];
+
+  function checkParents(file) {
+    let dir = home;
+    for (const component of path.relative(home, path.dirname(file)).split(path.sep).filter(Boolean)) {
+      dir = path.join(dir, component);
+      const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (info && !info.isDirectory()) throw new Error(`Claude installation parent is not a real directory: ${dir}`);
+    }
+  }
+
+  function readExisting(file) {
+    checkParents(file);
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info) return;
+    if (!info.isFile()) throw new Error(`Claude installation path is not a regular file: ${file}`);
+    return fs.readFileSync(file);
+  }
+
+  function planFile(file, contents, previous = readExisting(file)) {
+    if (!contents.equals(previous ?? Buffer.alloc(0))) edits.push({ file, contents, previous });
+  }
+
+  function planConfig(file, edit) {
+    const previous = readExisting(file);
+    const before = previous === undefined ? {} : JSON.parse(previous.toString('utf8').replace(/^\uFEFF/, ''));
+    if (!before || typeof before !== 'object' || Array.isArray(before)) throw new Error(`Expected a JSON object: ${file}`);
+    const after = structuredClone(before);
+    edit(after);
+    if (!isDeepStrictEqual(before, after)) planFile(file, Buffer.from(JSON.stringify(after, null, 2) + '\n'), previous);
+  }
+
+  checkParents(legacyCache);
+  const cache = fs.lstatSync(legacyCache, { throwIfNoEntry: false });
+  let legacy = Boolean(cache);
+  let anotherVersion = false;
+  planConfig(registryPath, registry => {
+    const plugins = registry.plugins;
+    const stored = plugins?.[LEGACY_CLAUDE_PLUGIN];
+    if (!stored) return;
+    const rows = Array.isArray(stored) ? stored : [stored];
+    const remaining = rows.filter(row => row?.version !== LEGACY_CLAUDE_VERSION);
+    legacy ||= remaining.length !== rows.length;
+    anotherVersion = remaining.length > 0;
+    if (remaining.length === rows.length) return;
+    if (!anotherVersion) delete plugins[LEGACY_CLAUDE_PLUGIN];
+    else plugins[LEGACY_CLAUDE_PLUGIN] = remaining;
+  });
+
+  planConfig(configPath, config => {
+    config.mcpServers ??= {};
+    config.mcpServers['compact-switch'] = { type: 'stdio', command: nodeExec, args: [mcpServerPath, '--host', 'claude'] };
+  });
+  planConfig(settingsPath, settings => {
+    if (legacy && !anotherVersion && settings.enabledPlugins) delete settings.enabledPlugins[LEGACY_CLAUDE_PLUGIN];
+    settings.hooks ??= {};
+    for (const event of CLAUDE_EVENTS) {
+      const groups = (settings.hooks[event] ?? []).map(group => ({
+        ...group,
+        hooks: group.hooks.filter(hook => hook.type !== 'command' || hook.args?.[0] !== hookPath),
+      })).filter(group => group.hooks.length > 0);
+      const registration = { hooks: [{ type: 'command', command: nodeExec, args: [hookPath], timeout: 5 }] };
+      if (event === 'SessionStart') registration.matcher = 'startup|resume|clear|compact|fork';
+      settings.hooks[event] = [...groups, registration];
+    }
+  });
+
+  for (const rel of ['src/core.mjs', 'src/app-handover.mjs', 'src/mcp-server.mjs',
+    'src/mcp-runtime.mjs', 'hooks/claude-hook.mjs', 'bin/cli-auto-compact.mjs', 'ui/compact-card.html']) {
+    planFile(path.join(targetRoot, rel), fs.readFileSync(path.join(SRC_ROOT, rel)));
+  }
+  checkParents(skillDir);
+  const skill = fs.lstatSync(skillDir, { throwIfNoEntry: false });
+  const skillLink = skill?.isSymbolicLink() ? fs.readlinkSync(skillDir) : undefined;
+  const skillContents = fs.readFileSync(path.join(SRC_ROOT, 'skills', 'compact-switch', 'SKILL.md'));
+  if (skillLink !== undefined) edits.push({ file: skillPath, contents: skillContents });
+  else planFile(skillPath, skillContents);
+
+  let backupPath = null;
+  if (cache || skillLink !== undefined || edits.some(edit => edit.previous !== undefined)) {
+    const backups = path.join(home, '.agents', 'compact-switch-install-backups');
+    checkParents(path.join(backups, 'placeholder'));
+    fs.mkdirSync(backups, { recursive: true });
+    backupPath = fs.mkdtempSync(path.join(backups, 'claude-'));
+    const preserved = [];
+    for (const { file, previous } of edits) {
+      if (previous === undefined) continue;
+      const relative = path.relative(home, file);
+      const backup = path.join(backupPath, 'files', relative);
+      fs.mkdirSync(path.dirname(backup), { recursive: true });
+      fs.writeFileSync(backup, previous, { mode: 0o600 });
+      if (!fs.readFileSync(backup).equals(previous)) throw new Error(`Claude backup verification failed: ${file}`);
+      preserved.push(relative);
+    }
+    writeJsonAtomically(path.join(backupPath, 'restore.json'), {
+      files: preserved,
+      ...(skillLink !== undefined && {
+        skillLink: { path: path.relative(home, skillDir), target: skillLink },
+      }),
+      ...(cache && { legacyCache: path.relative(home, legacyCache) }),
+    });
+    // Move the exact legacy cache as a unit. Its contents and any links remain intact in backup.
+    if (cache) fs.renameSync(legacyCache, path.join(backupPath, 'legacy-cache'));
+    if (skillLink !== undefined) fs.unlinkSync(skillDir);
+  }
+
+  for (const { file, contents } of edits) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temp = `${file}.${randomUUID()}.install`;
+    try {
+      fs.writeFileSync(temp, contents, { flag: 'wx', mode: 0o600 });
+      fs.renameSync(temp, file);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  }
+  return { ok: true, version: PLUGIN_VERSION, targetRoot, nodeExec, mcpServerPath, configPath, settingsPath,
+    skillPath, backupPath, legacyRemoved: legacy, changed: edits.length > 0 || Boolean(cache) };
+}
+
 export function installAntigravityCompactSwitch({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
   localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'),
@@ -346,7 +488,14 @@ const invokedDirectly =
   })();
 
 if (invokedDirectly) {
-  const res = installAntigravityCompactSwitch();
-  const refresh = await refreshAntigravityMcpServer(process.env);
-  process.stdout.write(`${JSON.stringify({ ...res, mcpRefresh: refresh }, null, 2)}\n`);
+  if (process.argv.includes('--claude-only')) {
+    process.stdout.write(`${JSON.stringify(installClaudeCompactSwitch(), null, 2)}\n`);
+  } else {
+    const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
+    const res = installAntigravityCompactSwitch({ homeDir });
+    const claude = fs.existsSync(path.join(homeDir, '.claude')) || fs.existsSync(path.join(homeDir, '.claude.json'))
+      ? installClaudeCompactSwitch({ homeDir }) : undefined;
+    const refresh = await refreshAntigravityMcpServer(process.env);
+    process.stdout.write(`${JSON.stringify({ ...res, claude, mcpRefresh: refresh }, null, 2)}\n`);
+  }
 }

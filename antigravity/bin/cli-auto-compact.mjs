@@ -4,16 +4,25 @@
 //   the single-use ticket, and invokes `agy.exe --conversation <convId> -p "/compact ..."`.
 // - Codex CLI (`codex`): waits until current turn's `task_complete` event lands in rollout `.jsonl`, atomically
 //   consumes the single-use ticket, and invokes `codex.exe queue --thread <threadId> --message "/compact ..." --resume`.
+// - Claude Code: waits for the source turn's Stop hook and transcript tail, then checks for
+//   an actual native compact boundary before resuming the source or starting a clean session.
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  cleanContinuePrompt,
   consumePendingCompactTicket,
+  inspectHostTranscript,
   isManagedSingleTurnCli,
   resolveAgyExecutable,
+  resolveClaudeExecutable,
   resolveCodexExecutable,
+  updateClaudeSessionState,
 } from '../src/core.mjs';
+
+const CLI_DEADLINE_MS = 300_000;
 
 function parseCliArgs(argv) {
   const opts = {
@@ -58,17 +67,96 @@ function runExecFile(bin, args, options) {
       {
         ...options,
         windowsHide: true,
-        timeout: 180000,
+        timeout: options.timeout,
       },
       (err, stdout, stderr) => {
         if (err) {
-          reject(new Error(`${err.message}${stderr ? `: ${String(stderr).trim().slice(0, 240)}` : ''}`));
+          reject(Object.assign(new Error(`${err.message}${stderr ? `: ${String(stderr).trim().slice(0, 240)}` : ''}`),
+            { code: err.code, killed: err.killed }));
           return;
         }
         resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
       }
     );
   });
+}
+
+function claudeRunEnv(env, stage, ticket) {
+  const child = {
+    ...env,
+    COMPACT_SWITCH_CLAUDE_STAGE: stage,
+    COMPACT_SWITCH_CLAUDE_RECOVERY_TICKET: ticket,
+    COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1',
+  };
+  delete child.CLAUDECODE;
+  delete child.CLAUDE_CODE_SESSION_ID;
+  return child;
+}
+
+async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
+  const bin = resolveClaudeExecutable(env);
+  const view = () => inspectHostTranscript({
+    host: 'claude', conversationId: id, explicitPath: ready.transcriptPath, cwd, env,
+  });
+  const source = view();
+  const binding = state => state.pendingCompact?.ticket === ticket && state.pendingCompact.consumedAt &&
+    state.claudeLaunch?.turn?.id === ready.turnId;
+  if (source.claudeTurn?.id !== ready.turnId || source.compactBoundary !== ready.compactBoundary ||
+      !updateClaudeSessionState(id, env, state => binding(state) ? true : undefined)) {
+    return { ok: false, reason: 'source_changed' };
+  }
+
+  async function invoke(sessionArgs, prompt, stage) {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) throw new Error('Claude CLI deadline exceeded');
+    return runExecFile(bin, [...sessionArgs, '--output-format', 'json',
+      ...(stage === 'compact' ? [] : ['--disable-slash-commands']), '-p', prompt],
+    { cwd, env: claudeRunEnv(env, stage, ticket), timeout });
+  }
+
+  try {
+    await invoke(['--resume', id], ready.slashCommand, 'compact');
+  } catch (err) {
+    if (err.killed || typeof err.code === 'string') throw new Error(`Claude compact launch failed (${err.code ?? 'timeout'})`);
+    // Some versions return a nonzero status for a rejected /compact. Check the session log.
+  }
+  const after = view();
+  const native = after.compactBoundary && after.compactBoundary !== source.compactBoundary &&
+    after.lastCompactStepIndex > source.lastCompactStepIndex && after.compactTrigger === 'manual';
+  if (after.claudeTurn?.id !== ready.turnId) return { ok: false, reason: 'source_changed' };
+
+  const stage = native ? 'resume' : 'clean';
+  const targetId = native ? id : randomUUID();
+  const delivery = { ticket, stage, cwd, boundary: native ? after.compactBoundary : undefined };
+  const resident = updateClaudeSessionState(id, env, state => {
+    if (!binding(state)) return;
+    if (native) state.claudeDelivery = delivery;
+    const { goal, autoGoal, keep, board, role } = state;
+    return { goal, autoGoal, keep, board, role };
+  });
+  if (!resident) return { ok: false, reason: 'source_changed' };
+  if (!native) {
+    updateClaudeSessionState(targetId, env, state => {
+      Object.assign(state, resident, { claudeDelivery: delivery });
+      return true;
+    });
+  }
+
+  const sessionArgs = native ? ['--resume', id] : ['--session-id', targetId];
+  let result;
+  try {
+    const { stdout } = await invoke(sessionArgs, cleanContinuePrompt(ready.continuePrompt), stage);
+    result = JSON.parse(stdout);
+  } catch (err) {
+    const reason = err.killed || Date.now() >= deadline ? 'cli_timeout' : 'continuation_failed';
+    return { ok: false, reason, targetId, stage };
+  }
+  const injected = updateClaudeSessionState(targetId, env, state =>
+    Boolean(state.claudeDelivery?.ticket === ticket && state.claudeDelivery.delivered));
+  if (result?.type !== 'result' || result.is_error || result.session_id !== targetId || !injected) {
+    return { ok: false, reason: 'continuation_unverified', targetId, stage };
+  }
+  return { ok: true, host: 'claude', bin, targetId, stage, slashCommand: ready.slashCommand };
 }
 
 export async function runCliAutoCompact({
@@ -85,17 +173,18 @@ export async function runCliAutoCompact({
   }
 
   const rawPollMs = env.COMPACT_SWITCH_CLI_POLL_MS;
-  const pollMs =
-    rawPollMs !== undefined && String(rawPollMs).trim() !== '' ? Number(rawPollMs) : 650;
+  const pollMs = Number(rawPollMs) > 0 ? Math.min(Number(rawPollMs), CLI_DEADLINE_MS) : 650;
   const rawMaxPolls = env.COMPACT_SWITCH_CLI_MAX_POLLS;
   const maxPolls =
-    rawMaxPolls !== undefined && String(rawMaxPolls).trim() !== '' ? Number(rawMaxPolls) : 60;
+    rawMaxPolls !== undefined && String(rawMaxPolls).trim() !== '' ? Number(rawMaxPolls) :
+      host === 'claude' ? Infinity : 60;
+  const deadline = Date.now() + CLI_DEADLINE_MS;
 
-  let slashCommand = '';
-  let idleTrigger = '';
+  let ready;
 
-  for (let attempt = 1; attempt <= maxPolls; attempt += 1) {
-    await sleep(attempt === 1 ? Math.min(350, pollMs) : pollMs);
+  for (let attempt = 1; attempt <= maxPolls && Date.now() < deadline; attempt += 1) {
+    await sleep(Math.min(deadline - Date.now(), attempt === 1 ? Math.min(350, pollMs) : pollMs));
+    if (Date.now() >= deadline) break;
     const res = consumePendingCompactTicket({
       host,
       conversationId: id,
@@ -110,20 +199,19 @@ export async function runCliAutoCompact({
       return { ok: false, reason: 'already_consumed' };
     }
     if (res.status === 'ready') {
-      slashCommand = res.slashCommand;
-      idleTrigger = res.idleTrigger || 'ready';
+      ready = res;
       break;
     }
   }
 
-  if (!slashCommand) {
+  if (!ready?.slashCommand) {
     consumePendingCompactTicket({
       host,
       conversationId: id,
       ticket,
       action: 'report',
       reportStatus: 'cli_poll_timeout',
-      detail: `Exceeded ${maxPolls} idle polls`,
+      detail: `No completed turn within the idle wait (${CLI_DEADLINE_MS / 1000}s cap)`,
       force: true,
       cwd,
       env,
@@ -131,13 +219,23 @@ export async function runCliAutoCompact({
     return { ok: false, reason: 'poll_timeout' };
   }
 
+  const { slashCommand, idleTrigger = 'ready' } = ready;
   try {
+    if (host === 'claude') {
+      const result = await runClaudeCompact({ id, ticket, ready, cwd, env, deadline });
+      consumePendingCompactTicket({
+        host, conversationId: id, ticket, action: 'report', cwd, env,
+        reportStatus: result.ok ? `cli_claude_${result.stage}_continued` : 'cli_claude_error',
+        detail: [result.reason, result.targetId].filter(Boolean).join(' ') || idleTrigger,
+      });
+      return result;
+    }
     if (host === 'codex') {
       const codexBin = resolveCodexExecutable(env);
       await runExecFile(
         codexBin,
         ['queue', '--thread', id, '--message', slashCommand, '--resume'],
-        { cwd, env }
+        { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) }
       );
       consumePendingCompactTicket({
         host,
@@ -156,7 +254,7 @@ export async function runCliAutoCompact({
     await runExecFile(
       agyBin,
       ['--conversation', id, '-p', slashCommand],
-      { cwd, env }
+      { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) }
     );
     consumePendingCompactTicket({
       host,
@@ -175,7 +273,7 @@ export async function runCliAutoCompact({
       conversationId: id,
       ticket,
       action: 'report',
-      reportStatus: host === 'codex' ? 'cli_codex_error' : 'cli_agy_error',
+      reportStatus: host === 'antigravity' ? 'cli_agy_error' : `cli_${host}_error`,
       detail: err?.message || 'exec failed',
       cwd,
       env,
