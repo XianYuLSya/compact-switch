@@ -750,6 +750,100 @@ test('the same FutureAide agent gets fresh first-turn state for a different run 
   assert.equal(foreignReads, 0);
 });
 
+test('managed stdio isolates recovery by member and task on a reused native session', t => {
+  const home = testDirectory(t, 'cs-task-recovery-');
+  const entry = path.join(ROOT, 'src', 'mcp-server.mjs');
+  const threadId = 'reused-thread';
+  const base = {
+    ...fixtureEnv, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, 'codex'),
+    CODEX_THREAD_ID: threadId, COMPACT_SWITCH_ROLE: 'reviewer',
+    COMPACT_SWITCH_SKILL_DIR: home, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
+  };
+  const keepA = '  keep A\r\n\tverbatim  ';
+  const goalA = '  goal A\r\n\tverbatim  ';
+  const continueA = '  continue A\r\n\tverbatim  ';
+  const board = path.join(home, 'board.md');
+  fs.writeFileSync(board, '# Work\nboard A only');
+  fs.writeFileSync(path.join(home, 'writer.md'), 'role A only');
+  const defaultRoleCard = ' current member role \r\n\tverbatim\n';
+  fs.writeFileSync(path.join(home, 'reviewer.md'), defaultRoleCard);
+  const write = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(value) + '\n');
+  };
+  const rollout = path.join(base.CODEX_HOME, 'sessions', `rollout-2026-11-30T08-10-00-${threadId}.jsonl`);
+  write(rollout, { type: 'session_meta', payload: { id: threadId, cwd: home } });
+  for (const row of [
+    { type: 'event_msg', payload: { type: 'user_message', message: 'TRANSCRIPT_A_ONLY' } },
+    { type: 'compacted', payload: { message: 'Old summary' } },
+  ]) fs.appendFileSync(rollout, JSON.stringify(row) + '\n');
+  const old = { goal: 'LEGACY_GOAL', keep: 'LEGACY_KEEP', role: 'writer', board, pendingContinuePrompt: 'LEGACY_CONTINUE' };
+  write(core.sessionFilePath(threadId, base, 'codex'), old);
+  const openTurn = (task, run, { init = true, agentId = 'same-member' } = {}) => {
+    const turn = path.join(home, run);
+    fs.mkdirSync(turn);
+    if (init) write(path.join(turn, 'state.json'), { threadId, cwd: home });
+    return {
+      ...base, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
+      FUTUREAIDE_PARENT_TASK_ID: task, FUTUREAIDE_PARENT_AGENT_ID: agentId, FUTUREAIDE_SESSION_ID: 'member-session',
+      FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_RUN_ID: run,
+    };
+  };
+  const requestPath = env => path.join(env.FUTUREAIDE_TURN_DIR, 'compact-switch-request.json');
+  const call = (env, ...calls) => {
+    const input = [
+      { method: 'initialize', params: { capabilities: {} } },
+      ...calls.map(([name, args]) => ({ method: 'tools/call', params: { name: `compact_switch_${name}`, arguments: args } })),
+    ].map((msg, id) => JSON.stringify({ jsonrpc: '2.0', id, ...msg })).join('\n') + '\n';
+    const output = execFileSync(process.execPath, [entry, '--host', 'codex'], { cwd: home, env, input, encoding: 'utf8', timeout: 5000 });
+    return output.trim().split('\n').slice(1).map(line => {
+      const { result } = JSON.parse(line);
+      assert.ok(result && !result.isError, line);
+      return result.content[0].text;
+    });
+  };
+  const restore = ['status', { restore: true }];
+  const emptyCompact = ['compact', {}];
+  const taskA = openTurn('task-a', 'run-a1');
+  assert.deepEqual(call(taskA, ['status', { goal: goalA, keep: keepA, role: 'writer', board }],
+    ['compact', { continuePrompt: continueA }]), ['已保存', queuedReply]);
+  const taskB = { ...openTurn('task-b', 'run-b1', { init: false }), FUTUREAIDE_TASK_ID: 'task-a' };
+  const fallback = core.futureAideSessionKey(taskB);
+  write(core.sessionFilePath(fallback, base, 'codex'), { ...old, futureAideSessionKey: fallback });
+  write(core.sessionFilePath('fa-same-member', base, 'codex'), { ...old, futureAideTurnDir: taskB.FUTUREAIDE_TURN_DIR });
+  const freeOfPriorState = (text) => assert.doesNotMatch(text, /LEGACY_|TRANSCRIPT_A_ONLY|goal A|keep A|continue A|role A|board A/);
+  const [beforeInit, beforeCompact] = call(taskB, restore, emptyCompact);
+  freeOfPriorState(beforeInit);
+  assert.equal(beforeCompact, unavailableReply);
+  assert.equal(fs.existsSync(requestPath(taskB)), false);
+  write(path.join(taskB.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId, cwd: home });
+  const [afterInit, afterCompact, saved, queued, restoredB] = call(taskB, restore, emptyCompact,
+    ['status', { keep: '  keep B\r\n\tverbatim  ' }], emptyCompact, restore);
+  freeOfPriorState(afterInit);
+  freeOfPriorState(restoredB);
+  assert.deepEqual([afterCompact, saved, queued], [unavailableReply, '已保存', queuedReply]);
+  const request = JSON.parse(fs.readFileSync(requestPath(taskB), 'utf8'));
+  assert.equal(request.taskId, 'task-b');
+  assert.equal(request.sessionId, 'member-session');
+  assert.deepEqual(request.recovery, { goal: '', keep: '  keep B\r\n\tverbatim  ', roleCard: defaultRoleCard });
+  assert.equal(request.continuePrompt, null);
+  const sameTaskEnv = { ...openTurn('task-a', 'run-a2'), FUTUREAIDE_PARENT_TASK_ID: undefined, FUTUREAIDE_TASK_ID: 'task-a' };
+  const [sameTask] = call(sameTaskEnv, restore);
+  for (const part of [goalA, keepA, continueA, 'role A only', 'board A only']) assert.ok(sameTask.includes(part));
+  const nextA = openTurn('task-a', 'run-a3', { init: false });
+  const newGoal = '  updated goal A\r\n\tverbatim  ';
+  assert.deepEqual(call(nextA, ['status', { goal: newGoal }]), ['已保存']);
+  write(path.join(nextA.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId, cwd: home });
+  const [migratedA] = call(nextA, restore);
+  for (const part of [newGoal, keepA, continueA, 'role A only', 'board A only']) {
+    assert.ok(migratedA.includes(part), `Could not recover ${part}`);
+  }
+  const [otherMember] = call(openTurn('task-a', 'run-foreign', { agentId: 'other-member' }), restore);
+  freeOfPriorState(otherMember);
+  const [standalone] = call(base, restore);
+  for (const part of [old.goal, old.keep, old.pendingContinuePrompt]) assert.ok(standalone.includes(part));
+});
+
 test('Claude runtime sends managed tickets through FutureAide and leaves App metadata to App hosts', async t => {
   const home = testDirectory(t, 'cs-claude-routing-');
   const nativeId = randomUUID();
@@ -3178,7 +3272,7 @@ test('delayed smaller-index CHECKPOINT never double-injects, and any completed n
   }
 });
 
-test('FutureAide managed sessions persist upgraded native IDs across resumed runs, migrate matching legacy fa-<agentId> keys, and survive read-only sandboxes', async (t) => {
+test('FutureAide migrates the current turn within a task, ignores unowned legacy state and supports read-only sandboxes', async (t) => {
   const tmp = testDirectory(t, 'cs-fa-durable-upgrade-');
   const emit = (file, obj) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -3197,6 +3291,7 @@ test('FutureAide managed sessions persist upgraded native IDs across resumed run
       FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
       FUTUREAIDE_TURN_DIR: turnDir,
       FUTUREAIDE_PARENT_AGENT_ID: agentId,
+      FUTUREAIDE_PARENT_TASK_ID: 'same-task',
       FUTUREAIDE_RUN_ID: run,
     };
   };
@@ -3223,11 +3318,11 @@ test('FutureAide managed sessions persist upgraded native IDs across resumed run
     assert.equal(await restoreHas(env2, 'SURVIVE-RESUME'), true);
   }
 
-  // 2) `upgradeInSameTurn`: legacy `fa-${agentId}.json` with matching `futureAideTurnDir` migrates before & after native ID
+  // 2) A legacy turn hint does not establish task ownership before or after init.
   {
     const sub = path.join(tmp, 'upgrade');
     const env = makeEnv(sub, 'identical', 'upgrade', 'turn');
-    const legacyFile = core.sessionFilePath('fa-upgrade', env, 'codex');
+    const legacyFile = core.sessionFilePath('fa-upgrade', { ...env, FUTUREAIDE_MANAGED_CLI: undefined }, 'codex');
     fs.mkdirSync(path.dirname(legacyFile), { recursive: true });
     fs.writeFileSync(
       legacyFile,
@@ -3242,15 +3337,15 @@ test('FutureAide managed sessions persist upgraded native IDs across resumed run
     );
 
     // Before native threadId appears (using new scoped temporary key)
-    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), true);
+    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), false);
     // After native threadId appears in state.json
     emit(path.join(env.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId: 'upgrade-thread' });
-    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), true);
-    assert.equal(fs.existsSync(core.sessionFilePath('upgrade-thread', env, 'codex')), true);
+    assert.equal(await restoreHas(env, 'KEEP-AT-UPGRADE'), false);
+    assert.equal(fs.existsSync(core.sessionFilePath('upgrade-thread', env, 'codex')), false);
 
     // Unrelated turnDir must NOT inherit legacy `fa-other.json`
     const foreignLegacyEnv = makeEnv(sub, 'other-run', 'isolated', 'turn-b');
-    const wrongTurnLegacy = core.sessionFilePath('fa-isolated', foreignLegacyEnv, 'codex');
+    const wrongTurnLegacy = core.sessionFilePath('fa-isolated', { ...foreignLegacyEnv, FUTUREAIDE_MANAGED_CLI: undefined }, 'codex');
     fs.writeFileSync(
       wrongTurnLegacy,
       JSON.stringify({

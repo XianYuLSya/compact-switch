@@ -124,6 +124,10 @@ export function isFutureAideManagedCli(env = process.env) {
   return String(env.FUTUREAIDE_MANAGED_CLI || '').trim() === '1';
 }
 
+export function futureAideTaskId(env = process.env) {
+  return env.FUTUREAIDE_PARENT_TASK_ID?.trim() || env.FUTUREAIDE_TASK_ID?.trim();
+}
+
 export function isManagedSingleTurnCli(env = process.env) {
   const raw = String(env.COMPACT_SWITCH_MANAGED_CLI || '').trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'yes' || isFutureAideManagedCli(env);
@@ -200,7 +204,7 @@ export function resolveFutureAideTurnSession(env = process.env, host = detectHos
 export function futureAideSessionKey(env = process.env) {
   const agentId = env.FUTUREAIDE_PARENT_AGENT_ID?.trim();
   const turnDir = env.FUTUREAIDE_TURN_DIR?.trim();
-  const runId = env.FUTUREAIDE_RUN_ID?.trim();
+  const runId = (env.FUTUREAIDE_RUN_ID || env.FUTUREAIDE_PARENT_REQUEST_ID)?.trim();
   if (!agentId && !turnDir && !runId) return undefined;
   const scope = JSON.stringify([agentId, turnDir && normalizePathKey(turnDir), runId, !turnDir && !runId ? process.pid : null]);
   const prefix = isSafeConversationId(agentId) ? `fa-${agentId.slice(0, 80)}` : 'fa';
@@ -438,10 +442,21 @@ export function resolveTranscriptCandidates(conversationId, explicitPath, env = 
   return [...new Set(out)];
 }
 
+function sessionStorageDirectory(env, host) {
+  const root = path.join(resolveStateRoot(env, host), 'sessions');
+  if (!isFutureAideManagedCli(env)) return root;
+
+  const agentId = env.FUTUREAIDE_PARENT_AGENT_ID?.trim();
+  const taskId = futureAideTaskId(env);
+  // Native sessions can be reused across tasks. Old unscoped files cannot prove ownership.
+  const owner = agentId && taskId ? ['task', agentId, taskId] : ['turn', futureAideSessionKey(env) || process.pid];
+  return path.join(root, 'managed', textSignature(JSON.stringify(owner)));
+}
+
 export function sessionFilePath(conversationId, env = process.env, host = 'antigravity') {
   const safeId = String(conversationId || '').replace(/[^A-Za-z0-9._-]/g, '_');
   if (!safeId || safeId === '.' || safeId === '..') throw new Error('Missing valid conversationId');
-  return path.join(resolveStateRoot(env, host), 'sessions', `${safeId}.json`);
+  return path.join(sessionStorageDirectory(env, host), `${safeId}.json`);
 }
 
 const loadedSessions = new WeakMap();
@@ -1234,7 +1249,7 @@ function acquireStateFileLock(lockPath, tmpPath, env) {
 }
 
 export function cleanupExpiredTicketReceipts(env = process.env, host = 'antigravity', nowMs = Date.now()) {
-  const root = path.join(resolveStateRoot(env, host), 'sessions');
+  const root = sessionStorageDirectory(env, host);
   let entries;
   try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
@@ -1277,48 +1292,22 @@ export function cleanupExpiredTicketReceipts(env = process.env, host = 'antigrav
   }
 }
 
-function legacyFutureAideSessionKeys(env = process.env) {
-  const agentId = env.FUTUREAIDE_PARENT_AGENT_ID?.trim();
-  const turnDir = env.FUTUREAIDE_TURN_DIR?.trim();
-  const out = [];
-  if (isSafeConversationId(agentId)) out.push(`fa-${agentId}`);
-  const rawKey = agentId || turnDir;
-  if (rawKey) out.push(`fa-${textSignature(rawKey)}`);
-  return [...new Set(out)];
-}
-
-function futureAideSourceMatchesTurn(sourceState, candidateKey, currentKey, env) {
-  if (!isFutureAideManagedCli(env) || !sourceState || typeof sourceState !== 'object') return false;
-  if (currentKey && candidateKey === currentKey) {
-    return sourceState.futureAideSessionKey === currentKey;
-  }
-  if (sourceState.futureAideSessionKey && sourceState.futureAideSessionKey !== currentKey) return false;
-  const currentDir = env.FUTUREAIDE_TURN_DIR?.trim();
-  const currentRun = env.FUTUREAIDE_RUN_ID?.trim();
-  const recordedDir = typeof sourceState.futureAideTurnDir === 'string' ? sourceState.futureAideTurnDir.trim() : '';
-  const recordedRun = typeof sourceState.futureAideRunId === 'string' ? sourceState.futureAideRunId.trim() : '';
-  if (!recordedDir && !recordedRun) return false;
-  if (recordedDir && (!currentDir || normalizePathKey(recordedDir) !== normalizePathKey(currentDir))) return false;
-  if (recordedRun && (!currentRun || recordedRun !== currentRun)) return false;
-  return true;
-}
-
 function hasSessionPayload(state) {
   return Boolean(
     state &&
     (state.keep !== undefined ||
       state.goal !== undefined ||
-      state.autoGoal !== undefined ||
+      state.role !== undefined ||
       state.board !== undefined ||
       state.pendingContinuePrompt !== undefined ||
-      state.pendingCompact !== undefined)
+      state.pendingCompact !== undefined ||
+      state.paused)
   );
 }
 
 const MIGRATABLE_SESSION_KEYS = [
   'paused',
   'goal',
-  'autoGoal',
   'role',
   'board',
   'keep',
@@ -1333,61 +1322,38 @@ const MIGRATABLE_SESSION_KEYS = [
   'pendingCompact',
 ];
 
+function sessionFileMtime(file) {
+  try {
+    const info = fs.statSync(file, { throwIfNoEntry: false });
+    return info?.isFile() ? info.mtimeMs : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveManagedStateWithMigration(conversationId, env, host) {
-  const targetExists = isRegularFile(sessionFilePath(conversationId, env, host));
   const target = readRawSessionState(conversationId, env, host);
   if (!isFutureAideManagedCli(env) || !isSafeConversationId(conversationId)) return target;
 
   const currentKey = futureAideSessionKey(env);
-  const isCurrentFallback = Boolean(currentKey && conversationId === currentKey);
-  const isCurrentRealSession =
-    !isCurrentFallback && resolveFutureAideTurnSession(env, host).sessionId === conversationId;
+  if (!currentKey || currentKey === conversationId || target.lastMigratedFutureAideKey === currentKey ||
+    resolveFutureAideTurnSession(env, host).sessionId !== conversationId) return target;
 
-  if (!isCurrentFallback && !isCurrentRealSession) {
-    return target;
-  }
-
-  const candidates = [];
-  if (!isCurrentFallback && currentKey) candidates.push(currentKey);
-  for (const legacyKey of legacyFutureAideSessionKeys(env)) {
-    if (legacyKey !== conversationId) candidates.push(legacyKey);
-  }
-
-  let matchedKey;
-  let matchedSource;
-  for (const candidate of [...new Set(candidates)]) {
-    if (!isRegularFile(sessionFilePath(candidate, env, host))) continue;
-    const candidateState = readRawSessionState(candidate, env, host);
-    if (futureAideSourceMatchesTurn(candidateState, candidate, currentKey, env) && hasSessionPayload(candidateState)) {
-      matchedKey = candidate;
-      matchedSource = candidateState;
-      break;
-    }
-  }
-
-  if (!matchedSource) return target;
-
-  const sourceNewer =
-    Boolean(matchedSource.keepUpdatedAt) &&
-    (!target.keepUpdatedAt || matchedSource.keepUpdatedAt > target.keepUpdatedAt);
-  const needsMigration = !targetExists || (target.lastMigratedFutureAideKey !== matchedKey && sourceNewer);
-  if (!needsMigration) return target;
+  const sourceMtime = sessionFileMtime(sessionFilePath(currentKey, env, host));
+  if (sourceMtime === undefined) return target;
+  const targetMtime = sessionFileMtime(sessionFilePath(conversationId, env, host));
+  if (targetMtime !== undefined && targetMtime >= sourceMtime) return target;
+  const source = readRawSessionState(currentKey, env, host, false);
+  if (!hasSessionPayload(source)) return target;
 
   const merged = { ...target, conversationId, host };
   for (const key of MIGRATABLE_SESSION_KEYS) {
-    if (matchedSource[key] !== undefined && (!targetExists || sourceNewer || merged[key] === undefined)) {
-      merged[key] = matchedSource[key];
-    }
+    if (source[key] !== undefined) merged[key] = source[key];
   }
-  merged.lastMigratedFutureAideKey = matchedKey;
-  if (isCurrentFallback) {
-    merged.futureAideSessionKey = currentKey;
-    merged.futureAideTurnDir = env.FUTUREAIDE_TURN_DIR || matchedSource.futureAideTurnDir;
-    merged.futureAideRunId = env.FUTUREAIDE_RUN_ID || matchedSource.futureAideRunId;
-  }
+  merged.lastMigratedFutureAideKey = currentKey;
 
   try {
-    loadedSessions.set(merged, {});
+    loadedSessions.set(merged, target);
     saveSessionState(conversationId, merged, env, host);
   } catch {
     // Read-only sandboxes still receive the migrated state in-memory without throwing.
@@ -1408,7 +1374,7 @@ export function loadSessionState(conversationId, env = process.env, host = 'anti
 
 function readRawSessionState(conversationId, env, host, includeDefaultRole = true) {
   const file = sessionFilePath(conversationId, env, host);
-  const defaultRole = includeDefaultRole ? resolveDefaultCallerRole(env) : undefined;
+  const defaultRole = includeDefaultRole && !isFutureAideManagedCli(env) ? resolveDefaultCallerRole(env) : undefined;
   const readRes = safeReadTextFile(file);
   if (!readRes.ok) {
     return {
@@ -1507,17 +1473,7 @@ function mergeSessionChanges(baseState, state, baseline, conversationId, env, ho
     }
   }
 
-  const fallback = isFutureAideManagedCli(env) ? futureAideSessionKey(env) : undefined;
-  const metadata =
-    isFutureAideManagedCli(env) && conversationId === fallback
-      ? {
-          futureAideSessionKey: fallback,
-          futureAideTurnDir: latest.futureAideTurnDir || env.FUTUREAIDE_TURN_DIR,
-          futureAideRunId: latest.futureAideRunId || env.FUTUREAIDE_RUN_ID,
-        }
-      : {};
-
-  return { ...latest, ...metadata, conversationId, host };
+  return { ...latest, conversationId, host };
 }
 
 export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity', nowMs = Date.now()) {
@@ -2676,6 +2632,10 @@ export function boardTop(text, limit = BOARD_LIMIT) {
   };
 }
 
+export function resolveSessionRole(state, env = process.env) {
+  return state.role || (isFutureAideManagedCli(env) ? resolveDefaultCallerRole(env) : undefined);
+}
+
 export function buildResidentPayload(state, env = process.env, {
   includeContinuePrompt = true,
   restore = false,
@@ -2687,7 +2647,7 @@ export function buildResidentPayload(state, env = process.env, {
   const compactionRecovery = restore && (recorded || state.compactionCount > 0 || transcript?.hasCompletedCompaction);
   const keepChars = state.keep ? [...state.keep].length : 0;
 
-  const effectiveGoal = state.goal || (compactionRecovery && !keepChars ? state.autoGoal : undefined);
+  const effectiveGoal = state.goal || (compactionRecovery && !keepChars && !isFutureAideManagedCli(env) ? state.autoGoal : undefined);
   if (effectiveGoal) {
     blocks.push(`${GOAL_MARK}\n${effectiveGoal}`);
     parts.push({ label: '总目标', chars: [...effectiveGoal].length, ok: true });
@@ -2703,13 +2663,14 @@ export function buildResidentPayload(state, env = process.env, {
     parts.push({ label: '压后续跑指令', chars: [...state.pendingContinuePrompt].length, ok: true });
   }
 
-  if (state.role) {
-    const resolved = resolveRoleFiles(state.role, env);
+  const role = resolveSessionRole(state, env);
+  if (role) {
+    const resolved = resolveRoleFiles(role, env);
     if (!resolved.configured) {
-      parts.push({ label: `角色卡 ${state.role}`, chars: 0, ok: false, note: resolved.note || '未配置角色目录' });
+      parts.push({ label: `角色卡 ${role}`, chars: 0, ok: false, note: resolved.note || '未配置角色目录' });
     } else {
       for (const [label, file, error] of [
-        [`角色卡 ${state.role}`, resolved.rolePath, resolved.roleError],
+        [`角色卡 ${role}`, resolved.rolePath, resolved.roleError],
         ['入口', resolved.entryPath, resolved.entryError],
       ]) {
         if (error) {
@@ -3275,7 +3236,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   if (appHandover?.firstDelivery) return {};
   if (appHandover?.merged) state = loadSessionState(conversationId, env, 'antigravity');
   const automaticHandover = appHandover?.automatic || appPromptText(lastInput).startsWith(APP_HANDOVER_HEADER);
-  const handoverSourceId = !automaticHandover && (state.handoverFrom || extractHandoverSourceId(lastInput));
+  const handoverSourceId = !managed && !automaticHandover && (state.handoverFrom || extractHandoverSourceId(lastInput));
   if (
     handoverSourceId &&
     handoverSourceId !== conversationId &&
@@ -3320,7 +3281,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 
   const candidateGoal = (!automaticHandover || state.appHandover ? transcript.firstUserRequest : '') ||
     extractInitialUserGoal(lastInput);
-  if (!state.autoGoal && candidateGoal) {
+  if (!managed && !state.autoGoal && candidateGoal) {
     state.autoGoal = candidateGoal;
     dirty = true;
   }

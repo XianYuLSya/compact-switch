@@ -308,6 +308,7 @@ export function createMcpRuntime(core, {
     consumePendingCompactTicket,
     detectHost,
     futureAideSessionKey,
+    futureAideTaskId,
     inspectHostTranscript,
     isFutureAideManagedCli,
     isManagedSingleTurnCli,
@@ -318,6 +319,7 @@ export function createMcpRuntime(core, {
     resolveClaudeCallerSession,
     resolveFutureAideTurnSession,
     resolveRoleFiles,
+    resolveSessionRole,
     safeReadTextFile,
     saveSessionState,
     staleKeepWarning,
@@ -547,20 +549,21 @@ export function createMcpRuntime(core, {
     const directory = env.FUTUREAIDE_TURN_DIR?.trim();
     if (!directory) return false;
     try {
-      const role = state.role && safeReadTextFile(resolveRoleFiles(state.role, env).rolePath);
+      const role = resolveSessionRole(state, env);
+      const card = role && safeReadTextFile(resolveRoleFiles(role, env).rolePath);
       writeJsonAtomically(path.join(directory, 'compact-switch-request.json'), {
         version: 1,
         host,
         target: env.FUTUREAIDE_MANAGED_TARGET || null,
         agentId: env.FUTUREAIDE_PARENT_AGENT_ID || null,
-        taskId: env.FUTUREAIDE_TASK_ID || env.FUTUREAIDE_PARENT_TASK_ID || null,
+        taskId: futureAideTaskId(env) || null,
         runId: env.FUTUREAIDE_RUN_ID || env.FUTUREAIDE_PARENT_REQUEST_ID || null,
         sessionId: env.FUTUREAIDE_SESSION_ID || convId,
         ticket: pending.ticket,
         slashCommand: pending.slashCommand,
         continuePrompt: args.continuePrompt || null,
         keepChars,
-        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard: role?.ok ? role.text : '' },
+        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard: card?.ok ? card.text : '' },
         requestedAt: new Date().toISOString(),
       });
       return true;
@@ -712,7 +715,7 @@ export function createMcpRuntime(core, {
       ...(stale ? [stale] : []),
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
       `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
-      `- 角色 / 看板：role=${state.role ?? '未报'} ｜ board=${state.board ?? '未设'}`,
+      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ board=${state.board ?? '未设'}`,
       `- 自留原话（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
       ...(host === 'antigravity'
         ? [
@@ -759,7 +762,7 @@ export function createMcpRuntime(core, {
       throw new Error('Claude Code did not provide a session ID.');
     }
     const state = loadSessionState(convId, env, host);
-    if (!state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
+    if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
     state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
     const changed = applyUpdates(state, args);
 
@@ -837,7 +840,7 @@ export function createMcpRuntime(core, {
       residentChars: resident.totalChars,
       contextTokens: transcript.latestContextTokens,
       model: transcript.model || null,
-      role: state.role || null,
+      role: resolveSessionRole(state, env) || null,
       hasBoard: Boolean(state.board),
       ...(pending?.cardAction ? { cardAction: pending.cardAction } : {}),
       ...(pending?.ticket ? {

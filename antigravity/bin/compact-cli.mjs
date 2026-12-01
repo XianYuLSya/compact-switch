@@ -15,6 +15,7 @@ import {
   performProactiveHandover,
   reconcileHandoverConversations,
   resolveFutureAideTurnSession,
+  resolveSessionRole,
   saveSessionState,
   spawnDetachedHandoverReconciler,
 } from '../src/core.mjs';
@@ -89,7 +90,7 @@ if (!convId) {
 
 const state = loadSessionState(convId, process.env, host);
 let shouldSave = opts.cmd === 'save';
-if (!state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
+if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
 if (opts.role) {
   const cleanRole = String(opts.role).trim();
   if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
@@ -149,7 +150,7 @@ if (opts.cmd === 'restore' || opts.restore) {
         model: transcript.model ?? null,
         contextTokens: transcript.latestContextTokens,
         peakContextTokens: Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0),
-        role: state.role ?? null,
+        role: resolveSessionRole(state, process.env) ?? null,
         board: state.board ?? null,
         goal: state.goal || state.autoGoal || null,
         hasKeep: Boolean(state.keep),
