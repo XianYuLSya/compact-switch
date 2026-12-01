@@ -85,7 +85,7 @@ async function fixture(t, appTiming = {}) {
     if (worker.started) closers.push(worker.close);
     return worker;
   };
-  const status = id => runtime.handleToolCall('compact_switch_status', {}, request(id), ui).then(r => r.content[0].text);
+  const status = id => runtime.handleToolCall('compact_switch_status', { diagnose: true }, request(id), ui).then(r => r.content[0].text);
   return { homeDir, env, installed, runtime, start, startAppAutoCompactWorker, hostFile, config, disable,
     add, user, model, checkpoint, seed, job, compact, status, closers };
 }

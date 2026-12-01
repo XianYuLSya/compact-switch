@@ -108,12 +108,17 @@ test('running stdio server reloads core, runtime, and card changes without a res
     ['compact_switch_status', 'compact_switch_compact']);
   const goal = '  总目标 😀\r\n\t第二行  ';
   const keep = ' 原样进展 \n  尾部  ';
+  const emptyQuery = await send('tools/call', { name: 'compact_switch_status' });
+  assert.deepEqual(emptyQuery.result, { content: [{ type: 'text', text: '未保存' }] });
   const saved = await send('tools/call', { name: 'compact_switch_status', arguments: { goal, keep, paused: true } });
   assert.deepEqual(saved.result, { content: [{ type: 'text', text: '已保存' }] });
   const restored = await send('tools/call', { name: 'compact_switch_status', arguments: { restore: true } });
   assert.deepEqual(restored.result.content, [{ type: 'text', text: `${core.GOAL_MARK}\n${goal}\n\n${core.KEEP_MARK}\n${keep}` }]);
   assertRecoveryWithoutBilling(restored.result.content[0].text);
-  const query = await send('tools/call', { name: 'compact_switch_status' });
+  const plainQuery = await send('tools/call', { name: 'compact_switch_status' });
+  assert.deepEqual(plainQuery.result.content, restored.result.content);
+  assertRecoveryWithoutBilling(plainQuery.result.content[0].text);
+  const query = await send('tools/call', { name: 'compact_switch_status', arguments: { diagnose: true } });
   assert.match(query.result.content[0].text, /守护状态：已暂停/);
   await send('ping');
 
@@ -140,7 +145,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
   patchFile('src/core.mjs', "'1.4.0'", "'1.4.0-test-reload'");
   await new Promise(resolve => setTimeout(resolve, 750)); // Cross the former 500 ms poll interval.
   assert.deepEqual(messages.slice(start), [], 'An idle server must not emit reload notifications');
-  const status = await send('tools/call', { name: 'compact_switch_status' });
+  const status = await send('tools/call', { name: 'compact_switch_status', arguments: { diagnose: true } });
   assert.match(status.result.content[0].text, /1\.4\.0-test-reload/);
   expectChange(start, []);
 
@@ -419,7 +424,10 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
     assertRecoveryWithoutBilling(body);
     const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
     assert.equal(transcript.latestContextTokens, expectedCurrent);
-    const query = await runtime.handleToolCall('compact_switch_status');
+    const plainQuery = await runtime.handleToolCall('compact_switch_status');
+    assert.equal(plainQuery.content[0].text, body);
+    assertRecoveryWithoutBilling(plainQuery.content[0].text);
+    const query = await runtime.handleToolCall('compact_switch_status', { diagnose: true });
     if (expectedCurrent) assert.match(query.content[0].text, new RegExp(`${expectedCurrent.toLocaleString('en-US')} tokens`));
   };
   await assertRestored(173000);
@@ -573,7 +581,7 @@ test('board limit defaults to 1500 and stale keep warnings honor token and time 
   assert.match(payload.parts[0].note, /12 字/);
 
   const runtime = createMcpRuntime(core, { env, argv: [] });
-  const status = async () => (await runtime.handleToolCall('compact_switch_status')).content[0].text;
+  const status = async () => (await runtime.handleToolCall('compact_switch_status', { diagnose: true })).content[0].text;
   const now = Date.now();
   const hook = () => evaluateHookPayload({ conversationId: id }, env, now);
   write(1, 249999);
@@ -1558,7 +1566,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
       name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
     ])), {
       compact_switch_status: { goal: 'string', keep: 'string', restore: 'boolean' },
-      compact_switch_compact: { keep: 'string', goal: 'string', handover: 'boolean' },
+      compact_switch_compact: { keep: 'string', goal: 'string' },
     });
     for (const { description, inputSchema } of modelTools) {
       for (const value of [description, ...Object.values(inputSchema.properties).map(field => field.description)]) {

@@ -13,6 +13,7 @@ const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
 const queued = '已排队压缩，请结束本轮';
 const unavailable = '暂不可用，继续工作稍后再试';
 const saved = '已保存';
+const unsaved = '未保存';
 const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -221,7 +222,7 @@ const cardResource = {
 const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
-    description: '查询用量，保存或恢复进展',
+    description: '保存或取回目标与进展',
     inputSchema: {
       type: 'object',
       properties: {
@@ -253,10 +254,6 @@ const MODEL_TOOLS = [
         goal: {
           type: 'string',
           description: '总目标，空串清除',
-        },
-        handover: {
-          type: 'boolean',
-          description: '换新会话接力',
         },
       },
     },
@@ -782,6 +779,7 @@ export function createMcpRuntime(core, {
         transcript,
       });
       if (args.restore === true) return { content: [{ type: 'text', text: resident.text }] };
+      if (args.diagnose !== true) return { content: [{ type: 'text', text: resident.text || unsaved }] };
       const status = formatStatusReport(host, convId, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
       return { content: [{ type: 'text', text: status }] };
