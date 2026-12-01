@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   appCompactResumeText,
   appCompactStopOutcome,
@@ -5,52 +6,52 @@ import {
   bindAppHandoverTarget,
   buildAppHandoverPrompt,
   getAppCompactConversation,
+  hasAppNativePrefixThrough,
   isSafeConversationId,
+  loadSessionState,
+  normalizeAppCompactModel as effectiveModel,
   postAppConversationService,
   readAppCompactTranscript,
   readAppCompactTurn,
   runAppCompactJobEffect,
+  selectAppCompactExecution,
+  sendAppHandoverPrompt,
   updateAppCompactJob,
 } from './core.mjs';
 
 const HANDOVER_MARK = '（已交接）';
 const MODEL_UNAVAILABLE = 'source_model_unavailable';
-const FLASH_LITE_SELECTOR = 'flash_lite';
-const FLASH_LITE_MODEL = 'gemini-3.5-flash-lite';
-const INTERRUPTED_STEP = /^(?:CANCELLED|CANCELED|ABORTED|TURN_ABORTED|TASK_ABORTED)$/;
-const FAILED_STEP = /^(?:FAILED|ERROR|REJECTED)$/;
-const FAILED_TURN = /^(?:TURN_FAILED|TURN_REJECTED)$/;
+const IDLE = 'RUN_STATE_IDLE';
+const CANCELLING = 'RUN_STATE_CANCELLING';
+const INTERRUPTED = /^(?:CANCELLED|CANCELED|ABORTED|TURN_ABORTED|TASK_ABORTED)$/;
+const FAILED = /^(?:FAILED|ERROR|REJECTED|TURN_FAILED|TURN_REJECTED)$/;
 const MODEL_STARTED = /^(?:DONE|COMPLETED|SUCCESS|OK|RUNNING|IN_PROGRESS)$/;
+const STEP_ACTIVE = /^(?:RUNNING|IN_PROGRESS|PENDING|STARTED|QUEUED)$/;
+const MINUTE = 60_000;
+const DEFAULT_TIMING = {
+  nowMs: Date.now,
+  quietMs: 2 * MINUTE,
+  observationGapMs: MINUTE,
+  retryMs: [2 * MINUTE, 4 * MINUTE],
+  phaseDeadlineMs: 12 * MINUTE,
+  anomalyBudgetMs: 6 * MINUTE,
+  ticketDeadlineMs: 45 * MINUTE,
+};
 
 const waiting = reason => ({ status: 'waiting', reason });
+const superseded = reason => ({ status: 'superseded', reason });
 const completed = (newConversationId, reason) => ({
-  status: 'completed',
-  ...(newConversationId ? { newConversationId } : {}),
-  ...(reason ? { reason } : {}),
+  status: 'completed', newConversationId, ...(reason ? { reason } : {}),
 });
+const exhausted = (reason, newConversationId) => ({
+  status: 'exhausted', reason, ...(newConversationId ? { newConversationId } : {}),
+});
+const fenced = status => ['superseded', 'finished'].includes(status) ? superseded(status) : waiting(status);
 
-function fenced(result) {
-  return result.status === 'superseded' || result.status === 'finished'
-    ? { status: 'superseded', reason: result.status }
-    : waiting(result.status);
-}
-
-function rpcReason(error, reason) {
+function rpcReason(error, fallback) {
   if (error.statusCode === 401 || error.statusCode === 403) return 'permission_denied';
   if (error.statusCode === 404) return 'conversation_unavailable';
-  return reason;
-}
-
-function canWrite(key) {
-  try {
-    return typeof key.authorizeWrite === 'function' && key.authorizeWrite() === true;
-  } catch {
-    return false;
-  }
-}
-
-function conversationRpc(key, method, body) {
-  return postAppConversationService(method, body, key.env);
+  return fallback;
 }
 
 function projectOf(conversation) {
@@ -64,420 +65,666 @@ function titleOf(conversation) {
   return typeof title === 'string' && title.trim() ? title : undefined;
 }
 
-function selectorOf(conversation, sourceModel) {
-  const selector = conversation.metadata?.modelSelector ?? conversation.metadata?.model;
-  if (typeof selector === 'string' && selector.trim() === selector && selector) return selector;
-  // This pair was verified against the model recorded in an actual App run.
-  return sourceModel === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : sourceModel;
+function reportedModel(conversation) {
+  return conversation.metadata?.modelSelector ?? conversation.metadata?.model;
 }
 
-function effectiveModel(model) {
-  const id = model?.trim();
-  return id === FLASH_LITE_SELECTOR ? FLASH_LITE_MODEL : id;
-}
-
-function modelTurn(transcript, input) {
-  const { steps, latest } = readAppCompactTurn(transcript, input);
-  const planner = steps.filter(isPlannerModelStep);
-  return { steps, planner, latest };
-}
-
-function isPlannerModelStep(step) {
+function isPlanner(step) {
   return step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
 }
 
-function resumeFailed(input, turn, stopOutcome) {
-  return FAILED_STEP.test(input.status) ||
-    (turn.planner.length > 0 && turn.planner.every(step => FAILED_STEP.test(step.status))) ||
-    turn.steps.some(step => FAILED_TURN.test(step.type)) ||
-    stopOutcome === 'failed';
+function launchable(job) {
+  return !job.executionConversationId && !job.newConversationId && !job.resumeAttempt && !job.sourceWakeAttempt &&
+    !job.deliveryIssued?.resume && !job.deliveryIssued?.[MODEL_UNAVAILABLE];
 }
 
-function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
-  const transcript = readAppCompactTranscript({ conversationId: job.conversationId, env });
-  const compact = job.compactAttempt;
-  const resume = job.resumeAttempt;
-  const wake = job.createIntent?.wake;
-  if (!transcript.complete || transcript.lastStepIndex < Math.max(
-    job.armedAtStepIndex, compact?.watermark ?? -1, resume?.watermark ?? -1, wake?.sentAfter ?? -1,
-  )) return { result: waiting('source_transcript_unavailable') };
+function nativeSnapshot(transcript) {
+  return createHash('sha256').update(JSON.stringify([
+    transcript.complete, transcript.missing, transcript.lastStepIndex, transcript.steps,
+  ])).digest('hex');
+}
 
-  const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
-    (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
-  const inputs = steps.filter(step => step.text !== undefined);
-  const resumeText = resume && appCompactResumeText({ opRef: job.opRef, purpose: resume.purpose });
-  const wakeText = appCompactResumeText({ opRef: job.opRef, purpose: MODEL_UNAVAILABLE });
-  const compactInputs = [];
-  const resumeInputs = [];
-  let wakeInput;
+function denseFromZero(transcript) {
+  return transcript.complete && transcript.steps.length === transcript.lastStepIndex + 1 &&
+    transcript.steps.every((step, index) => step.stepIndex === index);
+}
+
+function reliablyEmpty(transcript) {
+  return transcript.steps.length === 0 && (transcript.missing === true || denseFromZero(transcript));
+}
+
+function nativeActive(transcript) {
+  return transcript.compactionRunning || STEP_ACTIVE.test(transcript.steps.at(-1)?.status);
+}
+
+function targetTurns(job, transcript, legacy) {
+  const byText = new Map();
+  if (legacy) byText.set(buildAppHandoverPrompt({ job }).trim(), { count: 0, watermark: -1 });
+  else {
+    for (const attempt of job.targetAttempt?.attempts ?? []) {
+      byText.set(buildAppHandoverPrompt({ job, attemptNo: attempt.count }).trim(), attempt);
+    }
+  }
+  const turns = [];
   let otherInput;
+  const inputs = transcript.steps.filter(step => step.isTurnInput);
   for (const input of inputs) {
-    if (input.text === '/compact' && input.stepIndex > compact?.firstWatermark &&
-      compactInputs.length < compact.count) {
-      compactInputs.push(input);
-    } else if (input.text === resumeText && input.stepIndex > resume.firstWatermark &&
-      resumeInputs.length < (resume.count ?? 1)) {
-      resumeInputs.push(input);
-    } else if (input.text === wakeText && input.stepIndex > wake?.sentAfter && !wakeInput) {
-      wakeInput = input;
-    } else {
+    const attempt = byText.get(input.text);
+    if (!attempt || input.stepIndex <= attempt.watermark ||
+        turns.some(turn => turn.attempt.count === attempt.count)) {
       otherInput = input;
       break;
     }
+    const turn = readAppCompactTurn(transcript, input);
+    const planner = turn.steps.filter(step => isPlanner(step) && ['DONE', 'RUNNING'].includes(step.status));
+    const model = effectiveModel(job.createIntent?.sourceModel);
+    const models = planner.map(step => effectiveModel(step.model)).filter(Boolean);
+    const stop = appCompactStopOutcome(job, transcript, input, 'target');
+    const cancelled = stop === 'cancelled' || INTERRUPTED.test(input.status) ||
+      turn.steps.some(step => INTERRUPTED.test(step.type) || INTERRUPTED.test(step.status));
+    const failed = stop === 'failed' || FAILED.test(input.status) ||
+      turn.steps.some(step => FAILED.test(step.type) || (isPlanner(step) && FAILED.test(step.status)));
+    turns.push({
+      attempt,
+      cancelled,
+      failed,
+      modelUnavailable: planner.length > 0 && models.length === 0,
+      mismatch: !!model && models.some(value => value !== model),
+      verified: input.status === 'DONE' && !!model && models.includes(model) &&
+        models.every(value => value === model) && hasAppNativePrefixThrough(transcript, input.stepIndex),
+      terminal: planner.some(step => step.status === 'DONE' && !step.hasToolCalls),
+    });
   }
-
-  const resumeTurns = resumeInputs.map(input => ({
-    input, turn: modelTurn(transcript, input), stopOutcome: appCompactStopOutcome(job, transcript, input),
-  }));
-  const failedResumeSteps = new Set(resumeTurns.flatMap(({ turn }) => turn.steps.filter(step =>
-    !INTERRUPTED_STEP.test(step.type) && !INTERRUPTED_STEP.test(step.status) &&
-    (FAILED_TURN.test(step.type) || (isPlannerModelStep(step) && FAILED_STEP.test(step.status))))
-    .map(step => step.stepIndex)));
-  const state = conversation.state?.runState;
-  if (state === 'RUN_STATE_CANCELLING' ||
-    resumeTurns.some(({ input, stopOutcome }) => INTERRUPTED_STEP.test(input.status) || stopOutcome === 'cancelled') ||
-    (wakeInput && (INTERRUPTED_STEP.test(wakeInput.status) ||
-      appCompactStopOutcome(job, transcript, wakeInput, true) === 'cancelled')) ||
-    transcript.lifecycleEvents.some(event =>
-    event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
-    (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs) && !failedResumeSteps.has(event.stepIndex))) {
-    return { result: { status: 'superseded', reason: 'source_cancelled' } };
-  }
-  const started = (input, turn) => input.status === 'DONE' &&
-    turn.planner.some(step => MODEL_STARTED.test(step.status));
-  if (resumeTurns.some(({ input, turn }) => started(input, turn))) {
-    return { result: completed(undefined, 'source_resumed') };
-  }
-  if (otherInput) return { result: { status: 'superseded', reason: 'source_user_input' } };
-  if (wake) {
-    const observed = wakeInput && started(wakeInput, modelTurn(transcript, wakeInput));
-    return { result: waiting(observed ? 'source_wake_observed' : 'source_wake_pending') };
-  }
-  if (resume) {
-    const exhausted = job.resumeExhausted;
-    const failedInputs = exhausted?.inputStepIndexes;
-    const legacyUnaccounted = resume.count > 1 && resume.deliveryPolicy !== 2 && resumeInputs.length < resume.count;
-    const notDelivered = exhausted?.basis === 'not_delivered' && resumeInputs.length === 0 &&
-      ((resume.outcome === 'not_sent' && (resume.count === 1 || resume.deliveryPolicy === 2)) ||
-        (resume.outcome === 'rejected' && resume.deliveryPolicy === 2));
-    const rejectedTurn = !legacyUnaccounted && exhausted?.basis === 'turn_failed' && Array.isArray(failedInputs) &&
-      failedInputs.length > 0 && failedInputs.length === resumeTurns.length &&
-      resumeTurns.every(({ input, turn, stopOutcome }, i) =>
-        input.stepIndex === failedInputs[i] && resumeFailed(input, turn, stopOutcome));
-    // A's two IDLE observations cover only the input steps in its snapshot.
-    // A late copy needs fresh observations unless it already proves a turn.
-    if ((!notDelivered && !rejectedTurn) || !Number.isSafeInteger(exhausted.stepIndex) ||
-      !Number.isFinite(exhausted.observedAtMs) || exhausted.observedAtMs <= 0 ||
-      exhausted.stepIndex < (resume.watermark ?? resume.firstWatermark) ||
-      transcript.lastStepIndex < exhausted.stepIndex ||
-      resumeInputs.at(-1)?.stepIndex > exhausted.stepIndex) {
-      return { result: waiting('source_resume_unconfirmed') };
-    }
-  }
-  if (state !== 'RUN_STATE_IDLE' || !steps.some(step => step.stepIndex === transcript.terminalStepIndex)) {
-    return { result: waiting('source_not_idle') };
-  }
-  if (checkCheckpoint && !job.resumeAttempt && steps.some(step => step.type === 'CHECKPOINT' &&
-    step.source === 'SYSTEM' && step.status === 'DONE' && compactInputs.some(input => input.stepIndex < step.stepIndex))) {
-    return { result: waiting('source_checkpoint_observed') };
-  }
-  return { transcript: { ...transcript, steps } };
+  return { turns, otherInput };
 }
 
-function writeIntent(key, before, patch) {
+function targetState(job, target, transcript, legacy) {
+  const intent = job.createIntent;
+  const runState = target.state?.runState;
+  if (target.annotations?.archived === true) return { result: superseded('target_archived') };
+  if (runState === CANCELLING) return { result: superseded('target_cancelled') };
+  if (intent?.projectId === undefined || projectOf(target) !== intent.projectId) {
+    return { result: waiting('target_project_unconfirmed') };
+  }
+  const model = effectiveModel(reportedModel(target));
+  if (!legacy && model && model !== effectiveModel(intent.sourceModel)) {
+    return { result: waiting('target_model_mismatch') };
+  }
+  if (!transcript.complete && transcript.missing !== true) return { result: waiting('target_transcript_unavailable') };
+  const { turns, otherInput } = targetTurns(job, transcript, legacy);
+  if (turns.some(turn => turn.cancelled)) return { result: superseded('target_cancelled') };
+  const verified = turns.find(turn => turn.verified && !turn.cancelled);
+  if (verified) return { verified, otherInput };
+  if (otherInput) return { result: superseded('target_user_input') };
+  if (turns.some(turn => turn.mismatch)) return { result: waiting('target_model_mismatch') };
+  if (turns.some(turn => turn.modelUnavailable)) return { result: waiting('target_model_unconfirmed') };
+  if (runState !== IDLE || nativeActive(transcript)) return { result: waiting('target_not_idle') };
+  if (!reliablyEmpty(transcript) && !denseFromZero(transcript)) return { result: waiting('target_steps_unconfirmed') };
+  if (legacy) return { result: waiting(turns.length ? 'target_turn_pending' : 'target_prompt_pending') };
+  return {};
+}
+
+function sourceState(job, conversation, transcript) {
+  const state = conversation.state?.runState;
+  if (conversation.annotations?.archived === true) return superseded('source_archived');
+  if (state === CANCELLING) return superseded('source_cancelled');
+  if (!transcript.complete || transcript.lastStepIndex < job.armedAtStepIndex) return waiting('source_transcript_unavailable');
+  const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex);
+  let compacts = 0;
+  const legacyResume = job.resumeAttempt && appCompactResumeText({ opRef: job.opRef, purpose: job.resumeAttempt.purpose });
+  for (const step of steps.filter(step => step.isTurnInput)) {
+    if (step.text === '/compact' && step.stepIndex > job.compactAttempt?.firstWatermark &&
+        compacts < job.compactAttempt.count) {
+      compacts++;
+    } else if (step.text !== legacyResume || step.text === undefined) {
+      return superseded('source_user_input');
+    }
+  }
+  if (steps.some(step => INTERRUPTED.test(step.type) || INTERRUPTED.test(step.status))) return superseded('source_cancelled');
+  if (state !== IDLE || nativeActive(transcript)) return waiting('source_not_idle');
+  if (steps.length !== transcript.lastStepIndex - job.armedAtStepIndex ||
+      !steps.every((step, index) => step.stepIndex === job.armedAtStepIndex + index + 1)) {
+    return waiting('source_steps_unconfirmed');
+  }
+}
+
+async function readSource(key, job) {
+  if (key.readSource) {
+    const source = await key.readSource();
+    if (source.status === 'resumed') return { result: completed(undefined, source.reason) };
+    return source.status === 'ok' ? source : { result: source };
+  }
+  const conversation = await getAppCompactConversation(key);
+  const transcript = readAppCompactTranscript(key);
+  return { conversation, transcript, result: sourceState(job, conversation, transcript) };
+}
+
+function stillAuthorized(key, job, source, target, progress) {
+  const now = key.timing.nowMs();
+  if (key.authorizeWrite?.() !== true || deadlineReached(key, job, progress, now) ||
+      anomalySpent(progress, now) >= key.timing.anomalyBudgetMs) return false;
+  if (source.conversation.state?.runState !== IDLE || source.conversation.annotations?.archived === true ||
+      nativeActive(source.transcript) ||
+      nativeSnapshot(readAppCompactTranscript(key)) !== nativeSnapshot(source.transcript)) return false;
+  if (!target) return true;
+  const { conversation, transcript } = target;
+  const nativeKey = { conversationId: conversation.id, env: key.env };
+  return conversation.state?.runState === IDLE && conversation.annotations?.archived !== true &&
+    !nativeActive(transcript) && !loadSessionState(conversation.id, key.env).paused &&
+    nativeSnapshot(readAppCompactTranscript(nativeKey)) === nativeSnapshot(transcript);
+}
+
+function deadlineReached(key, job, progress, now) {
+  return now >= job.createdAtMs + key.timing.ticketDeadlineMs ||
+    now >= progress.startedAtMs + key.timing.phaseDeadlineMs;
+}
+
+function anomalySpent(progress, now) {
+  return progress.anomalyMs + (progress.abnormal ? Math.max(0, now - progress.checkedAtMs) : 0);
+}
+
+function saveProgress(key, job, patch, progressPatch = {}) {
   let changed = false;
-  const result = updateAppCompactJob({
+  const before = job.handoverProgress;
+  const now = key.timing.nowMs();
+  const handedOver = updateAppCompactJob({
     ...key,
-    update: job => {
-      const current = job.createIntent;
-      if (job.newConversationId || !sameIntent(current, before)) return;
+    nowMs: now,
+    update: current => {
+      if (current.handoverProgress?.revision !== before?.revision) return undefined;
       changed = true;
-      return { createIntent: patch ? { ...current, ...patch } : undefined };
+      return {
+        ...patch,
+        handoverProgress: {
+          ...before, ...progressPatch,
+          revision: (before?.revision ?? 0) + 1,
+          lastCheckedAtMs: now,
+        },
+      };
     },
   });
-  if (result.status !== 'ok') return fenced(result);
-  return changed ? undefined : waiting('handover_progress_changed');
+  if (handedOver.status !== 'ok') return { result: fenced(handedOver.status) };
+  return changed ? { job: handedOver.job } : { result: waiting('handover_progress_changed') };
 }
 
-function sameIntent(current, before) {
-  return current?.stage === before?.stage && current?.model === before?.model &&
-    current?.responseId === before?.responseId && current?.wake?.sentAfter === before?.wake?.sentAfter &&
-    current?.retryAtMs === before?.retryAtMs && current?.rejectedBy === before?.rejectedBy &&
-    current?.deliveryPolicy === before?.deliveryPolicy;
-}
-
-async function findTaggedTarget(key, intent) {
-  const candidates = new Set();
-  let pageToken;
-  const pages = new Set();
-  do {
-    const response = await conversationRpc(key, 'ListConversations', {
-      includeArchived: true,
-      pageSize: 100,
-      projectId: intent.projectId,
-      ...(pageToken ? { pageToken } : {}),
-    });
-    if (!Array.isArray(response?.conversations)) return { status: 'incomplete' };
-    for (const item of response.conversations) {
-      const conversation = item?.conversation ?? item;
-      const tags = conversation?.metadata?.tags;
-      if (isSafeConversationId(conversation?.id) && conversation.id !== key.conversationId &&
-        projectOf(conversation) === intent.projectId && Array.isArray(tags) && tags.includes(intent.tag)) {
-        candidates.add(conversation.id);
-      }
-    }
-    pageToken = response?.nextPageToken;
-    if (candidates.size > 1) return { status: 'ambiguous' };
-    if (pageToken === undefined || pageToken === '') break;
-    if (typeof pageToken !== 'string' || pages.has(pageToken) || pages.size >= 9) return { status: 'incomplete' };
-    pages.add(pageToken);
-  } while (true);
-  return candidates.size === 1 ? { status: 'found', id: [...candidates][0] } : { status: 'absent' };
-}
-
-function writeTitleAttempt(key, newConversationId, before, next) {
-  let changed = false;
-  const result = updateAppCompactJob({ ...key, update: job => {
-    const current = job.sourceTitleAttempt;
-    if (job.newConversationId !== newConversationId || current?.count !== before?.count ||
-      current?.outcome !== before?.outcome) return;
-    changed = true;
-    return { sourceTitleAttempt: next };
-  } });
-  if (result.status !== 'ok') return fenced(result);
-  if (!changed) return waiting('handover_progress_changed');
-}
-
-async function finishTarget(key, job, newConversationId, fromTag = false) {
-  const intent = job.createIntent;
-  const target = await getAppCompactConversation({ ...key, conversationId: newConversationId });
-  if (projectOf(target) !== intent.projectId) return waiting('target_project_unconfirmed');
-  if (fromTag && !(Array.isArray(target.metadata?.tags) && target.metadata.tags.includes(intent.tag))) {
-    return waiting('target_tag_unconfirmed');
-  }
-
-  const transcript = readAppCompactTranscript({ conversationId: newConversationId, env: key.env });
-  const first = transcript.steps.find(step => step.isTurnInput);
-  if (!transcript.complete || !first) return waiting('target_prompt_pending');
-  if (first.text !== buildAppHandoverPrompt({ job }).trim()) {
-    return waiting('target_prompt_mismatch');
-  }
-  const { planner, latest } = modelTurn(transcript, first);
-  const running = latest && target.state?.runState === 'RUN_STATE_RUNNING';
-  const started = planner.filter(step => MODEL_STARTED.test(step.status));
-  if (first.status !== 'DONE' || (!running && started.length === 0)) return waiting('target_turn_pending');
-  const models = started.map(step => effectiveModel(step.model)).filter(Boolean);
-  if (models.length === 0) return waiting('target_model_unconfirmed');
-  if (models.some(model => model !== effectiveModel(intent.sourceModel))) return waiting('target_model_mismatch');
-
-  const source = await getAppCompactConversation(key);
-  if (projectOf(source) !== intent.projectId) return waiting('source_project_unconfirmed');
-  const binding = runAppCompactJobEffect({
-    ...key,
-    run: current => sourceEvidence(current, source, key.env).result,
+function startStage(key, job, stage, fields = {}) {
+  if (job.handoverProgress?.stage === stage) return { job };
+  const now = key.timing.nowMs();
+  const previousStart = job.sourceProgress?.stage === stage ? job.sourceProgress.startedAtMs : undefined;
+  return saveProgress(key, job, {}, {
+    stage, startedAtMs: previousStart ?? now,
+    anomalyMs: 0, abnormal: false, reason: undefined, checkedAtMs: now, quiet: undefined, ...fields,
   });
-  if (binding.status !== 'ok') return fenced(binding);
-  if (binding.value) return binding.value;
+}
 
-  const bound = bindAppHandoverTarget({ ...key, newConversationId });
-  if (bound.status !== 'ok') return fenced(bound);
-  const title = titleOf(source);
-  if (!title) return waiting('source_title_unavailable');
-  if (title.endsWith(HANDOVER_MARK) || title !== intent.sourceTitle) return completed(newConversationId);
+function outcomeAtLimit(job, reason) {
+  return job.handoverProgress.stage === 'title'
+    ? completed(job.newConversationId, 'source_title_unconfirmed')
+    : exhausted(reason, job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId);
+}
 
-  const previous = bound.job.sourceTitleAttempt;
-  if (previous && !['not_sent', 'rejected'].includes(previous.outcome)) return waiting('source_title_pending');
-  if (previous?.reason === 'permission_denied' && previous.owner === key.owner.instanceId) {
-    return waiting('permission_denied');
+function wait(key, job, reason, abnormal, progressPatch) {
+  const progress = job.handoverProgress;
+  const now = key.timing.nowMs();
+  const anomalyMs = anomalySpent(progress, now);
+  const saved = saveProgress(key, job, {}, {
+    ...progressPatch,
+    ...(abnormal ? { quiet: undefined } : {}),
+    anomalyMs, abnormal, reason, checkedAtMs: now,
+  });
+  if (saved.result) return saved.result;
+  if (deadlineReached(key, job, progress, now) || anomalyMs >= key.timing.anomalyBudgetMs) {
+    return outcomeAtLimit(job, reason);
   }
-  const attempt = { count: (previous?.count ?? 0) + 1, outcome: 'unknown', owner: key.owner.instanceId };
-  const prepared = writeTitleAttempt(key, newConversationId, previous, attempt);
-  if (prepared) return prepared;
+  return { ...waiting(reason), abnormal };
+}
 
-  const effect = runAppCompactJobEffect({
+function effect(key, job, source, target, run) {
+  return runAppCompactJobEffect({
     ...key,
     run: current => {
-      const { result } = sourceEvidence(current, source, key.env);
-      if (result) return { blocked: result };
-      if (current.newConversationId !== newConversationId) return { blocked: waiting('target_conflict') };
-      if (!canWrite(key)) return { blocked: waiting('write_unauthorized') };
-      return { request: conversationRpc(key, 'UpdateConversation', {
-        conversationId: key.conversationId,
-        annotations: { title: title + HANDOVER_MARK },
-      }) };
+      if (current.handoverProgress.revision !== job.handoverProgress.revision ||
+          !stillAuthorized(key, current, source, target, current.handoverProgress)) return undefined;
+      return run(current);
     },
   });
-  if (effect.status !== 'ok') return fenced(effect);
-  if (effect.value.blocked) {
-    return writeTitleAttempt(key, newConversationId, attempt, { ...attempt, outcome: 'not_sent' }) ?? effect.value.blocked;
-  }
-  let delivery;
-  try {
-    await effect.value.request;
-    delivery = { outcome: 'submitted' };
-  } catch (error) {
-    delivery = appRpcDelivery(error);
-  }
-  const recorded = writeTitleAttempt(key, newConversationId, attempt, { ...attempt, ...delivery });
-  if (recorded) return recorded;
-  if (delivery.reason === 'permission_denied') return waiting(delivery.reason);
-  const reread = await getAppCompactConversation(key);
-  const checked = runAppCompactJobEffect({
-    ...key,
-    run: current => sourceEvidence(current, reread, key.env).result,
-  });
-  if (checked.status !== 'ok') return fenced(checked);
-  if (checked.value) return checked.value;
-  const updatedTitle = titleOf(reread);
-  return updatedTitle && updatedTitle !== title ? completed(newConversationId) : waiting('source_title_pending');
 }
 
-function deferToSourceWake(key, job, reason) {
-  return writeIntent(key, job.createIntent, { opRef: job.opRef, stage: 'model_unavailable', reason }) ??
-    waiting(MODEL_UNAVAILABLE);
+function tagged(conversation, sourceId, intent) {
+  return isSafeConversationId(conversation?.id) && conversation.id !== sourceId &&
+    projectOf(conversation) === intent.projectId && Array.isArray(conversation.metadata?.tags) &&
+    conversation.metadata.tags.includes(intent.tag);
+}
+
+async function scanTargets(key, job) {
+  const intent = job.createIntent;
+  let scan = intent.scan ?? { pageTokens: [], candidateIds: [], emptyAtMs: null };
+  if (scan.complete) return { job };
+  for (let page = 0; page < 10; page++) {
+    if (deadlineReached(key, job, job.handoverProgress, key.timing.nowMs())) break;
+    let response;
+    try {
+      response = await postAppConversationService('ListConversations', {
+        includeArchived: true, projectId: intent.projectId, pageSize: 100,
+        ...(scan.nextPageToken ? { pageToken: scan.nextPageToken } : {}),
+      }, key.env);
+    } catch (error) {
+      return { result: wait(key, job, rpcReason(error, 'creation_scan_unavailable'), true) };
+    }
+    const next = response?.nextPageToken;
+    const tail = next === undefined || next === '';
+    if (!Array.isArray(response?.conversations) || (!tail && (typeof next !== 'string' || scan.pageTokens.includes(next)))) {
+      return { result: wait(key, job, 'creation_scan_incomplete', true) };
+    }
+    const found = response.conversations.map(item => item?.conversation ?? item)
+      .filter(item => tagged(item, key.conversationId, intent)).map(item => item.id);
+    const candidateIds = [...new Set([...scan.candidateIds, ...found])];
+    scan = {
+      ...scan, candidateIds, complete: tail, nextPageToken: tail ? undefined : next,
+      pageTokens: tail ? [] : [...scan.pageTokens, next],
+      ...(tail ? { completedAtMs: key.timing.nowMs() } : {}),
+    };
+    const saved = saveProgress(key, job, { createIntent: { ...job.createIntent, scan } });
+    if (saved.result) return saved;
+    job = saved.job;
+    if (tail) return { job };
+  }
+  return { result: wait(key, job, 'creation_scan_pending', false) };
+}
+
+async function prepareCreation(key, job, source) {
+  if (!launchable(job)) return exhausted('execution_already_selected', job.executionConversationId);
+  const projectId = projectOf(source.conversation);
+  if (projectId === undefined) return wait(key, job, 'source_project_unconfirmed', true);
+  if (projectId === null) return exhausted(MODEL_UNAVAILABLE);
+  const sourceModel = source.transcript.steps.findLast(step =>
+    isPlanner(step) && MODEL_STARTED.test(step.status) && effectiveModel(step.model))?.model;
+  const reported = reportedModel(source.conversation);
+  const model = effectiveModel(reported) ? reported.trim() :
+    (effectiveModel(sourceModel) === 'gemini-3.5-flash-lite' ? 'flash_lite' : sourceModel?.trim());
+  if (!effectiveModel(sourceModel) || effectiveModel(model) !== effectiveModel(sourceModel)) {
+    return exhausted(MODEL_UNAVAILABLE);
+  }
+  const sourceTitle = titleOf(source.conversation);
+  if (!sourceTitle) return wait(key, job, 'source_title_unavailable', true);
+  const intent = {
+    opRef: job.opRef, tag: `compact-switch-${job.opRef}`, stage: 'ready', mode: 'empty',
+    projectId, sourceTitle, sourceModel, model, attempts: [],
+  };
+  const prepared = saveProgress(key, job, { createIntent: intent });
+  if (prepared.result) return prepared.result;
+  return createTarget(key, prepared.job, source);
 }
 
 async function createTarget(key, job, source) {
   const intent = job.createIntent;
-  const submitted = { ...intent, stage: 'submitted', deliveryPolicy: 2, retryAtMs: undefined, rejectedBy: undefined };
-  const preparation = writeIntent(key, intent, submitted);
-  if (preparation) return preparation;
-  const effect = runAppCompactJobEffect({
-    ...key,
-    run: current => {
-      if (current.newConversationId || !sameIntent(current.createIntent, submitted)) {
-        return { blocked: waiting('handover_progress_changed') };
-      }
-      const { result } = sourceEvidence(current, source, key.env, true);
-      if (result) return { blocked: result };
-      if (!canWrite(key)) return { blocked: waiting('write_unauthorized') };
-      return { request: conversationRpc(key, 'CreateConversation', {
-        projectId: intent.projectId,
-        title: intent.sourceTitle + '（续）',
-        model: intent.model,
-        tags: [intent.tag],
-        prompt: [{ text: buildAppHandoverPrompt({ job: current }) }],
-      }) };
-    },
+  const now = key.timing.nowMs();
+  const previous = intent.attempts.at(-1);
+  let model = intent.model;
+  if (previous?.reason === 'model_rejected' && effectiveModel(model) === 'gemini-3.5-flash-lite') {
+    model = model === 'flash_lite' ? 'gemini-3.5-flash-lite' : 'flash_lite';
+  }
+  const attempt = { count: intent.attempts.length + 1, sentAtMs: now, outcome: 'unknown', owner: key.owner.instanceId };
+  if (attempt.count > 2 || !launchable(job)) return exhausted('creation_budget_exhausted');
+  const next = { ...intent, stage: 'submitted', model, attempts: [...intent.attempts, attempt], scan: undefined };
+  const prepared = saveProgress(key, job, { createIntent: next });
+  if (prepared.result) return prepared.result;
+  const active = prepared.job;
+  const request = effect(key, active, source, undefined, current => {
+    if (!launchable(current) || current.phase === 'source_wake') return;
+    return postAppConversationService('CreateConversation', {
+      projectId: intent.projectId, title: intent.sourceTitle + '（续）', model, tags: [intent.tag],
+    }, key.env);
   });
-  if (effect.status !== 'ok') return fenced(effect);
-  if (!effect.value.request) {
-    const { blocked } = effect.value;
-    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : { ...intent, deliveryPolicy: intent.deliveryPolicy };
-    return writeIntent(key, submitted, reset) ?? blocked;
+  if (request.status !== 'ok') return fenced(request.status);
+  let delivery = { outcome: 'not_sent', reason: 'write_unauthorized' };
+  let responseId;
+  if (request.value) {
+    try {
+      const response = await request.value;
+      const id = response?.conversation?.id ?? response?.id;
+      if (isSafeConversationId(id) && id !== key.conversationId) responseId = id;
+      delivery = { outcome: responseId ? 'submitted' : 'unknown' };
+    } catch (error) {
+      delivery = appRpcDelivery(error);
+    }
   }
-  let response;
+  const recorded = saveProgress(key, active, {
+    createIntent: request.value ? {
+      ...next, ...(responseId ? { responseId } : {}), attempts: [...intent.attempts, { ...attempt, ...delivery }],
+    } : intent,
+  });
+  if (recorded.result) return recorded.result;
+  return wait(key, recorded.job, responseId ? 'creation_confirmed' : delivery.reason ?? 'creation_unconfirmed',
+    !request.value || delivery.reason === 'permission_denied');
+}
+
+async function selectTarget(key, job, id, extraTargetIds) {
+  const intent = job.createIntent;
+  let conversation;
   try {
-    response = await effect.value.request;
+    conversation = await getAppCompactConversation({ ...key, conversationId: id });
   } catch (error) {
-    const { outcome, reason } = appRpcDelivery(error);
-    if (outcome === 'not_sent') return writeIntent(key, submitted, { stage: 'ready' }) ?? waiting('creation_not_sent');
-    if (reason === 'model_rejected') {
-      return writeIntent(key, submitted, { stage: 'model_rejected' }) ?? waiting('model_rejected');
-    }
-    if (reason === 'rate_limited') {
-      const delay = Math.min((intent.rateLimitDelayMs ?? 500) * 2, 30_000);
-      return writeIntent(key, submitted, {
-        stage: 'ready', retryAtMs: Date.now() + delay, rateLimitDelayMs: delay,
-      }) ?? waiting('creation_rate_limited');
-    }
-    if (outcome === 'rejected') {
-      return writeIntent(key, submitted, { stage: 'rejected', reason, rejectedBy: key.owner.instanceId }) ?? waiting(reason);
-    }
-    return waiting('creation_unconfirmed');
+    return wait(key, job, rpcReason(error, 'target_rpc_unavailable'), true);
   }
-  const id = response?.conversation?.id ?? response?.id;
-  if (!isSafeConversationId(id) || id === key.conversationId) return waiting('creation_unconfirmed');
-  const recorded = writeIntent(key, submitted, { responseId: id });
-  if (recorded?.status === 'superseded') return recorded;
-  const current = runAppCompactJobEffect({ ...key, run: active => active });
-  if (current.status !== 'ok') return fenced(current);
-  if (current.value.newConversationId && current.value.newConversationId !== id) return waiting('target_conflict');
-  return finishTarget(key, current.value, id);
+  if (!tagged(conversation, key.conversationId, intent)) return wait(key, job, 'target_tag_unconfirmed', true);
+  const transcript = readAppCompactTranscript({ conversationId: id, env: key.env });
+  const state = targetState(job, conversation, transcript, false);
+  if (state.result) return state.result.status === 'waiting' ? wait(key, job, state.result.reason, true) : state.result;
+  if (!reliablyEmpty(transcript)) return wait(key, job, 'target_empty_unconfirmed', true);
+  const source = await readSource(key, job);
+  if (source.result) return source.result.status === 'waiting' ? wait(key, job, source.result.reason, true) : source.result;
+  if (projectOf(source.conversation) !== intent.projectId) return wait(key, job, 'source_project_unconfirmed', true);
+  const prepared = saveProgress(key, job, { createIntent: { ...intent, extraTargetIds } });
+  if (prepared.result) return prepared.result;
+  const selected = selectAppCompactExecution({
+    ...key,
+    executionConversationId: id,
+    authorizeWrite: current => current.handoverProgress?.revision === prepared.job.handoverProgress.revision &&
+      stillAuthorized(key, current, source, { conversation, transcript }, current.handoverProgress),
+  });
+  if (selected.status === 'write_unauthorized') return wait(key, prepared.job, selected.status, true);
+  if (selected.status !== 'ok') return fenced(selected.status);
+  const transition = startStage(key, selected.job, 'target');
+  return transition.result ?? waiting('target_selected');
+}
+
+async function reconcileCreation(key, job, source, legacy) {
+  const intent = job.createIntent;
+  if (intent.opRef !== job.opRef || typeof intent.projectId !== 'string' || !intent.projectId || !intent.tag) {
+    return wait(key, job, 'creation_intent_unconfirmed', true);
+  }
+  if (!legacy && intent.responseId && (intent.attempts.length === 1 || intent.scan?.complete)) {
+    const ids = intent.scan?.candidateIds ?? [];
+    return selectTarget(key, job, intent.responseId, ids.filter(id => id !== intent.responseId));
+  }
+  if (!legacy && !intent.attempts.length) return createTarget(key, job, source);
+
+  const now = key.timing.nowMs();
+  const previous = intent.attempts?.at(-1);
+  const scan = intent.scan;
+  if (!legacy && !intent.responseId && previous.outcome !== 'unknown' && now < previous.sentAtMs + key.timing.quietMs) {
+    return wait(key, job, 'creation_visibility_wait', false);
+  }
+  if (scan?.emptyAtMs !== null && scan?.emptyAtMs !== undefined && now < scan.emptyAtMs + key.timing.quietMs) {
+    return wait(key, job, 'creation_visibility_wait', false);
+  }
+  const found = await scanTargets(key, job);
+  if (found.result) return found.result;
+  const scanned = found.job;
+  const verifiedScan = scanned.createIntent.scan;
+  const ids = [...new Set([
+    ...(intent.responseId ? [intent.responseId] : []),
+    ...verifiedScan.candidateIds,
+  ])];
+  if (legacy) {
+    if (ids.length === 1) return progressTarget(key, scanned, ids[0], true, true);
+    // Unknown legacy creates may already have run a task. A new scan may find
+    // the old target, but an empty scan cannot release the ticket to the source.
+    const continued = saveProgress(key, scanned, { createIntent: { ...scanned.createIntent, scan: undefined } });
+    if (continued.result) return continued.result;
+    return wait(key, continued.job, ids.length ? 'legacy_target_ambiguous' : 'legacy_creation_unconfirmed', true);
+  }
+  if (ids.length) {
+    const id = ids[0];
+    return selectTarget(key, scanned, id, ids.filter(value => value !== id));
+  }
+  if (previous?.outcome === 'unknown' && verifiedScan.emptyAtMs === null) {
+    const prepared = saveProgress(key, scanned, { createIntent: {
+      ...scanned.createIntent, scan: { pageTokens: [], candidateIds: [], emptyAtMs: verifiedScan.completedAtMs },
+    } });
+    if (prepared.result) return prepared.result;
+    return wait(key, prepared.job, 'creation_visibility_wait', false);
+  }
+  if (now < previous.sentAtMs + key.timing.quietMs) return wait(key, scanned, 'creation_visibility_wait', false);
+  const fresh = await readSource(key, scanned);
+  if (fresh.result) {
+    return fresh.result.status === 'waiting' ? wait(key, scanned, fresh.result.reason, true) : fresh.result;
+  }
+  if (projectOf(fresh.conversation) !== intent.projectId) return wait(key, scanned, 'source_project_unconfirmed', true);
+  if (previous.reason === 'permission_denied' && previous.owner === key.owner.instanceId) {
+    return wait(key, scanned, 'permission_denied', true);
+  }
+  if (intent.attempts.length >= 2 || (previous.reason === 'model_rejected' && effectiveModel(intent.model) !== 'gemini-3.5-flash-lite')) {
+    return launchable(scanned) && key.authorizeWrite?.() === true
+      ? exhausted(MODEL_UNAVAILABLE) : wait(key, scanned, 'write_unauthorized', true);
+  }
+  return createTarget(key, scanned, fresh);
+}
+
+function quietObservation(key, job, transcript) {
+  const now = key.timing.nowMs();
+  const fingerprint = nativeSnapshot(transcript);
+  const previous = job.handoverProgress.quiet;
+  const same = previous?.fingerprint === fingerprint && now - previous.checkedAtMs <= key.timing.observationGapMs;
+  return { fingerprint, checkedAtMs: now, sinceMs: same ? previous.sinceMs : now };
+}
+
+async function sendTarget(key, job, source, target) {
+  const prior = job.targetAttempt;
+  const now = key.timing.nowMs();
+  const attempt = {
+    count: (prior?.count ?? 0) + 1,
+    sentAtMs: now,
+    watermark: target.transcript.lastStepIndex,
+    outcome: 'unknown',
+  };
+  const attempts = [...(prior?.attempts ?? []), attempt];
+  const targetAttempt = { count: attempt.count, attempts };
+  const prepared = saveProgress(key, job, { targetAttempt }, { quiet: undefined });
+  if (prepared.result) return prepared.result;
+  const active = prepared.job;
+  let delivery;
+  let reason;
+  try {
+    const result = await sendAppHandoverPrompt({
+      ...key, targetId: target.conversation.id, attemptNo: attempt.count,
+      authorizeWrite: current => current.handoverProgress?.revision === active.handoverProgress.revision &&
+        stillAuthorized(key, current, source, target, current.handoverProgress),
+    });
+    if (result.status === 'ok') delivery = { outcome: 'submitted' };
+    else if (result.status === 'attempt_already_dispatched') delivery = { outcome: 'unknown' };
+    else reason = result.status;
+  } catch (error) {
+    delivery = appRpcDelivery(error);
+  }
+  const recorded = saveProgress(key, active, {
+    targetAttempt: delivery ? { ...targetAttempt, attempts: [...attempts.slice(0, -1), { ...attempt, ...delivery }] } : prior,
+  });
+  if (recorded.result) return recorded.result;
+  return wait(key, recorded.job, reason ?? delivery.reason ?? 'target_turn_pending',
+    !!reason || delivery.reason === 'permission_denied');
+}
+
+async function progressTarget(key, job, id, legacy, fromTag = false) {
+  const conversation = await getAppCompactConversation({ ...key, conversationId: id });
+  if ((!legacy || fromTag) && !tagged(conversation, key.conversationId, job.createIntent)) {
+    return wait(key, job, 'target_tag_unconfirmed', true);
+  }
+  const transcript = readAppCompactTranscript({ conversationId: id, env: key.env });
+  if (loadSessionState(id, key.env).paused) return superseded('target_paused');
+  const state = targetState(job, conversation, transcript, legacy);
+  if (state.result) {
+    return state.result.status === 'waiting' ? wait(key, job, state.result.reason, true) : state.result;
+  }
+  if (state.verified) {
+    if (deadlineReached(key, job, job.handoverProgress, key.timing.nowMs())) {
+      return outcomeAtLimit(job, 'target_turn_pending');
+    }
+    const source = await readSource(key, job);
+    if (source.result) {
+      return source.result.status === 'waiting' ? wait(key, job, source.result.reason, true) : source.result;
+    }
+    if (projectOf(source.conversation) !== job.createIntent.projectId ||
+        !stillAuthorized(key, job, source, undefined, job.handoverProgress) ||
+        nativeSnapshot(readAppCompactTranscript({ conversationId: id, env: key.env })) !== nativeSnapshot(transcript)) {
+      return wait(key, job, 'write_unauthorized', true);
+    }
+    const bound = bindAppHandoverTarget({
+      ...key, newConversationId: id, attemptNo: legacy ? undefined : state.verified.attempt.count,
+    });
+    if (bound.status !== 'ok') return wait(key, job, bound.status, true);
+    const transition = startStage(key, bound.job, 'title', { verifiedTargetAtMs: key.timing.nowMs() });
+    if (transition.result) return transition.result;
+    return progressTitle(key, transition.job, id, legacy);
+  }
+  const prior = job.targetAttempt;
+  if (prior) {
+    const quiet = quietObservation(key, job, transcript);
+    const last = prior.attempts.at(-1);
+    const now = key.timing.nowMs();
+    if (now - quiet.sinceMs < key.timing.quietMs ||
+        (prior.count < 3 && now - last.sentAtMs < key.timing.retryMs[prior.count - 1])) {
+      return wait(key, job, 'target_retry_wait', false, { quiet });
+    }
+    if (prior.count >= 3) return exhausted('target_delivery_exhausted', id);
+  } else if (!reliablyEmpty(transcript)) {
+    return wait(key, job, 'target_empty_unconfirmed', true);
+  }
+  const source = await readSource(key, job);
+  if (source.result) {
+    return source.result.status === 'waiting' ? wait(key, job, source.result.reason, true) : source.result;
+  }
+  if (projectOf(source.conversation) !== job.createIntent.projectId) {
+    return wait(key, job, 'source_project_unconfirmed', true);
+  }
+  return sendTarget(key, job, source, { conversation, transcript });
+}
+
+async function progressTitle(key, job, id, legacy) {
+  const source = await readSource(key, job);
+  if (!source.conversation || source.result) {
+    return source.result?.status === 'superseded'
+      ? completed(id, 'source_title_unconfirmed')
+      : wait(key, job, source.result?.reason ?? 'source_title_unavailable', true);
+  }
+  const expected = job.createIntent.sourceTitle;
+  const title = titleOf(source.conversation);
+  if (title === expected + HANDOVER_MARK) return completed(id);
+  if (title && title !== expected) return completed(id, 'source_title_changed');
+  if (!title) return wait(key, job, 'source_title_unavailable', true);
+  if (projectOf(source.conversation) !== job.createIntent.projectId) {
+    return completed(id, 'source_title_unconfirmed');
+  }
+  const previous = job.sourceTitleAttempt;
+  const now = key.timing.nowMs();
+  if (previous && now - (previous.sentAtMs ?? job.handoverProgress.startedAtMs) < key.timing.quietMs) {
+    return wait(key, job, 'source_title_pending', false);
+  }
+  if (previous?.count >= 2) return completed(id, 'source_title_unconfirmed');
+  const conversation = await getAppCompactConversation({ ...key, conversationId: id });
+  const transcript = readAppCompactTranscript({ conversationId: id, env: key.env });
+  const state = targetState(job, conversation, transcript, legacy);
+  if (state.result?.status === 'superseded' || state.otherInput) return completed(id, 'source_title_unconfirmed');
+  if (!state.verified || conversation.state?.runState !== IDLE || nativeActive(transcript)) {
+    return wait(key, job, state.result?.reason ?? 'target_not_idle', true);
+  }
+  const fresh = await readSource(key, job);
+  if (fresh.result) {
+    return fresh.result.status === 'superseded' ? completed(id, 'source_title_unconfirmed') :
+      wait(key, job, fresh.result.reason, true);
+  }
+  const freshTitle = titleOf(fresh.conversation);
+  if (freshTitle === expected + HANDOVER_MARK) return completed(id);
+  if (freshTitle && freshTitle !== expected) return completed(id, 'source_title_changed');
+  if (!freshTitle || projectOf(fresh.conversation) !== job.createIntent.projectId) {
+    return wait(key, job, 'source_title_unavailable', true);
+  }
+  const attempt = { count: (previous?.count ?? 0) + 1, sentAtMs: now, outcome: 'unknown' };
+  const prepared = saveProgress(key, job, { sourceTitleAttempt: attempt });
+  if (prepared.result) return prepared.result;
+  const request = effect(key, prepared.job, fresh, { conversation, transcript }, () =>
+    postAppConversationService('UpdateConversation', {
+      conversationId: key.conversationId,
+      annotations: { title: expected + HANDOVER_MARK },
+    }, key.env));
+  if (request.status !== 'ok') return fenced(request.status);
+  let delivery;
+  if (request.value) {
+    try {
+      await request.value;
+      delivery = { outcome: 'submitted' };
+    } catch (error) {
+      delivery = appRpcDelivery(error);
+    }
+  }
+  const recorded = saveProgress(key, prepared.job, {
+    sourceTitleAttempt: delivery ? { ...attempt, ...delivery } : previous,
+  });
+  if (recorded.result) return recorded.result;
+  if (!request.value) return wait(key, recorded.job, 'write_unauthorized', true);
+  const reread = await getAppCompactConversation(key);
+  if (titleOf(reread) === expected + HANDOVER_MARK) return completed(id);
+  return wait(key, recorded.job, delivery.reason ?? 'source_title_pending', false);
+}
+
+// The worker invokes this on a new request, never as a timer for terminal tickets.
+export async function readAppCompactTargetResolution({
+  job, env = process.env, getConversation = getAppCompactConversation, readTranscript = readAppCompactTranscript,
+}) {
+  const legacy = job.createIntent?.mode !== 'empty';
+  const id = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId;
+  const unresolved = reason => ({ status: 'waiting', reason, ...(id ? { newConversationId: id } : {}) });
+  if (!id || id === job.conversationId) return unresolved('target_unknown');
+  try {
+    const target = await getConversation({ conversationId: id, env });
+    if (target.id !== id || projectOf(target) !== job.createIntent?.projectId) return unresolved('target_unconfirmed');
+    if (target.annotations?.archived === true) {
+      return { status: 'settled', reason: 'target_archived', newConversationId: id };
+    }
+    if (target.state?.runState !== IDLE) return unresolved('target_not_idle');
+    const transcript = readTranscript({ conversationId: id, env });
+    if (nativeActive(transcript)) return unresolved('target_not_idle');
+    if (!denseFromZero(transcript) && !reliablyEmpty(transcript)) return unresolved('target_steps_unconfirmed');
+    const { turns } = targetTurns(job, transcript, legacy);
+    const unsettled = (job.targetAttempt?.attempts ?? []).filter(attempt =>
+      !['not_sent', 'rejected'].includes(attempt.outcome) || turns.some(turn => turn.attempt.count === attempt.count));
+    const settled = turn => turn.terminal || turn.cancelled || turn.failed;
+    if (legacy ? turns.length > 0 && turns.every(settled) :
+        (job.targetAttempt?.count ?? 0) >= (job.deliveryIssued?.target ?? 0) &&
+        unsettled.every(attempt => turns.some(turn => turn.attempt.count === attempt.count && settled(turn)))) {
+      return { status: 'settled', reason: 'target_turn_settled', newConversationId: id };
+    }
+    return unresolved('target_delivery_unconfirmed');
+  } catch (error) {
+    return unresolved(rpcReason(error, 'target_rpc_unavailable'));
+  }
 }
 
 export async function resumeInNewConversation({ conversationId, ticket, evidence, env = process.env }) {
-  const key = { conversationId, ticket, owner: evidence?.owner, authorizeWrite: evidence?.authorizeWrite, env };
+  const timing = { ...DEFAULT_TIMING, ...evidence?.timing };
+  const key = {
+    conversationId, ticket, env, timing, owner: evidence?.owner,
+    authorizeWrite: evidence?.authorizeWrite, readSource: evidence?.readSource,
+  };
   if (key.owner?.pid !== process.pid || !key.owner.instanceId) return waiting('not_owner');
   const current = runAppCompactJobEffect({ ...key, run: job => job });
-  if (current.status !== 'ok') return fenced(current);
-  const job = current.value;
-  const intent = job.createIntent;
+  if (current.status !== 'ok') return fenced(current.status);
+  const initial = current.value;
+  if (initial.executionConversationId === conversationId) return exhausted('execution_already_selected');
+  const legacy = !!initial.createIntent && initial.createIntent.mode !== 'empty';
+  const confirmed = initial.newConversationId && (!legacy || initial.handoverProgress?.verifiedTargetAtMs !== undefined);
+  const targetId = initial.executionConversationId ?? initial.newConversationId ?? (legacy && initial.createIntent.responseId);
+  const stage = confirmed ? 'title' : targetId ? 'target' : 'creation';
+  const started = startStage(key, initial, stage);
+  if (started.result) return started.result;
+  const job = started.job;
+  const progress = job.handoverProgress;
+  const now = timing.nowMs();
+  if (deadlineReached(key, job, progress, now) || anomalySpent(progress, now) >= timing.anomalyBudgetMs) {
+    return outcomeAtLimit(job, progress.reason ?? 'handover_deadline_exceeded');
+  }
   try {
-    const existing = job.newConversationId ?? intent?.responseId;
-    const retryDenied = intent?.deliveryPolicy === 2 && intent.stage === 'rejected' && intent.reason === 'permission_denied' &&
-      intent.rejectedBy !== key.owner.instanceId;
-    const legacyUncertain = intent && intent.deliveryPolicy !== 2 &&
-      (['rejected', 'model_rejected'].includes(intent.stage) || (intent.stage === 'ready' &&
-        (intent.rateLimitDelayMs !== undefined || intent.aliasTried)));
-    const mayCreate = !existing && !legacyUncertain && (!intent || ['ready', 'model_rejected'].includes(intent.stage) || retryDenied);
-    const target = !existing && intent && (mayCreate || legacyUncertain || intent.stage === 'submitted')
-      ? await findTaggedTarget(key, intent) : undefined;
-    const source = await getAppCompactConversation(key);
-    const { transcript, result } = sourceEvidence(job, source, env, mayCreate);
-    if (result) {
-      if (result.reason === 'source_checkpoint_observed' && intent) {
-        return writeIntent(key, intent, undefined) ?? result;
-      }
-      return result;
+    if (confirmed) return await progressTitle(key, job, initial.newConversationId, legacy);
+    if (targetId) return await progressTarget(key, job, targetId, legacy);
+    const source = await readSource(key, job);
+    if (source.result) {
+      return source.result.status === 'waiting' ? wait(key, job, source.result.reason, true) : source.result;
     }
-    if (existing) return await finishTarget(key, job, existing);
-    if (target) {
-      if (target.status === 'found') {
-        const submitted = { ...intent, stage: 'submitted' };
-        if (intent.stage !== 'submitted') {
-          const error = writeIntent(key, intent, submitted);
-          if (error) return error;
-        }
-        return await finishTarget(key, { ...job, createIntent: submitted }, target.id, true);
-      }
-      if (target.status !== 'absent' || !mayCreate) return waiting('creation_unconfirmed');
-    }
-    if (intent?.stage === 'rejected' && !retryDenied) return waiting(intent.reason);
-    if (intent?.stage === 'model_unavailable') return waiting(MODEL_UNAVAILABLE);
-
-    const projectId = projectOf(source);
-    // Omitting the project makes the host create a different project.
-    if (projectId === null) return deferToSourceWake(key, job, 'source_project_unavailable');
-    if (projectId === undefined || (intent && projectId !== intent.projectId)) return waiting('source_project_unconfirmed');
-    const sourceModel = transcript.steps.findLast(step => isPlannerModelStep(step) &&
-      MODEL_STARTED.test(step.status) && step.model?.trim())?.model.trim();
-    const selector = selectorOf(source, sourceModel);
-    const sourceTitle = titleOf(source);
-    if (!selector || !sourceModel || effectiveModel(selector) !== effectiveModel(sourceModel)) {
-      return deferToSourceWake(key, job, 'source_model_unconfirmed');
-    }
-    if (!sourceTitle) return waiting('source_title_unavailable');
-    if (!intent) {
-      const prepared = {
-        opRef: job.opRef, tag: `compact-switch-${job.opRef}`, stage: 'ready', deliveryPolicy: 2,
-        projectId, sourceTitle, sourceModel, model: selector,
-      };
-      const error = writeIntent(key, undefined, prepared);
-      if (error) return error;
-      return await createTarget(key, { ...job, createIntent: prepared }, source);
-    }
-    if (effectiveModel(sourceModel) !== effectiveModel(intent.sourceModel)) {
-      return deferToSourceWake(key, job, 'source_model_changed');
-    }
-    if (intent.stage === 'ready' || retryDenied) {
-      if (Date.now() < (intent.retryAtMs ?? 0)) return waiting('creation_rate_limited');
-      return await createTarget(key, job, source);
-    }
-    if (intent.stage === 'model_rejected') {
-      // Retry only across the proven pair and at most once.
-      const alias = intent.model === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : FLASH_LITE_MODEL;
-      if (!intent.aliasTried && effectiveModel(intent.model) === FLASH_LITE_MODEL &&
-        effectiveModel(sourceModel) === FLASH_LITE_MODEL) {
-        const next = { ...intent, stage: 'ready', model: alias, aliasTried: true };
-        const error = writeIntent(key, intent, next);
-        if (error) return error;
-        return await createTarget(key, { ...job, createIntent: next }, source);
-      }
-      return deferToSourceWake(key, job, MODEL_UNAVAILABLE);
-    }
-    return waiting('creation_unconfirmed');
+    if (legacy && job.createIntent.wake) return wait(key, job, 'legacy_source_wake_unconfirmed', true);
+    if (!job.createIntent) return await prepareCreation(key, job, source);
+    return await reconcileCreation(key, job, source, legacy);
   } catch (error) {
-    return waiting(rpcReason(error, 'handover_rpc_unavailable'));
+    return wait(key, job, rpcReason(error, 'handover_rpc_unavailable'), true);
   }
 }
