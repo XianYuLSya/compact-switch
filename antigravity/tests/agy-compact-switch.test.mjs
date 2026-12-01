@@ -59,7 +59,8 @@ test('running stdio server reloads core, runtime, and card changes without a res
     fs.writeFileSync(destination, fs.readFileSync(path.join(ROOT, relative)));
   }
   const child = spawn(process.execPath, [path.join(root, 'src', 'mcp-server.mjs'), '--host', 'antigravity'], {
-    cwd: tmp, env: { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') }, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: tmp, env: { HOME: tmp, USERPROFILE: tmp, COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') },
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exit = once(child, 'exit');
   const messages = [];
@@ -105,19 +106,21 @@ test('running stdio server reloads core, runtime, and card changes without a res
     'notifications/resources/list_changed',
     'notifications/tools/list_changed',
   ];
-  const expectChange = async (start, uris) => {
+  const expectChange = (start, uris) => {
+    const changes = messages.slice(start);
     for (const method of updateMethods.slice(1)) {
-      await waitFor(msg => messages.indexOf(msg) >= start && msg.method === method);
+      assert.ok(changes.some(msg => msg.method === method), `Missing ${method}`);
     }
-    assert.deepEqual(messages.slice(start).filter(msg => msg.method === updateMethods[0])
-      .map(msg => msg.params.uri), uris);
+    assert.deepEqual(changes.filter(msg => msg.method === updateMethods[0]).map(msg => msg.params.uri), uris);
   };
 
   let start = messages.length;
   patchFile('src/core.mjs', "'1.4.0'", "'1.4.0-test-reload'");
-  await expectChange(start, []); // The idle timer detects updates before any resource subscription.
+  await new Promise(resolve => setTimeout(resolve, 750)); // Cross the former 500 ms poll interval.
+  assert.deepEqual(messages.slice(start), [], 'An idle server must not emit reload notifications');
   const status = await send('tools/call', { name: 'compact_switch_status' });
   assert.match(status.result.content[0].text, /1\.4\.0-test-reload/);
+  expectChange(start, []);
 
   const baseUri = 'ui://compact-switch/compact-card.html';
   const versionedUri = baseUri + '?v=9';
@@ -127,7 +130,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
   start = messages.length;
   patchFile('src/mcp-runtime.mjs', 'Compact Switch Card', 'Compact Switch Hot Reload Card');
   assert.equal((await send('resources/list')).result.resources[0].name, 'Compact Switch Hot Reload Card');
-  await expectChange(start, [baseUri, versionedUri]);
+  expectChange(start, [baseUri, versionedUri]);
 
   assert.deepEqual((await send('resources/unsubscribe', { uri: baseUri })).result, {});
   start = messages.length;
@@ -136,17 +139,30 @@ test('running stdio server reloads core, runtime, and card changes without a res
   const read = await send('resources/read', { uri });
   assert.equal(read.result.contents[0].uri, uri);
   assert.match(read.result.contents[0].text, /hot reload fixture/);
-  await expectChange(start, [versionedUri]);
+  expectChange(start, [versionedUri]);
 
   assert.deepEqual((await send('resources/unsubscribe', { uri: versionedUri })).result, {});
   start = messages.length;
   patchFile('ui/compact-card.html', '</html>', '<!-- unsubscribed --> </html>');
   await send('resources/read', { uri: versionedUri });
-  await expectChange(start, []);
+  expectChange(start, []);
   const notifications = messages.filter(msg => updateMethods.includes(msg.method)).length;
   await send('tools/list');
   assert.equal(messages.filter(msg => updateMethods.includes(msg.method)).length, notifications);
   assert.equal(child.exitCode, null);
+});
+
+test('compact skill documents the exact keep command and optional status arguments', () => {
+  const skill = fs.readFileSync(path.join(ROOT, 'skills', 'compact-switch', 'SKILL.md'), 'utf8');
+  assert.ok(skill.trimEnd().split(/\r?\n/).length <= 12);
+  assert.ok([...skill].length <= 450);
+  assert.ok(skill.includes('compact_switch_compact({ keep: "目标、结论、在途、下一步" })'));
+  assert.match(skill, /keep 逐字恢复/);
+  assert.match(skill, /已排队.*结束本轮.*暂不可用.*继续.*稍后再调/);
+  assert.match(skill, /无钩子的 CLI.*第一步.*compact_switch_status\(\{ restore: true \}\)/);
+  assert.match(skill, /compact_switch_status\(\{ role, board, goal, restore \}\).*可选.*绝对路径/);
+  assert.match(skill, /goal: "".*清除显式目标/);
+  assert.match(skill, /mode: "handover"/);
 });
 
 test('status and restore work in a read-only process and an interleaved status update cannot replay a ticket', async t => {
