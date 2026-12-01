@@ -776,15 +776,17 @@ function appDeliveryUnsettled(job, transcript, journal, kind) {
   if (!Number.isSafeInteger(last) || last > 3) return true;
   const used = new Set();
   for (let number = 1; number <= last; number++) {
-    const recorded = appDeliveryAttempt(journal, number);
+    const oldPosition = journal?.attempts?.[number - 1];
+    const recorded = appDeliveryAttempt(journal, number) ?? (oldPosition?.count === undefined ? oldPosition : undefined);
     if (['not_sent', 'rejected'].includes(recorded?.outcome)) continue;
     const legacyEarlier = !recorded && !journal?.attempts && number < count;
     const watermark = legacyEarlier ? journal.firstWatermark : recorded?.watermark ?? recorded?.firstWatermark;
+    const through = legacyEarlier ? journal.watermark : recorded?.through;
     if (!Number.isSafeInteger(watermark)) return true;
     const text = kind === 'target' ? appPromptText(buildAppHandoverPrompt({ job, attemptNo: number })) :
       appCompactResumeText({ opRef: job.opRef, purpose: kind, attemptNo: recorded?.attemptNo });
     const input = transcript.complete && transcript.explicitInputs.find(row => !used.has(row.stepIndex) &&
-      row.text === text && row.stepIndex > watermark && (!legacyEarlier || row.stepIndex <= journal.watermark));
+      row.text === text && row.stepIndex > watermark && (through === undefined || row.stepIndex <= through));
     if (!input || !appDeliveryHasEnded(job, transcript, input, kind)) return true;
     used.add(input.stepIndex);
   }
@@ -938,7 +940,7 @@ export function scannedLegacyAppHandoverTargetId(job) {
   const intent = job.createIntent;
   const scan = intent?.scan;
   const targetId = scan?.candidateIds?.[0];
-  if (legacyAppTargetMayHaveTask(job) && intent?.opRef === job.opRef && intent.tag === `compact-switch-${job.opRef}` &&
+  if (intent && legacyAppTargetMayHaveTask(job) && intent.opRef === job.opRef && intent.tag === `compact-switch-${job.opRef}` &&
     typeof intent.projectId === 'string' && intent.projectId.trim() && scan?.complete === true && !scan.nextPageToken &&
     Array.isArray(scan.pageTokens) && scan.pageTokens.length === 0 && Array.isArray(scan.candidateIds) && scan.candidateIds.length === 1 &&
     isAppConversationId(targetId) && targetId !== job.conversationId) return targetId;
@@ -1721,11 +1723,12 @@ export function hasAppNativePrefixThrough(transcript, stepIndex) {
 }
 
 export function appCompactNativeActive(transcript) {
-  if (transcript.compactionRunning || IN_PROGRESS_STEP_STATUSES.has(transcript.steps.at(-1)?.status)) return true;
+  const active = status => IN_PROGRESS_STEP_STATUSES.has(status) || status === 'STARTED' || status === 'QUEUED';
+  if (transcript.compactionRunning || active(transcript.steps.at(-1)?.status)) return true;
   const input = transcript.steps.findLast(step => step.isTurnInput);
   const planner = transcript.steps.findLast(step => step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
     (!input || step.stepIndex > input.stepIndex));
-  return IN_PROGRESS_STEP_STATUSES.has(planner?.status);
+  return active(planner?.status);
 }
 
 function inspectAntigravityTranscript(candidates, native) {

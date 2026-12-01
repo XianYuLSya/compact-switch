@@ -238,6 +238,31 @@ test('legacy target settlement requires the verified response or a complete uniq
   assert.notEqual(issue(env).ticket, prior.ticket);
 });
 
+test('a mixed unmarked and marked source journal releases only after both turns are accounted for', t => {
+  const env = fixture(t);
+  const prior = legacyJob(env);
+  const key = credentialsFor(prior, env);
+  core.claimAppCompactJob(key);
+  core.updateAppCompactJob({ ...key, update: () => ({
+    resumeAttempt: { count: 2, attemptNo: 2, watermark: 6, attempts: [
+      { watermark: 4, through: 6, outcome: 'unknown' },
+      { count: 2, attemptNo: 2, watermark: 6, outcome: 'unknown' },
+    ] },
+    phase: 'completed', finishedAtMs: Date.now(),
+  }) });
+  const legacy = explicit(5, core.appCompactResumeText({ opRef: prior.opRef }));
+  const marked = explicit(7, core.appCompactResumeText({ opRef: prior.opRef, attemptNo: 2 }));
+  writeTranscript(env, 'source', [marked, terminal(8)]);
+  const pinned = issue(env);
+  assert.equal(pinned.executionConversationId, 'source');
+  core.updateAppCompactJob({ ...credentialsFor(pinned, env, undefined), owner: undefined,
+    update: () => ({ phase: 'cancelled', finishedAtMs: Date.now() }) });
+  writeTranscript(env, 'source', [marked, terminal(8), legacy, terminal(6)]);
+  const released = issue(env);
+  assert.notEqual(released.ticket, pinned.ticket);
+  assert.equal(released.executionConversationId, undefined);
+});
+
 function workerOptions(job, env) {
   return {
     env: { SystemRoot: process.env.SystemRoot, ...env, CS_TEST_MODULE: moduleUrl, CS_TEST_TICKET: job.ticket },
@@ -370,6 +395,12 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
   assert.equal(partial.missing, undefined);
   assert.deepEqual(partial.steps, []);
   assert.throws(() => core.readAppCompactTranscript({ conversationId: '../source', env }), /Invalid App/);
+
+  for (const status of ['RUNNING', 'STARTED', 'QUEUED']) {
+    writeTranscript(env, 'source', [explicit(5, 'current input'), { ...terminal(6), status },
+      { step_index: 7, type: 'TOOL_RESULT', status: 'DONE' }]);
+    assert.equal(core.appCompactNativeActive(core.readAppCompactTranscript(options)), true);
+  }
 });
 
 test('native transcript preserves literal request and metadata tags in ordinary input', t => {
