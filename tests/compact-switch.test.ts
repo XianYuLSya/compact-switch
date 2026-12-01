@@ -402,6 +402,10 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
   expect(textOf(await $.tool.call({ tool: COMPACT, keep, handover: true }))).toBe(UNAVAILABLE)
   await clock.advance(1000)
   expect(world.commands).toEqual([])
+  expect(textOf(await $.tool.call({ tool: COMPACT }))).toBe(QUEUED)
+  await clock.advance(500)
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n${keep}`])
 })
 
 test('子代理调两个工具都被拒，不读写任何状态', async ($, on) => {

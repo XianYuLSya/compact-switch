@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
@@ -140,6 +143,68 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   writeJson(path.join(box.home, '.claude', 'sessions', '101.json'), { cwd: box.cwd, pid: 101, sessionId: b.id });
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.cwd, env, pid: 101 }), b.id);
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.base, env, pid: 101 }), undefined);
+});
+
+test('installed Claude MCP replies to empty compact with saved progress and refuses a closed session', async t => {
+  let stopMcp;
+  t.after(() => stopMcp?.());
+  const box = sandbox(t);
+  const a = session(box);
+  const b = session(box);
+  const { mcpServerPath } = installClaudeCompactSwitch({ homeDir: box.home });
+  const child = spawn(process.execPath, [mcpServerPath, '--host', 'claude'], {
+    cwd: box.cwd, env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_TEST_NATIVE: '1',
+      COMPACT_SWITCH_CLI_POLL_MS: '20', COMPACT_SWITCH_CLI_MAX_POLLS: '80' },
+    stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+  });
+  const closed = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout });
+  stopMcp = async () => {
+    lines.close();
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  };
+  let id = 0;
+  const send = async (method, params) => {
+    const response = once(lines, 'line', { signal: AbortSignal.timeout(4000) });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params })}\n`);
+    return JSON.parse((await response)[0]).result;
+  };
+  await send('initialize', { capabilities: {} });
+  const call = (name, args) => send('tools/call', {
+    name, arguments: args, _meta: { 'antigravity.google/conversation_id': b.id },
+  });
+  const exact = (result, text) => assert.deepEqual(result, { content: [{ type: 'text', text }] });
+  const unavailable = '暂不可用，继续工作稍后再试';
+  exact(await call('compact_switch_compact', {}), unavailable);
+  assert.equal(a.load().pendingCompact, undefined);
+  exact(await call('compact_switch_status', { goal, keep }), '已保存');
+  exact(await call('compact_switch_compact', {}), '已排队压缩，请结束本轮');
+  assert.equal(a.load().goal, goal);
+  assert.equal(a.load().keep, keep);
+  assert.equal(b.load().keep, undefined);
+  a.hook('Stop');
+  a.append({ type: 'system', subtype: 'turn_duration', durationMs: 12 });
+  const deadline = Date.now() + 4000;
+  let calls;
+  while (Date.now() < deadline && a.load().pendingCompact?.reportStatus !== 'cli_claude_resume_continued') {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(a.load().pendingCompact?.reportStatus, 'cli_claude_resume_continued');
+  calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(calls?.length, 2);
+  assert.deepEqual(calls[0].argv.slice(0, 2), ['--resume', a.id]);
+  assert.ok(calls[1].injected.includes(goal) && calls[1].injected.includes(keep));
+
+  a.hook('SessionEnd', { reason: 'clear' });
+  const root = path.join(core.resolveStateRoot(box.env, 'claude'), 'sessions');
+  const before = fs.readdirSync(root);
+  exact(await call('compact_switch_compact', { keep: 'ORPHAN-WRITE', goal: 'ORPHAN-GOAL' }), unavailable);
+  assert.deepEqual(fs.readdirSync(root), before);
+  assert.equal(a.load().keep, keep);
+  assert.equal(b.load().keep, undefined);
+  assert.equal(fs.existsSync(core.resolveStateRoot(box.env, 'antigravity')), false);
 });
 
 test('Claude tickets require both the bound Stop and a later turn end, and a new input invalidates a ticket', t => {

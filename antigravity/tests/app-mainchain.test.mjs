@@ -1720,10 +1720,19 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
   await mcpRequest(1, 'initialize', { capabilities: { extensions: {
     'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
   } } });
-  const reply = await mcpRequest(2, 'tools/call', {
-    name: 'compact_switch_compact', ...request(owned).params, arguments: { keep, continuePrompt, goal },
+  const saved = await mcpRequest(2, 'tools/call', {
+    name: 'compact_switch_status', ...request(owned).params, arguments: { goal, keep },
   });
-  assert.equal(reply.content[0].text, queued, reply.structuredContent.reason);
+  assert.deepEqual(saved, { content: [{ type: 'text', text: '已保存' }] });
+  const reply = await mcpRequest(3, 'tools/call', {
+    name: 'compact_switch_compact', ...request(owned).params, arguments: {},
+  });
+  assert.deepEqual(reply, {
+    content: [{ type: 'text', text: queued }],
+    _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'queued' } },
+  });
+  assert.equal(f.job().state.goal, goal);
+  assert.equal(f.job().state.keep, keep);
   await until(() => compactSocket);
   assert.equal(f.job().compactAttempt.outcome, 'unknown');
   const ticket = f.job().ticket;

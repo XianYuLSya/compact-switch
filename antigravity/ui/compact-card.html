@@ -483,7 +483,14 @@ container holding the app. Specify either width or maxWidth, and either height o
       render('danger', '压缩开关调用异常', event.content?.find(item => item.type === 'text')?.text);
       return;
     }
-    const data = { ...event?.structuredContent };
+    const details = event?._meta?.['compact-switch/card-result'] ?? event?.structuredContent;
+    if (!details) {
+      generation += 1;
+      const text = event?.content?.find(item => item.type === 'text')?.text;
+      render(text === '暂不可用，继续工作稍后再试' ? 'warning' : 'success', text || '压缩开关');
+      return;
+    }
+    const data = { ...details };
     data.mode ||= input.mode || 'compact';
     data.keepChars ??= [...String(input.keep || '')].length;
     if (data.cardAction === 'app_auto_compact') {

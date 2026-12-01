@@ -311,7 +311,7 @@ const COMPACT_SCHEMA = {
   properties: {
     keep: {
       type: 'string',
-      description: '原样保留的进展和下一步',
+      description: '原样进展，省略用已存进展',
     },
     goal: {
       type: 'string',
@@ -322,7 +322,6 @@ const COMPACT_SCHEMA = {
       description: '换新会话接力',
     },
   },
-  required: ['keep'],
 }
 
 const STATUS_SCHEMA = {
@@ -376,13 +375,14 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__compact-switch__compact' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
-    const keep = typeof e.keep === 'string' ? e.keep : ''
-    if (keep.trim() === '') return { deny: 'keep 必填：写压缩后必须原样留下的话。' }
-    const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
-    if ((await loadSaved($)).paused || (await $.state.get(PENDING)).value?.phase === 'compacting') {
+    const saved = await loadSaved($)
+    const pending = (await $.state.get(PENDING)).value
+    const keep = e.keep === undefined ? saved.keep ?? (isKnown(pending) ? pending.keep : undefined) : e.keep
+    if (typeof keep !== 'string' || !keep.trim() || saved.paused || pending?.phase === 'compacting') {
       return { result: UNAVAILABLE }
     }
-    const remembered = await remember($, e)
+    const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
+    const remembered = await remember($, { ...e, keep })
     if ('problem' in remembered) return { deny: remembered.problem }
     const now = await $.clock.now()
     if (mode !== 'compact') {

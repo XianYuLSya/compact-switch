@@ -7,6 +7,7 @@ import { appCompactLockMember, appCompactPidIsAlive, staleAppCompactLockMember }
 
 export const COMPACT_CARD_URI = 'ui://compact-switch/compact-card.html';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+export const COMPACT_CARD_RESULT_META = 'compact-switch/card-result';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
 const queued = '已排队压缩，请结束本轮';
@@ -247,7 +248,7 @@ const MODEL_TOOLS = [
       properties: {
         keep: {
           type: 'string',
-          description: '原样保留的进展和下一步',
+          description: '原样进展，省略用已存进展',
         },
         goal: {
           type: 'string',
@@ -258,7 +259,6 @@ const MODEL_TOOLS = [
           description: '换新会话接力',
         },
       },
-      required: ['keep'],
     },
     _meta: {
       ui: {
@@ -346,6 +346,11 @@ export function createMcpRuntime(core, {
     };
   }
 
+  function compactKeep(args, state) {
+    const keep = args.keep === undefined ? state.keep : args.keep;
+    return typeof keep === 'string' && keep.trim() ? keep : undefined;
+  }
+
   const appNow = appTiming.nowMs ?? Date.now;
 
   function settleReceipt(key, reason) {
@@ -419,14 +424,13 @@ export function createMcpRuntime(core, {
 
   async function requestAppCompact(conversationId, args) {
     if (!conversationId) return appReply(false, { reason: 'native_id_missing' });
-    const keep = typeof args.keep === 'string' ? args.keep : '';
-    if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
-    const detail = { conversationId, keepChars: [...keep].length };
     const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
+      const keep = compactKeep(args, state);
+      if (!keep) return {};
       const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
       state.autoGoal ||= transcript.firstUserRequest || undefined;
@@ -454,16 +458,21 @@ export function createMcpRuntime(core, {
         const latest = loadSessionState(conversationId, env, 'antigravity');
         if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
       }
-      return job;
+      return { job, keepChars: [...keep].length };
     });
     let job;
+    let keepChars;
     try {
-      job = issue();
-      if (job.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) job = issue();
+      ({ job, keepChars } = issue());
+      if (job?.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
+        ({ job, keepChars } = issue());
+      }
     } catch (err) {
       if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
-      return appReply(false, { ...detail, reason: 'request_not_saved' });
+      return appReply(false, { conversationId, reason: 'request_not_saved' });
     }
+    if (!job) return appReply(false, { conversationId, reason: 'keep_missing' });
+    const detail = { conversationId, keepChars };
     if (job.issueBlockedReason) {
       const targetId = job.newConversationId || (job.executionConversationId !== conversationId ? job.executionConversationId : undefined) ||
         job.verifiedLegacyTargetId || job.createIntent?.responseId;
@@ -517,7 +526,7 @@ export function createMcpRuntime(core, {
     const fromMeta = appNativeId(msg);
     if (defaultHost === 'claude' && !managed) {
       const convId = resolveClaudeCallerSession({ cwd, env });
-      if (!convId) throw new Error('Claude Code did not provide a session ID.');
+      if (!convId) return { host: 'claude' };
       const transcript = inspectHostTranscript({ host: 'claude', conversationId: convId, cwd, env });
       return { host: 'claude', convId, transcript, hasRealSessionId: true };
     }
@@ -715,9 +724,10 @@ export function createMcpRuntime(core, {
     return lines.join('\n');
   }
 
-  async function handleToolCall(name, args = {}, msg, { clientSupportsMcpUi = false } = {}) {
+  async function executeToolCall(name, args, msg, { clientSupportsMcpUi }) {
     if (name === 'compact_switch_consume_ticket') {
       const { host, convId } = resolveSessionContext(msg, args.conversationId);
+      if (!convId) throw new Error('Claude Code did not provide a session ID.');
       const result = consumePendingCompactTicket({
         host,
         conversationId: convId,
@@ -744,6 +754,10 @@ export function createMcpRuntime(core, {
       return requestAppCompact(nativeId, args);
     }
     const { host, convId, transcript, hasRealSessionId } = resolveSessionContext(msg);
+    if (!convId) {
+      if (name === 'compact_switch_compact') return { content: [{ type: 'text', text: unavailable }] };
+      throw new Error('Claude Code did not provide a session ID.');
+    }
     const state = loadSessionState(convId, env, host);
     if (!state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
     state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
@@ -770,8 +784,8 @@ export function createMcpRuntime(core, {
       return { content: [{ type: 'text', text: status }] };
     }
 
-    const keep = typeof args.keep === 'string' ? args.keep : '';
-    if (!keep.trim()) throw new Error('keep 不能为空：请写明压缩后必须一字不改留给自己的话。');
+    const keep = compactKeep(args, state);
+    if (!keep) return { content: [{ type: 'text', text: unavailable }] };
     const handoverCleanup =
       mode === 'handover'
         ? normalizeHandoverCleanupOptions({ cleanupOld: args.cleanupOld, maxArchived: args.maxArchived })
@@ -878,6 +892,27 @@ export function createMcpRuntime(core, {
     }
 
     return reply(saved);
+  }
+
+  async function handleToolCall(name, args = {}, msg, { clientSupportsMcpUi = false } = {}) {
+    const result = await executeToolCall(name, args, msg, { clientSupportsMcpUi });
+    // The running stdio transport passes its request through even after a runtime-only reload.
+    if (name !== 'compact_switch_compact' || msg?.method !== 'tools/call') return result;
+
+    const { structuredContent: details, _meta, ...visible } = result;
+    if (!clientSupportsMcpUi || singleTurnCli || defaultHost === 'claude' || !details) return visible;
+    const { host, mode, cardAction, appStatus, keepChars, conversationId, ticket,
+      ticketExpiresAtMs, ticketTtlMs, slashCommand, handoverPrompt, newConversationId, model } = details;
+    const manualCompact = host === 'antigravity' && mode === 'compact' && !cardAction;
+    const card = cardAction === 'app_auto_compact' ? { cardAction, appStatus } : {
+      host, mode, cardAction, keepChars,
+      ...(ticket ? { conversationId, ticket, ticketExpiresAtMs, ticketTtlMs } : {}),
+      ...(cardAction === 'auto_slash_compact' ? { slashCommand } : {}),
+      ...(cardAction === 'auto_handover_new' ? { handoverPrompt } : {}),
+      ...(manualCompact ? { conversationId, handoverPrompt } : {}),
+      ...(newConversationId ? { newConversationId, model } : {}),
+    };
+    return { ...visible, _meta: { ..._meta, [COMPACT_CARD_RESULT_META]: card } };
   }
 
   function listTools({ clientSupportsMcpUi = false } = {}) {

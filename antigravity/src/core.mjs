@@ -108,6 +108,7 @@ export function detectHost({ argv = [], env = process.env } = {}) {
   }
   if (env.FUTUREAIDE_MANAGED_TARGET === 'codex-cli') return 'codex';
   if (env.FUTUREAIDE_MANAGED_TARGET === 'agy-cli') return 'antigravity';
+  if (env.FUTUREAIDE_MANAGED_TARGET === 'claude-cli') return 'claude';
   const explicitEnv = env.COMPACT_SWITCH_HOST?.trim().toLowerCase();
   if (explicitEnv === 'codex' || explicitEnv === 'antigravity' || explicitEnv === 'claude') return explicitEnv;
   if (
@@ -143,7 +144,7 @@ export function resolveDefaultCallerRole(env = process.env) {
 
 export function resolveFutureAideTurnSession(env = process.env, host = detectHost({ env })) {
   const directory = env.FUTUREAIDE_TURN_DIR?.trim();
-  const fields = host === 'codex' ? ['threadId', 'thread_id'] : ['conversationId', 'conversation_id'];
+  const fields = host === 'claude' ? ['sessionId'] : host === 'codex' ? ['threadId', 'thread_id'] : ['conversationId', 'conversation_id'];
   let workspace;
   const inspect = (line) => {
     let record;
