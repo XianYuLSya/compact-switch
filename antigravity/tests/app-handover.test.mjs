@@ -256,17 +256,24 @@ test('a host without selectors tries the exact other model evidenced by the sour
 test('when the original model cannot be used, wake the source once and verify the complete native resume step', { timeout: 10000 }, async t => {
   const originalModel = 'previous-but-unavailable';
   const f = await fixture(t, { selector: originalModel, displayedModel: originalModel });
+  const previousResume = core.appCompactResumeText({ opRef: f.job.opRef });
+  const sourceRows = [...f.sourceRows, input(6, previousResume)];
+  f.write(sourceId, sourceRows);
+  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
+    resumeAttempt: { firstWatermark: 5, watermark: 6, purpose: 'resume', count: 4 },
+    resumeExhausted: { stepIndex: 6, observedAtMs: Date.now() },
+  }) });
   f.handlers.CreateConversation = (body, response) => f.reply(response, { message: 'model is not available' }, 400);
   f.handlers.SendUserCascadeMessage = (_body, response) => response.destroy();
   assert.equal((await f.run()).reason, 'model_rejected');
   assert.equal((await f.run()).reason, 'source_wake_pending');
   assert.equal(f.readJob().createIntent.reason, 'source_model_unavailable');
-  assert.equal(f.readJob().createIntent.wake.sentAfter, 5);
+  assert.equal(f.readJob().createIntent.wake.sentAfter, 6);
   const text = core.appCompactResumeText({ opRef: f.job.opRef, purpose: 'source_model_unavailable' });
   assert.equal((await f.run()).reason, 'source_wake_pending');
-  f.write(sourceId, [...f.sourceRows, input(6, text)]);
+  f.write(sourceId, [...sourceRows, input(7, text)]);
   assert.equal((await f.run()).reason, 'source_wake_pending');
-  f.write(sourceId, [...f.sourceRows, input(6, text), terminal(7, originalModel)]);
+  f.write(sourceId, [...sourceRows, input(7, text), terminal(8, originalModel)]);
   assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_wake_observed' });
   assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'SendUserCascadeMessage']);
   assert.deepEqual(f.writes()[1].body, { cascadeId: sourceId, items: [{ text }] });
@@ -363,6 +370,58 @@ test('a late native checkpoint or in-place resume wins before a new conversation
   f.write(sourceId, [...afterCompact, { step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' },
     input(9, text), terminal(10)]);
   assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
+  assert.deepEqual(f.writes(), []);
+});
+
+test('orphaned copies of the same resume wait for a fresh IDLE exhaustion watermark before creating', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const update = patch => core.updateAppCompactJob({ ...f.key, owner, update: () => patch });
+  const text = core.appCompactResumeText({ opRef: f.job.opRef });
+  const observedAtMs = Date.now();
+  const copies = [...f.sourceRows, input(6, text), input(7, text)];
+  update({ resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 4 } });
+  f.write(sourceId, copies);
+  assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_resume_unconfirmed' });
+
+  update({ resumeExhausted: { stepIndex: 7, observedAtMs } });
+  f.write(sourceId, [...copies, input(8, text)]);
+  assert.deepEqual(await f.run(), { status: 'waiting', reason: 'source_resume_unconfirmed' });
+  assert.equal(f.readJob().createIntent, undefined);
+  assert.deepEqual(f.writes(), []);
+
+  update({ resumeExhausted: { stepIndex: 8, observedAtMs: observedAtMs + 1 } });
+  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
+  assert.deepEqual(f.writes().map(({ method }) => method), ['CreateConversation', 'UpdateConversation']);
+});
+
+test('a model turn that started before a repeated resume takes precedence over exhaustion and further inputs', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
+    resumeAttempt: { firstWatermark: 5, watermark: 8, purpose: 'resume', count: 4 },
+    resumeExhausted: { stepIndex: 9, observedAtMs: Date.now() },
+  }) });
+  const text = core.appCompactResumeText({ opRef: f.job.opRef });
+  f.write(sourceId, [...f.sourceRows, input(6, text), terminal(7), input(9, text), input(10, '用户继续新工作')]);
+  assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
+  assert.deepEqual(f.writes(), []);
+});
+
+test('a repeated resume can start running, but a model response after a foreign input belongs to that input', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  core.updateAppCompactJob({ ...f.key, owner, update: () => ({
+    resumeAttempt: { firstWatermark: 5, watermark: 7, purpose: 'resume', count: 4 },
+    resumeExhausted: { stepIndex: 8, observedAtMs: Date.now() },
+  }) });
+  const text = core.appCompactResumeText({ opRef: f.job.opRef });
+  const copies = [...f.sourceRows, input(6, text), input(8, text)];
+  f.source.state.runState = 'RUN_STATE_RUNNING';
+  f.write(sourceId, copies);
+  assert.deepEqual(await f.run(), { status: 'completed', reason: 'source_resumed' });
+
+  f.source.state.runState = idle;
+  const otherRef = f.job.opRef[0] === '0' ? '1'.repeat(32) : '0'.repeat(32);
+  f.write(sourceId, [...copies, input(9, core.appCompactResumeText({ opRef: otherRef })), terminal(10)]);
+  assert.deepEqual(await f.run(), { status: 'superseded', reason: 'source_user_input' });
   assert.deepEqual(f.writes(), []);
 });
 

@@ -94,36 +94,56 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
   )) return { result: waiting('source_transcript_unavailable') };
 
   const steps = transcript.steps.filter(step => job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs);
+  const inputs = steps.filter(step => step.text !== undefined);
   const resumeText = resume && appCompactResumeText({ opRef: job.opRef, purpose: resume.purpose });
   const wakeText = appCompactResumeText({ opRef: job.opRef, purpose: MODEL_UNAVAILABLE });
   const compactInputs = [];
-  let resumeInput;
+  const resumeInputs = [];
   let wakeInput;
-  for (const input of steps.filter(step => step.text !== undefined)) {
+  let otherInput;
+  for (const input of inputs) {
     if (input.text === '/compact' && input.stepIndex > compact?.firstWatermark &&
       compactInputs.length < compact.count) {
       compactInputs.push(input);
-    } else if (input.text === resumeText && input.stepIndex > resume.firstWatermark && !resumeInput) {
-      resumeInput = input;
+    } else if (input.text === resumeText && input.stepIndex > resume.firstWatermark &&
+      resumeInputs.length < (resume.count ?? 1)) {
+      resumeInputs.push(input);
     } else if (input.text === wakeText && input.stepIndex > wake?.sentAfter && !wakeInput) {
       wakeInput = input;
     } else {
-      return { result: { status: 'superseded', reason: 'source_user_input' } };
+      otherInput = input;
+      break;
     }
   }
 
   const state = conversation.state?.runState;
+  function started(input) {
+    if (input.status !== 'DONE') return false;
+    if (state === 'RUN_STATE_RUNNING' && !otherInput && inputs.at(-1) === input) return true;
+    const nextInput = inputs.find(next => next.stepIndex > input.stepIndex);
+    return steps.some(step => step.stepIndex > input.stepIndex &&
+      (!nextInput || step.stepIndex < nextInput.stepIndex) && step.type === 'PLANNER_RESPONSE' &&
+      step.source === 'MODEL' && !/^(?:CANCELLED|CANCELED|FAILED|ERROR|ABORTED)$/.test(step.status));
+  }
+  if (resumeInputs.some(started)) return { result: completed(undefined, 'source_resumed') };
+  if (otherInput) return { result: { status: 'superseded', reason: 'source_user_input' } };
   if (state === 'RUN_STATE_CANCELLING' ||
     transcript.lifecycleEvents.some(event => event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
       (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs))) {
     return { result: { status: 'superseded', reason: 'source_cancelled' } };
   }
-  const continuing = wakeInput ?? resumeInput;
-  if (continuing) {
-    const started = continuing.status === 'DONE' && (state === 'RUN_STATE_RUNNING' || steps.some(step =>
-      step.stepIndex > continuing.stepIndex && step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL'));
-    if (wakeInput) return { result: waiting(started ? 'source_wake_observed' : 'source_wake_pending') };
-    return { result: started ? completed(undefined, 'source_resumed') : waiting('source_resume_unconfirmed') };
+  if (wakeInput) return { result: waiting(started(wakeInput) ? 'source_wake_observed' : 'source_wake_pending') };
+  if (resume) {
+    const exhausted = job.resumeExhausted;
+    // A's two IDLE observations cover only the input steps in its snapshot.
+    // A late copy needs fresh observations unless it already proves a turn.
+    if (!Number.isSafeInteger(exhausted?.stepIndex) ||
+      !Number.isFinite(exhausted.observedAtMs) || exhausted.observedAtMs <= 0 ||
+      exhausted.stepIndex < (resume.watermark ?? resume.firstWatermark) ||
+      transcript.lastStepIndex < exhausted.stepIndex ||
+      resumeInputs.at(-1)?.stepIndex > exhausted.stepIndex) {
+      return { result: waiting('source_resume_unconfirmed') };
+    }
   }
   if (state !== 'RUN_STATE_IDLE' || !steps.some(step => step.stepIndex === transcript.terminalStepIndex)) {
     return { result: waiting('source_not_idle') };
