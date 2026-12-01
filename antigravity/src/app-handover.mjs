@@ -8,7 +8,6 @@ import {
   postConversationService,
   readAppCompactTranscript,
   runAppCompactJobEffect,
-  sendAppCompactResume,
   updateAppCompactJob,
 } from './core.mjs';
 
@@ -16,6 +15,10 @@ const HANDOVER_MARK = '（已交接）';
 const MODEL_UNAVAILABLE = 'source_model_unavailable';
 const FLASH_LITE_SELECTOR = 'flash_lite';
 const FLASH_LITE_MODEL = 'gemini-3.5-flash-lite';
+const INTERRUPTED_STEP = /^(?:CANCELLED|CANCELED|ABORTED|TURN_ABORTED|TASK_ABORTED)$/;
+const FAILED_STEP = /^(?:FAILED|ERROR|REJECTED)$/;
+const FAILED_TURN = /^(?:TURN_FAILED|TURN_REJECTED)$/;
+const MODEL_STARTED = /^(?:DONE|COMPLETED|SUCCESS|OK|RUNNING|IN_PROGRESS)$/;
 
 const waiting = reason => ({ status: 'waiting', reason });
 const completed = (newConversationId, reason) => ({
@@ -40,6 +43,30 @@ function notSent(error) {
   return ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error.code);
 }
 
+function canWrite(key) {
+  try {
+    return typeof key.authorizeWrite === 'function' && key.authorizeWrite() === true;
+  } catch {
+    return false;
+  }
+}
+
+function rpcErrorBody(error) {
+  const body = error.message.split(` HTTP ${error.statusCode}: `)[1];
+  try {
+    return JSON.parse(body);
+  } catch {
+    return { message: body };
+  }
+}
+
+function rejectedRateLimit(error) {
+  if (error.statusCode !== 429) return false;
+  const body = rpcErrorBody(error);
+  return body?.code === 'resource_exhausted' ||
+    (typeof body?.message === 'string' && /^(?:too many requests|rate limit exceeded)[.!]?$/i.test(body.message.trim()));
+}
+
 function conversationRpc(key, method, body) {
   // The shared client also serves the legacy CLI. For App, only accept the
   // bare loopback origin and credentials the host passed to this instance.
@@ -58,28 +85,42 @@ function titleOf(conversation) {
   return typeof title === 'string' && title.trim() ? title : undefined;
 }
 
-function selectorOf(conversation, transcript) {
+function selectorOf(conversation, sourceModel) {
   const selector = conversation.metadata?.modelSelector ?? conversation.metadata?.model;
   if (typeof selector === 'string' && selector.trim() === selector && selector) return selector;
   // This pair was verified against the model recorded in an actual App run.
-  return transcript.model === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : transcript.model;
+  return sourceModel === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : sourceModel;
 }
 
 function effectiveModel(model) {
-  return model === FLASH_LITE_SELECTOR ? FLASH_LITE_MODEL : model;
+  const id = model?.trim();
+  return id === FLASH_LITE_SELECTOR ? FLASH_LITE_MODEL : id;
 }
 
 function rejectedModel(error) {
   if (error.statusCode !== 400) return false;
-  const body = error.message.split(' HTTP 400: ')[1];
-  let message = body;
-  try {
-    message = JSON.parse(body)?.message;
-  } catch {
-    // Some host versions use a plain text error body.
-  }
+  const message = rpcErrorBody(error)?.message;
   return typeof message === 'string' &&
     /\b(?:(?:unknown|invalid|unsupported|unavailable|unrecognized|disabled) model\b|model\b[^\r\n]{0,100}\b(?:not found|not supported|not available|unavailable|unsupported|invalid|disabled)\b)/i.test(message);
+}
+
+function modelTurn(transcript, input) {
+  const nextInput = transcript.lifecycleEvents.reduce((next, event) =>
+    event.kind === 'user' && event.stepIndex > input.stepIndex ? Math.min(next, event.stepIndex) : next, Infinity);
+  const steps = transcript.steps.filter(step => step.stepIndex > input.stepIndex && step.stepIndex < nextInput);
+  const planner = steps.filter(isPlannerModelStep);
+  return { steps, planner, latest: nextInput === Infinity };
+}
+
+function isPlannerModelStep(step) {
+  return step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
+}
+
+function resumeFailed(job, input, turn) {
+  return FAILED_STEP.test(input.status) ||
+    (turn.planner.length > 0 && turn.planner.every(step => FAILED_STEP.test(step.status))) ||
+    turn.steps.some(step => FAILED_TURN.test(step.type)) ||
+    (job.resumeStop?.stepIndex === input.stepIndex && job.resumeStop.outcome === 'failed');
 }
 
 function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
@@ -116,28 +157,40 @@ function sourceEvidence(job, conversation, env, checkCheckpoint = false) {
     }
   }
 
+  const resumeTurns = resumeInputs.map(input => ({ input, turn: modelTurn(transcript, input) }));
+  const failedResumeSteps = new Set(resumeTurns.flatMap(({ turn }) => turn.steps.filter(step =>
+    !INTERRUPTED_STEP.test(step.type) && !INTERRUPTED_STEP.test(step.status) &&
+    (FAILED_TURN.test(step.type) || (isPlannerModelStep(step) && FAILED_STEP.test(step.status))))
+    .map(step => step.stepIndex)));
   const state = conversation.state?.runState;
-  function started(input) {
-    if (input.status !== 'DONE') return false;
-    if (state === 'RUN_STATE_RUNNING' && !otherInput && inputs.at(-1) === input) return true;
-    const nextInput = inputs.find(next => next.stepIndex > input.stepIndex);
-    return steps.some(step => step.stepIndex > input.stepIndex &&
-      (!nextInput || step.stepIndex < nextInput.stepIndex) && step.type === 'PLANNER_RESPONSE' &&
-      step.source === 'MODEL' && !/^(?:CANCELLED|CANCELED|FAILED|ERROR|ABORTED)$/.test(step.status));
-  }
-  if (resumeInputs.some(started)) return { result: completed(undefined, 'source_resumed') };
-  if (otherInput) return { result: { status: 'superseded', reason: 'source_user_input' } };
-  if (state === 'RUN_STATE_CANCELLING' ||
-    transcript.lifecycleEvents.some(event => event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
-      (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs))) {
+  if (state === 'RUN_STATE_CANCELLING' || resumeTurns.some(({ input }) => INTERRUPTED_STEP.test(input.status) ||
+    (job.resumeStop?.stepIndex === input.stepIndex && job.resumeStop.outcome === 'cancelled')) ||
+    transcript.lifecycleEvents.some(event =>
+    event.kind === 'aborted' && event.stepIndex > job.armedAtStepIndex &&
+    (job.armedAtStepIndex >= 0 || event.timestampMs >= job.createdAtMs) && !failedResumeSteps.has(event.stepIndex))) {
     return { result: { status: 'superseded', reason: 'source_cancelled' } };
   }
-  if (wakeInput) return { result: waiting(started(wakeInput) ? 'source_wake_observed' : 'source_wake_pending') };
+  const started = (input, turn) => input.status === 'DONE' && (
+    (state === 'RUN_STATE_RUNNING' && turn.latest) || turn.planner.some(step => MODEL_STARTED.test(step.status)));
+  if (resumeTurns.some(({ input, turn }) => started(input, turn))) {
+    return { result: completed(undefined, 'source_resumed') };
+  }
+  if (otherInput) return { result: { status: 'superseded', reason: 'source_user_input' } };
+  if (wake) {
+    const observed = wakeInput && started(wakeInput, modelTurn(transcript, wakeInput));
+    return { result: waiting(observed ? 'source_wake_observed' : 'source_wake_pending') };
+  }
   if (resume) {
     const exhausted = job.resumeExhausted;
+    const failedInputs = exhausted?.inputStepIndexes;
+    const notDelivered = exhausted?.basis === 'not_delivered' && resumeInputs.length === 0 &&
+      ['not_sent', 'rejected'].includes(resume.outcome);
+    const rejectedTurn = exhausted?.basis === 'turn_failed' && Array.isArray(failedInputs) &&
+      failedInputs.length > 0 && failedInputs.length === resumeTurns.length &&
+      resumeTurns.every(({ input, turn }, i) => input.stepIndex === failedInputs[i] && resumeFailed(job, input, turn));
     // A's two IDLE observations cover only the input steps in its snapshot.
     // A late copy needs fresh observations unless it already proves a turn.
-    if (!Number.isSafeInteger(exhausted?.stepIndex) ||
+    if ((!notDelivered && !rejectedTurn) || !Number.isSafeInteger(exhausted.stepIndex) ||
       !Number.isFinite(exhausted.observedAtMs) || exhausted.observedAtMs <= 0 ||
       exhausted.stepIndex < (resume.watermark ?? resume.firstWatermark) ||
       transcript.lastStepIndex < exhausted.stepIndex ||
@@ -161,14 +214,19 @@ function writeIntent(key, before, patch) {
     ...key,
     update: job => {
       const current = job.createIntent;
-      if (job.newConversationId || current?.stage !== before?.stage || current?.model !== before?.model ||
-        current?.responseId !== before?.responseId || current?.wake?.sentAfter !== before?.wake?.sentAfter) return;
+      if (job.newConversationId || !sameIntent(current, before)) return;
       changed = true;
       return { createIntent: patch ? { ...current, ...patch } : undefined };
     },
   });
   if (result.status !== 'ok') return fenced(result);
   return changed ? undefined : waiting('handover_progress_changed');
+}
+
+function sameIntent(current, before) {
+  return current?.stage === before?.stage && current?.model === before?.model &&
+    current?.responseId === before?.responseId && current?.wake?.sentAfter === before?.wake?.sentAfter &&
+    current?.retryAtMs === before?.retryAtMs && current?.rejectedBy === before?.rejectedBy;
 }
 
 async function findTaggedTarget(key, intent) {
@@ -207,13 +265,18 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
   }
 
   const transcript = readAppCompactTranscript({ conversationId: newConversationId, env: key.env });
-  if (!transcript.complete || !transcript.firstExplicitInput) return waiting('target_prompt_pending');
-  if (transcript.firstExplicitInput.text !== buildAppHandoverPrompt({ job }).trim()) {
+  const first = transcript.firstExplicitInput;
+  if (!transcript.complete || !first) return waiting('target_prompt_pending');
+  if (first.text !== buildAppHandoverPrompt({ job }).trim()) {
     return waiting('target_prompt_mismatch');
   }
-  const targetModel = effectiveModel(transcript.model ?? selectorOf(target, transcript));
-  if (!targetModel) return waiting('target_model_unconfirmed');
-  if (targetModel !== effectiveModel(intent.sourceModel)) return waiting('target_model_mismatch');
+  const { planner, latest } = modelTurn(transcript, first);
+  const running = latest && target.state?.runState === 'RUN_STATE_RUNNING';
+  const started = planner.filter(step => MODEL_STARTED.test(step.status));
+  if (first.status !== 'DONE' || (!running && started.length === 0)) return waiting('target_turn_pending');
+  const models = started.map(step => effectiveModel(step.model)).filter(Boolean);
+  if (models.length === 0) return waiting('target_model_unconfirmed');
+  if (models.some(model => model !== effectiveModel(intent.sourceModel))) return waiting('target_model_mismatch');
 
   const source = await getAppCompactConversation(key);
   if (projectOf(source) !== intent.projectId) return waiting('source_project_unconfirmed');
@@ -236,6 +299,7 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
       const { result } = sourceEvidence(current, source, key.env);
       if (result) return { blocked: result };
       if (current.newConversationId !== newConversationId) return { blocked: waiting('target_conflict') };
+      if (!canWrite(key)) return { blocked: waiting('write_unauthorized') };
       return { request: conversationRpc(key, 'UpdateConversation', {
         conversationId: key.conversationId,
         annotations: { title: title + HANDOVER_MARK },
@@ -256,45 +320,25 @@ async function finishTarget(key, job, newConversationId, fromTag = false) {
   return updatedTitle && updatedTitle !== title ? completed(newConversationId) : waiting('source_title_pending');
 }
 
-async function wakeSource(key, job, source, transcript) {
-  const intent = job.createIntent;
-  if (intent.wake) return waiting('source_wake_pending');
-  const recorded = { sentAfter: transcript.lastStepIndex };
-  const preparation = writeIntent(key, intent, { wake: recorded });
-  if (preparation) return preparation;
-  const check = runAppCompactJobEffect({
-    ...key,
-    run: current => current.newConversationId
-      ? waiting('handover_progress_changed')
-      : sourceEvidence(current, source, key.env).result,
-  });
-  if (check.status !== 'ok') return fenced(check);
-  if (check.value) {
-    return writeIntent(key, { ...intent, wake: recorded }, { wake: undefined }) ?? check.value;
-  }
-  try {
-    const result = await sendAppCompactResume({ ...key, purpose: MODEL_UNAVAILABLE });
-    return result.status === 'ok' ? waiting('source_wake_pending') : fenced(result);
-  } catch (error) {
-    if (notSent(error)) {
-      const reset = writeIntent(key, { ...intent, wake: recorded }, { wake: undefined });
-      if (reset) return reset;
-    }
-    return waiting(rpcReason(error, 'source_wake_pending'));
-  }
+function deferToSourceWake(key, job, reason) {
+  return writeIntent(key, job.createIntent, { opRef: job.opRef, stage: 'model_unavailable', reason }) ??
+    waiting(MODEL_UNAVAILABLE);
 }
 
 async function createTarget(key, job, source) {
   const intent = job.createIntent;
-  const preparation = writeIntent(key, intent, { stage: 'submitted' });
+  const preparation = writeIntent(key, intent, { stage: 'submitted', retryAtMs: undefined, rejectedBy: undefined });
   if (preparation) return preparation;
-  const submitted = { ...intent, stage: 'submitted' };
+  const submitted = { ...intent, stage: 'submitted', retryAtMs: undefined, rejectedBy: undefined };
   const effect = runAppCompactJobEffect({
     ...key,
     run: current => {
-      if (current.newConversationId) return { blocked: waiting('handover_progress_changed') };
+      if (current.newConversationId || !sameIntent(current.createIntent, submitted)) {
+        return { blocked: waiting('handover_progress_changed') };
+      }
       const { result } = sourceEvidence(current, source, key.env, true);
       if (result) return { blocked: result };
+      if (!canWrite(key)) return { blocked: waiting('write_unauthorized') };
       return { request: conversationRpc(key, 'CreateConversation', {
         projectId: intent.projectId,
         title: intent.sourceTitle + '（续）',
@@ -307,7 +351,7 @@ async function createTarget(key, job, source) {
   if (effect.status !== 'ok') return fenced(effect);
   if (!effect.value.request) {
     const { blocked } = effect.value;
-    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : { stage: 'ready' };
+    const reset = blocked.reason === 'source_checkpoint_observed' ? undefined : intent;
     return writeIntent(key, submitted, reset) ?? blocked;
   }
   let response;
@@ -319,8 +363,14 @@ async function createTarget(key, job, source) {
     if (rejectedModel(error)) {
       return writeIntent(key, submitted, { stage: 'model_rejected' }) ?? waiting('model_rejected');
     }
+    if (rejectedRateLimit(error)) {
+      const delay = Math.min((intent.rateLimitDelayMs ?? 500) * 2, 30_000);
+      return writeIntent(key, submitted, {
+        stage: 'ready', retryAtMs: Date.now() + delay, rateLimitDelayMs: delay,
+      }) ?? waiting('creation_rate_limited');
+    }
     if (reason === 'permission_denied' || error.statusCode === 400) {
-      return writeIntent(key, submitted, { stage: 'rejected', reason }) ?? waiting(reason);
+      return writeIntent(key, submitted, { stage: 'rejected', reason, rejectedBy: key.owner.instanceId }) ?? waiting(reason);
     }
     return waiting(reason);
   }
@@ -335,7 +385,7 @@ async function createTarget(key, job, source) {
 }
 
 export async function resumeInNewConversation({ conversationId, ticket, evidence, env = process.env }) {
-  const key = { conversationId, ticket, owner: evidence?.owner, env };
+  const key = { conversationId, ticket, owner: evidence?.owner, authorizeWrite: evidence?.authorizeWrite, env };
   if (key.owner?.pid !== process.pid || !key.owner.instanceId) return waiting('not_owner');
   const current = runAppCompactJobEffect({ ...key, run: job => job });
   if (current.status !== 'ok') return fenced(current);
@@ -344,7 +394,9 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
   try {
     const source = await getAppCompactConversation(key);
     const existing = job.newConversationId ?? intent?.responseId;
-    const mayCreate = !existing && (!intent || ['ready', 'model_rejected'].includes(intent.stage));
+    const retryDenied = intent?.stage === 'rejected' && intent.reason === 'permission_denied' &&
+      intent.rejectedBy !== key.owner.instanceId;
+    const mayCreate = !existing && (!intent || ['ready', 'model_rejected'].includes(intent.stage) || retryDenied);
     const { transcript, result } = sourceEvidence(job, source, env, mayCreate);
     if (result) {
       if (result.reason === 'source_checkpoint_observed' && intent) {
@@ -357,19 +409,19 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
       const id = await findTaggedTarget(key, intent);
       return id ? await finishTarget(key, job, id, true) : waiting('creation_unconfirmed');
     }
-    if (intent?.stage === 'rejected') return waiting(intent.reason);
-    if (intent?.stage === 'model_unavailable') return await wakeSource(key, job, source, transcript);
+    if (intent?.stage === 'rejected' && !retryDenied) return waiting(intent.reason);
+    if (intent?.stage === 'model_unavailable') return waiting(MODEL_UNAVAILABLE);
 
     const projectId = projectOf(source);
+    // Omitting the project makes the host create a different project.
+    if (projectId === null) return deferToSourceWake(key, job, 'source_project_unavailable');
     if (projectId === undefined || (intent && projectId !== intent.projectId)) return waiting('source_project_unconfirmed');
-    // The host assigns a project when projectId is omitted. A confirmed empty
-    // project needs a host-supported way to preserve it before we can create.
-    if (projectId === null) return waiting('source_project_unavailable');
-    const selector = selectorOf(source, transcript);
-    const sourceModel = transcript.model ?? selector;
+    const sourceModel = transcript.steps.findLast(step => isPlannerModelStep(step) &&
+      MODEL_STARTED.test(step.status) && step.model?.trim())?.model.trim();
+    const selector = selectorOf(source, sourceModel);
     const sourceTitle = titleOf(source);
-    if (!selector || effectiveModel(selector) !== effectiveModel(sourceModel)) {
-      return waiting('source_model_unconfirmed');
+    if (!selector || !sourceModel || effectiveModel(selector) !== effectiveModel(sourceModel)) {
+      return deferToSourceWake(key, job, 'source_model_unconfirmed');
     }
     if (!sourceTitle) return waiting('source_title_unavailable');
     if (!intent) {
@@ -381,8 +433,13 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
       if (error) return error;
       return await createTarget(key, { ...job, createIntent: prepared }, source);
     }
-    if (effectiveModel(sourceModel) !== effectiveModel(intent.sourceModel)) return waiting('source_model_changed');
-    if (intent.stage === 'ready') return await createTarget(key, job, source);
+    if (effectiveModel(sourceModel) !== effectiveModel(intent.sourceModel)) {
+      return deferToSourceWake(key, job, 'source_model_changed');
+    }
+    if (intent.stage === 'ready' || retryDenied) {
+      if (Date.now() < (intent.retryAtMs ?? 0)) return waiting('creation_rate_limited');
+      return await createTarget(key, job, source);
+    }
     if (intent.stage === 'model_rejected') {
       // Retry only across the proven pair and at most once.
       const alias = intent.model === FLASH_LITE_MODEL ? FLASH_LITE_SELECTOR : FLASH_LITE_MODEL;
@@ -393,9 +450,7 @@ export async function resumeInNewConversation({ conversationId, ticket, evidence
         if (error) return error;
         return await createTarget(key, { ...job, createIntent: next }, source);
       }
-      const error = writeIntent(key, intent, { stage: 'model_unavailable', reason: MODEL_UNAVAILABLE });
-      if (error) return error;
-      return await wakeSource(key, { ...job, createIntent: { ...intent, stage: 'model_unavailable' } }, source, transcript);
+      return deferToSourceWake(key, job, MODEL_UNAVAILABLE);
     }
     return waiting('creation_unconfirmed');
   } catch (error) {
