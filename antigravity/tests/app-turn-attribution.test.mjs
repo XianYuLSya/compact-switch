@@ -76,7 +76,7 @@ async function fixture(t, { wake = false, count = 1 } = {}) {
     } });
     assert.equal(worker.started, true);
   };
-  return { write, text, stop, read, start, patch, handovers: () => handovers };
+  return { env, write, text, stop, read, start, patch, handovers: () => handovers };
 }
 
 test('a system input between the resume and a planner response cuts off the resume turn', async t => {
@@ -174,4 +174,52 @@ test('a legacy Stop recorded against the last same-text input cannot exhaust a r
   await until(() => f.read().reason === 'resume_turn_unresolved' || f.read().finishedAtMs !== undefined);
   assert.equal(f.read().reason, 'resume_turn_unresolved');
   assert.equal(f.handovers(), 0);
+});
+
+test('out-of-order native rows prove ownership only after a gap closes or a turn ID matches', async t => {
+  const f = await fixture(t);
+  const first = user(5, f.text);
+  const model = planner(7);
+  const read = () => {
+    const job = f.read();
+    const transcript = core.readAppCompactTranscript({ conversationId: job.conversationId, env: f.env });
+    return core.readAppCompactTurn(transcript, transcript.firstExplicitInput);
+  };
+  f.write(first, model);
+  assert.deepEqual(read(), { steps: [], latest: true, continuous: false });
+  f.write(first, model, user(6, 'user took over'));
+  assert.deepEqual(read(), { steps: [], latest: false, continuous: true });
+  f.write(first, model, user(6, '<CONTEXT_SUMMARY>compacted</CONTEXT_SUMMARY>', { source: 'SYSTEM' }));
+  assert.deepEqual(read().steps.map(row => row.stepIndex), [6, 7]);
+  f.write({ ...first, turn_id: 'first' }, { ...model, turnId: 'foreign' });
+  assert.deepEqual(read().steps, []);
+  f.write({ ...first, turn_id: 'first' }, { ...model, turnId: 'first' });
+  assert.deepEqual(read().steps.map(row => row.stepIndex), [7]);
+});
+
+test('marked Stop events require the matching attempt and cannot consume a later delivery', async t => {
+  const f = await fixture(t, { count: 2 });
+  const job = f.read();
+  const owner = core.createAppCompactOwner();
+  const key = { conversationId, ticket: job.ticket, owner, env: f.env };
+  core.claimAppCompactJob(key);
+  assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: conversationId }).status, 'ok');
+  core.updateAppCompactJob({ ...key, update: () => ({
+    resumeAttempt: { count: 2, watermark: 6, attempts: [{ count: 1, watermark: 4 }, { count: 2, watermark: 6 }] },
+  }) });
+  const first = core.appCompactResumeText({ opRef: job.opRef, attemptNo: 1 });
+  const second = core.appCompactResumeText({ opRef: job.opRef, attemptNo: 2 });
+  f.write(user(5, first), planner(6, { status: 'ERROR' }), user(7, second), planner(9, { status: 'ERROR' }));
+  f.stop({ lastUserInput: first });
+  f.stop({ lastUserInput: first, inputStepIndex: 7 });
+  f.stop({ lastUserInput: second });
+  assert.equal(f.read().resumeStops, undefined);
+  f.stop({ lastUserInput: first, inputStepIndex: 5 });
+  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, attemptNo: 1, outcome: 'failed' }]);
+  f.write(user(5, first), planner(6, { status: 'ERROR' }), user(7, second), planner(9),
+    user(8, '<CONTEXT_SUMMARY>compacted</CONTEXT_SUMMARY>', { source: 'SYSTEM' }));
+  f.stop({ lastUserInput: second, terminationReason: 'USER_CANCELED' });
+  assert.deepEqual(f.read().resumeStops, [
+    { stepIndex: 5, attemptNo: 1, outcome: 'failed' }, { stepIndex: 7, attemptNo: 2, outcome: 'cancelled' },
+  ]);
 });
