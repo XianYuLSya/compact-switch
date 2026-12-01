@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
   buildResidentPayload, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
-  resolveClaudeTranscriptPath, resolveHomeDir, sameClaudePath, updateClaudeSessionState,
+  resolveClaudeTranscriptPath, resolveHomeDir, sameClaudePath, startClaudeTurn, updateClaudeSessionState,
 } from '../src/core.mjs';
 
 export function runClaudeHook(payload, env = process.env) {
@@ -52,7 +52,7 @@ export function runClaudeHook(payload, env = process.env) {
     if (event === 'UserPromptSubmit') {
       const prompt = payload.prompt;
       if (typeof prompt !== 'string' || !prompt.trim()) return {};
-      state.claudeLaunch.turn = { id: randomUUID() };
+      state.claudeLaunch.turn = startClaudeTurn(prompt);
       if (!prompt.startsWith('/')) state.autoGoal ||= transcript.firstUserRequest || prompt;
     }
 

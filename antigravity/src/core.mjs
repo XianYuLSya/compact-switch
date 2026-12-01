@@ -2415,6 +2415,10 @@ export function sameClaudePath(a, b) {
     typeof b === 'string' && path.isAbsolute(b) && path.relative(a, b) === '';
 }
 
+export function startClaudeTurn(prompt) {
+  return { id: crypto.randomUUID(), promptSignature: textSignature(prompt) };
+}
+
 export function resolveClaudeCallerSession({ cwd, env = process.env, pid = process.ppid }) {
   // The stdio environment is fixed at launch. Claude refreshes this per-process record on /clear and /resume.
   const config = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(resolveHomeDir(env), '.claude'));
@@ -2490,7 +2494,7 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
         ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
       if (value && !value.startsWith('<command-name>') && !value.startsWith('<local-command-') &&
           !value.startsWith('[Request interrupted by user')) {
-        view.lastInputStepIndex = stepIndex;
+        view.lastClaudeInput = { stepIndex, at: view.lastStepCreatedAtMs, signature: textSignature(value) };
         lastAssistant = undefined;
         view.firstUserRequest ||= value;
         view.lifecycleEvents.push({ kind: 'user', stepIndex, timestampMs: view.lastStepCreatedAtMs });
@@ -3165,10 +3169,15 @@ export function consumePendingCompactTicket({
         (!pending.armedTurnId || !transcript.terminalTurnId || transcript.terminalTurnId === pending.armedTurnId)
       : terminalStep >= 0 && terminalTs >= pending.createdAtMs;
   const turn = transcript.claudeTurn;
+  const input = transcript.lastClaudeInput;
+  // SDK mode can flush the input row after the MCP tool arms its ticket.
+  const boundInput = input && (input.stepIndex <= armedStep ||
+    (input.signature === turn?.promptSignature && input.at > 0 && input.at <= pending.createdAtMs));
+  const afterInput = Math.max(armedStep, input?.stepIndex ?? -1);
   const claudeIdle = claude && transcript.validSession && turn?.id && turn.id === pending.armedTurnId &&
-    turn.stoppedAt >= pending.createdAtMs && transcript.lastInputStepIndex <= armedStep &&
-    (transcript.terminalStepIndex > armedStep ||
-      (turn.ended && transcript.lastAssistant?.stepIndex > armedStep));
+    turn.stoppedAt >= pending.createdAtMs && boundInput &&
+    ((transcript.terminalStepIndex > afterInput && transcript.terminalCreatedAtMs >= pending.createdAtMs) ||
+      (turn.ended && transcript.lastAssistant?.stepIndex > afterInput && transcript.lastAssistant.at >= pending.createdAtMs));
   const plannerIdle = claude ? claudeIdle :
     hasTurnBinding &&
     transcript.lastStepType === (codex ? 'TASK_COMPLETE' : 'PLANNER_RESPONSE') &&
