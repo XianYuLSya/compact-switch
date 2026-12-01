@@ -206,7 +206,11 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   f.seed(other);
   const first = f.start({ getConversation: run(owned), sendCompact, sendResume });
   const second = f.start({ getConversation: run(other), sendCompact, sendResume });
-  const results = await Promise.all([f.compact(owned, { conversationId: other }), f.compact(other, { keep: '隔离另一个窗口' })]);
+  f.env.ANTIGRAVITY_CONVERSATION_ID = other;
+  const results = await Promise.all([
+    f.runtime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, conversationId: other }, request(owned)),
+    f.compact(other, { keep: '隔离另一个窗口' }),
+  ]);
   assert.deepEqual(results.map(r => r.content[0].text), [queued, queued]);
   assert.equal(f.job().owner.instanceId, first.owner.instanceId);
   assert.equal(f.job(other).owner.instanceId, second.owner.instanceId);

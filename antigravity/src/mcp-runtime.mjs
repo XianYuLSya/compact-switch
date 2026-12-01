@@ -674,9 +674,9 @@ export function createMcpRuntime(core, {
     }
 
     const nativeId = appNativeId(msg);
-    const app = clientSupportsMcpUi && !isManagedSingleTurnCli(env);
-    const appHost = !isManagedSingleTurnCli(env) && (nativeId || defaultHost === 'antigravity') &&
-      (app || (nativeId && !env.ANTIGRAVITY_CONVERSATION_ID?.trim()));
+    const singleTurnCli = isManagedSingleTurnCli(env);
+    const app = clientSupportsMcpUi && !singleTurnCli;
+    const appHost = !singleTurnCli && (Boolean(nativeId) || (app && defaultHost === 'antigravity'));
     if (appHost && name === 'compact_switch_compact' && (!args.mode || args.mode === 'compact')) {
       return requestAppCompact(nativeId, args);
     }
