@@ -26,7 +26,6 @@ import {
 const HANDOVER_MARK = '（已交接）';
 const MODEL_UNAVAILABLE = 'source_model_unavailable';
 const IDLE = 'RUN_STATE_IDLE';
-const RUNNING = 'RUN_STATE_RUNNING';
 const CANCELLING = 'RUN_STATE_CANCELLING';
 const INTERRUPTED = /^(?:CANCELLED|CANCELED|ABORTED|TURN_ABORTED|TASK_ABORTED)$/;
 const FAILED = /^(?:FAILED|ERROR|REJECTED|TURN_FAILED|TURN_REJECTED)$/;
@@ -126,7 +125,6 @@ function targetTurns(job, transcript, legacy) {
       turn.steps.some(step => FAILED.test(step.type) || (isPlanner(step) && FAILED.test(step.status)));
     turns.push({
       attempt,
-      input,
       cancelled,
       failed,
       modelUnavailable: planner.length > 0 && models.length === 0,
@@ -671,23 +669,9 @@ async function progressTitle(key, job, id, legacy) {
   return wait(key, recorded.job, delivery.reason ?? 'source_title_pending', false);
 }
 
-function legacyTurnSettledBeforeSuccessorWork(transcript, { turns, otherInput }) {
-  const [original] = turns;
-  if (!original || !otherInput) return false;
-  const latest = transcript.steps.findLast(step => step.isTurnInput);
-  if (!latest.text || latest.status !== 'DONE' || transcript.explicitInputs.some(input =>
-    input.stepIndex >= otherInput.stepIndex && input.text === original.input.text)) return false;
-  if (original.input.turnId && transcript.steps.some(step =>
-    step.stepIndex >= otherInput.stepIndex && step.turnId === original.input.turnId)) return false;
-  const planner = readAppCompactTurn(transcript, original.input).steps.findLast(isPlanner);
-  if (planner && /^(?:RUNNING|PENDING|IN_PROGRESS|STARTED|QUEUED)$/.test(planner.status)) return false;
-  return original.cancelled || original.failed ||
-    (original.verified && planner?.status === 'DONE' && !planner.hasToolCalls);
-}
-
 // The worker invokes this on a new request, never as a timer for terminal tickets.
 export async function readAppCompactTargetResolution({
-  job, expectedTargetId, env = process.env, getConversation = getAppCompactConversation, readTranscript = readAppCompactTranscript,
+  job, env = process.env, getConversation = getAppCompactConversation, readTranscript = readAppCompactTranscript,
 }) {
   const legacy = job.createIntent?.mode !== 'empty';
   const knownId = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId;
@@ -695,8 +679,6 @@ export async function readAppCompactTargetResolution({
   const id = verifiedId ?? scannedLegacyAppHandoverTargetId(job);
   const unresolved = reason => ({ status: 'waiting', reason, ...(verifiedId ? { newConversationId: verifiedId } : {}) });
   if (!isSafeConversationId(id) || id === job.conversationId) return waiting('target_unknown');
-  if (expectedTargetId !== undefined && (expectedTargetId !== id || job.routingPolicy === 3 || !legacy ||
-    job.finishedAtMs === undefined || job.createIntent?.opRef !== job.opRef)) return waiting('target_unconfirmed');
   const expectedProject = job.createIntent?.projectId;
   if (typeof expectedProject !== 'string' || !expectedProject) return unresolved('target_unconfirmed');
   try {
@@ -707,18 +689,11 @@ export async function readAppCompactTargetResolution({
     if (target.annotations?.archived === true) {
       return { status: 'settled', reason: 'target_archived', newConversationId: id };
     }
-    const runState = target.state?.runState;
-    if (runState !== IDLE && !(expectedTargetId && runState === RUNNING)) return unresolved('target_not_idle');
+    if (target.state?.runState !== IDLE) return unresolved('target_not_idle');
     const transcript = readTranscript({ conversationId: id, env });
-    if (!expectedTargetId && nativeActive(transcript)) return unresolved('target_not_idle');
+    if (nativeActive(transcript)) return unresolved('target_not_idle');
     if (!denseFromZero(transcript) && !reliablyEmpty(transcript)) return unresolved('target_steps_unconfirmed');
-    const observed = targetTurns(job, transcript, legacy);
-    if (expectedTargetId) {
-      return legacyTurnSettledBeforeSuccessorWork(transcript, observed)
-        ? { status: 'settled', reason: 'target_turn_settled', newConversationId: id }
-        : unresolved('target_delivery_unconfirmed');
-    }
-    const { turns } = observed;
+    const { turns } = targetTurns(job, transcript, legacy);
     const unsettled = (job.targetAttempt?.attempts ?? []).filter(attempt =>
       !['not_sent', 'rejected'].includes(attempt.outcome) || turns.some(turn => turn.attempt.count === attempt.count));
     const settled = turn => turn.terminal || turn.cancelled || turn.failed;

@@ -760,16 +760,6 @@ function appIncomingRef(conversationId, env) {
   return { conversationId: restored.sourceConversationId, ticket: restored.sourceTicket, opRef: restored.opRef };
 }
 
-function appKnownTarget(job) {
-  return job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId ??
-    job.verifiedLegacyTargetId ?? scannedLegacyAppHandoverTargetId(job);
-}
-
-function finishedIncomingLegacyTarget(job, targetId) {
-  return job?.finishedAtMs !== undefined && job.conversationId !== targetId && legacyAppTargetMayHaveTask(job) &&
-    job.createIntent?.opRef === job.opRef && appKnownTarget(job) === targetId;
-}
-
 function appDeliveryHasEnded(job, transcript, input, kind) {
   const failed = status => FAILED_STEP_STATUSES.has(status) || status === 'REJECTED';
   if (failed(input.status)) return true;
@@ -848,7 +838,7 @@ function priorAppTargetUnresolved(job) {
 }
 
 export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, receiptRequired = false,
-  beforeIssue, checkIncomingLegacyTarget = false, env = process.env, nowMs = Date.now(), timing = {} }) {
+  beforeIssue, env = process.env, nowMs = Date.now(), timing = {} }) {
   if (typeof state?.keep !== 'string' || !state.keep.trim()) throw new TypeError('App compact job requires keep');
   const paths = appJobPaths(conversationId, env);
   const job = {
@@ -881,12 +871,6 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     }
     const dependencies = appPendingRouteDependencies({ conversationId, previous, env });
     if (dependencies.length) {
-      if (checkIncomingLegacyTarget) {
-        const incoming = appIncomingRef(conversationId, env);
-        const ref = incoming && dependencies.find(ref => ref.conversationId === incoming.conversationId && ref.opRef === incoming.opRef);
-        const prior = ref && retainedAppJob(ref, env);
-        if (finishedIncomingLegacyTarget(prior, conversationId)) return { ...job, legacyTargetCheck: ref };
-      }
       job.executionConversationId = conversationId;
       job.routingDependencies = dependencies;
     }
@@ -947,7 +931,7 @@ export function maintainAppCompactJob({ conversationId, ticket, update, notify =
     if (!patch) return { status: 'ok', job };
     const keys = job.finishedAtMs === undefined ?
       ['phase', 'reason', 'finishedAtMs', 'lastCheckedAtMs', 'targetCheckRequestedAtMs', 'sourceProgress', 'quiet'] :
-      ['reason', 'lastCheckedAtMs', 'targetCheckRequestedAtMs', 'targetCheckRequestedFor', 'targetCheckAnsweredAtMs'];
+      ['reason', 'lastCheckedAtMs', 'targetCheckRequestedAtMs'];
     const next = { ...job, updatedAtMs: nowMs };
     for (const key of keys) if (Object.hasOwn(patch, key)) next[key] = patch[key];
     save(next);
@@ -981,15 +965,10 @@ export function recordLegacyAppHandoverTarget({ conversationId, ticket, owner, t
   });
 }
 
-export function markAppCompactTargetSettled({ conversationId, ticket, targetId, opRef, requestedAtMs,
-  expectedTargetId, env = process.env, nowMs = Date.now() }) {
+export function markAppCompactTargetSettled({ conversationId, ticket, targetId, env = process.env, nowMs = Date.now() }) {
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
-    if (opRef !== undefined && job.opRef !== opRef) return { status: 'superseded', job };
-    if (expectedTargetId !== undefined && (targetId !== expectedTargetId || !finishedIncomingLegacyTarget(job, targetId) ||
-      job.targetCheckRequestedFor !== expectedTargetId || job.targetCheckRequestedAtMs !== requestedAtMs)) {
-      return { status: 'target_conflict', job };
-    }
-    const known = appKnownTarget(job);
+    const known = job.executionConversationId ?? job.newConversationId ?? job.createIntent?.responseId ??
+      job.verifiedLegacyTargetId ?? scannedLegacyAppHandoverTargetId(job);
     if (!isAppConversationId(targetId) || targetId === conversationId || known !== targetId) return { status: 'target_conflict', job };
     if (job.targetExecutionSettledAtMs !== undefined) return { status: 'ok', job };
     const next = { ...job, targetExecutionSettledAtMs: nowMs, settledTargetId: targetId, updatedAtMs: nowMs };

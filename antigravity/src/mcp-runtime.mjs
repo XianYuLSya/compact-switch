@@ -446,17 +446,14 @@ export function createMcpRuntime(core, {
     }
   }
 
-  async function askHostToCheckPriorTarget(job, access, expectedTargetId) {
+  async function askHostToCheckPriorTarget(job, access) {
     if (access.reason) return false;
     const key = { conversationId: job.conversationId, ticket: job.ticket, env };
     const now = appNow();
     const result = core.maintainAppCompactJob({
       ...key, nowMs: now, notify: true, update: latest => {
-        if (latest.opRef === job.opRef && latest.targetExecutionSettledAtMs == null) {
-          return {
-            targetCheckRequestedAtMs: Math.max(now, (latest.targetCheckRequestedAtMs ?? 0) + 1),
-            targetCheckRequestedFor: expectedTargetId,
-          };
+        if (latest.targetExecutionSettledAtMs == null) {
+          return { targetCheckRequestedAtMs: Math.max(now, (latest.targetCheckRequestedAtMs ?? 0) + 1) };
         }
       },
     });
@@ -465,7 +462,6 @@ export function createMcpRuntime(core, {
     for (;;) {
       const latest = core.readAppCompactJob(key);
       if (!latest || latest.targetExecutionSettledAtMs != null) return true;
-      if (expectedTargetId && latest.targetCheckAnsweredAtMs >= result.job.targetCheckRequestedAtMs) return false;
       const remaining = deadline - appNow();
       if (remaining <= 0) return false;
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, remaining)));
@@ -479,7 +475,7 @@ export function createMcpRuntime(core, {
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
     const detail = { conversationId, keepChars: [...keep].length };
-    const issue = (checkIncomingLegacyTarget = true) => withAppCompactLock(directory, `issue-${conversationId}`, () => {
+    const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
       applyUpdates(state, args, { preserveGoal: true });
       const transcript = core.readAppCompactTranscript({ conversationId, env });
@@ -497,7 +493,7 @@ export function createMcpRuntime(core, {
         armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
       };
       return core.issueAppCompactJob({
-        conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true, checkIncomingLegacyTarget,
+        conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
         beforeIssue: () => saveSessionState(conversationId, state, env, 'antigravity', nowMs),
       });
     });
@@ -505,10 +501,6 @@ export function createMcpRuntime(core, {
     try {
       job = issue();
       if (job.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) job = issue();
-      if (job.legacyTargetCheck) {
-        await askHostToCheckPriorTarget(job.legacyTargetCheck, appCompactAccess(core, env, pluginRoot), conversationId);
-        job = issue(false);
-      }
     } catch (err) {
       if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
       return appReply(false, { ...detail, reason: 'request_not_saved' });
