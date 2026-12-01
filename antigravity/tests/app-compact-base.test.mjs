@@ -40,12 +40,12 @@ function credentialsFor(job, env, jobOwner = owner) {
   return { conversationId: job.conversationId, ticket: job.ticket, owner: jobOwner, env };
 }
 
-function prepareHandover(env, job = issue(env)) {
+function prepareHandover(env, job = issue(env), stage = 'submitted') {
   const options = credentialsFor(job, env);
   assert.equal(core.claimAppCompactJob(options).status, 'ok');
   return core.updateAppCompactJob({
     ...options,
-    update: ({ opRef }) => ({ phase: 'handover', createIntent: { opRef, createdAtMs: 25 } }),
+    update: ({ opRef }) => ({ phase: 'handover', createIntent: { opRef, createdAtMs: 25, stage } }),
   }).job;
 }
 
@@ -324,6 +324,26 @@ test('forged, non-first and superseded automatic prompts cannot bind or enter le
   }
 });
 
+for (const stage of ['ready', 'model_unavailable']) {
+  test(`handover intent at ${stage} cannot bind a first target`, t => {
+    const env = fixture(t);
+    const job = prepareHandover(env, issue(env), stage);
+    const prompt = core.buildAppHandoverPrompt({ job });
+    const conversationId = 'copied-prompt';
+    const transcriptPath = writeTranscript(env, conversationId, [explicit(0, prompt)]);
+
+    assert.deepEqual(core.evaluateHookPayload({ conversationId, transcriptPath, lastUserInput: prompt }, env), {});
+    const options = credentialsFor(job, env);
+    assert.equal(core.readAppCompactJob(options).newConversationId, undefined);
+    assert.equal(core.loadSessionState(conversationId, env).appHandover, undefined);
+
+    const newConversationId = 'unsubmitted-target';
+    assert.equal(core.bindAppHandoverTarget({ ...options, newConversationId }).status, 'intent_mismatch');
+    assert.equal(core.readAppCompactJob(options).newConversationId, undefined);
+    assert.equal(core.loadSessionState(newConversationId, env).appHandover, undefined);
+  });
+}
+
 test('response-side target merge fills missing data and preserves fields owned by the target', t => {
   const env = fixture(t);
   const job = prepareHandover(env);
@@ -342,6 +362,12 @@ test('response-side target merge fills missing data and preserves fields owned b
   assert.equal(merged.role, job.state.role);
   assert.equal(merged.board, job.state.board);
   assert.equal(merged.appHandover.opRef, job.opRef);
+
+  // A mapping published by an earlier version can be retried without a stage.
+  assert.equal(core.updateAppCompactJob({
+    ...options,
+    update: ({ opRef, createIntent: { createdAtMs } }) => ({ createIntent: { opRef, createdAtMs } }),
+  }).status, 'ok');
   assert.equal(core.bindAppHandoverTarget(options).status, 'ok');
   assert.deepEqual(core.loadSessionState(newConversationId, env), merged);
 });

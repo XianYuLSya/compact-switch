@@ -2002,6 +2002,7 @@ function registerAppHandoverTarget({ conversationId, ticket, owner, newConversat
     if (prompt !== undefined && prompt !== expectedPrompt) return { status: 'intent_mismatch' };
     if (job.newConversationId && job.newConversationId !== newConversationId) return { status: 'target_conflict' };
     if (job.finishedAtMs !== undefined && !job.newConversationId) return { status: 'finished', job };
+    if (!job.newConversationId && job.createIntent.stage !== 'submitted') return { status: 'intent_mismatch' };
 
     const next = job.newConversationId ? job : { ...job, newConversationId, updatedAtMs: nowMs };
     let status = 'ok';
