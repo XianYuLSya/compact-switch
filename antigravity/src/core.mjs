@@ -1081,6 +1081,9 @@ export function writeJsonAtomically(file, value) {
 function appPromptText(rawText) {
   if (typeof rawText !== 'string') return '';
   const body = rawText.trim();
+  // Match the host suffix at the end so quoted tags stay in the request.
+  const native = /^<USER_REQUEST>\r?\n([\s\S]*)\r?\n<\/USER_REQUEST>\r?\n<ADDITIONAL_METADATA>\r?\n(?:[\s\S]*\r?\n)?<\/ADDITIONAL_METADATA>$/i.exec(body);
+  if (native) return native[1].trim();
   if (/^<USER_REQUEST>/i.test(body) && /<\/USER_REQUEST>$/i.test(body)) {
     return body.slice('<USER_REQUEST>'.length, -'</USER_REQUEST>'.length).trim();
   }
