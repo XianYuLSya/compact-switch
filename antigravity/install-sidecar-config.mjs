@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 const APP = 'compact-switch/app-auto-compact';
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -91,38 +92,74 @@ function enable(text) {
   return replace(text, enabled.node.begin, enabled.node.end, 'true');
 }
 
+function readOptional(file) {
+  try { return fs.readFileSync(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+function decode(bytes) {
+  if (bytes === null) return '{}';
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  return bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? '\ufeff' + text : text;
+}
+function same(a, b) { return a === null ? b === null : b !== null && a.equals(b); }
+
+// ReplaceFile preserves the destination's security attributes and captures the
+// actual displaced file in the same operation. No config bytes enter argv/output.
+function replaceWindows(tmp, target, backup) {
+  const script = '$ErrorActionPreference="Stop"; [System.IO.File]::Replace($env:CS_REPLACE_SOURCE,$env:CS_REPLACE_TARGET,$env:CS_REPLACE_BACKUP,$false)';
+  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+    env: { ...process.env, CS_REPLACE_SOURCE: tmp, CS_REPLACE_TARGET: target, CS_REPLACE_BACKUP: backup },
+    stdio: 'ignore', timeout: 15000, windowsHide: true,
+  });
+  if (result.error || result.status !== 0) throw new Error('Atomic config replacement failed; retained backups may be inspected');
+}
+
 /** Call during installation. beforeCommit is an optional synchronous conflict-test hook. */
 export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit } = {}) {
   const dir = path.join(homeDir, '.gemini', 'config');
   const target = path.join(dir, 'config.json');
-  let original;
-  try { original = fs.readFileSync(target); } catch (error) { if (error.code !== 'ENOENT') throw error; original = null; }
-  const source = original === null ? '{}' : new TextDecoder('utf-8', { fatal: true }).decode(original);
-  // TextDecoder normally consumes BOM; keep it as part of the source.
-  const text = original?.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? '\ufeff' + source : source;
-  const updated = enable(text);
-  if (updated === text && original !== null) return { changed: false };
-  parseDocument(updated);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  let backupPath = null;
-  if (original !== null) {
-    const backupDir = path.join(dir, '.compact-switch-backups');
-    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-    backupPath = path.join(backupDir, `config-${randomUUID()}.json`);
-    fs.writeFileSync(backupPath, original, { flag: 'wx', mode: 0o600 });
-    if (!fs.readFileSync(backupPath).equals(original)) throw new Error('Backup verification failed');
+  const backupDir = path.join(dir, '.compact-switch-backups');
+  let expected = readOptional(target);
+  let source = expected;
+  let changed = false;
+  const backupPaths = [];
+  let hook = beforeCommit;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const text = decode(source);
+    const updated = enable(text);
+    if (updated === text && source !== null && same(source, expected)) return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
+    if (expected !== null && process.platform !== 'win32') throw new Error('Safe replacement of existing config is unsupported on this platform');
+    const output = Buffer.from(updated);
+    parseDocument(updated);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = path.join(dir, `.compact-switch-${randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(tmp, output, { flag: 'wx', mode: 0o600 });
+      hook?.(); hook = null;
+      if (expected === null) {
+        try { fs.linkSync(tmp, target); } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          expected = readOptional(target); source = expected;
+          continue;
+        }
+      } else {
+        fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+        const backup = path.join(backupDir, `config-${randomUUID()}.json`);
+        replaceWindows(tmp, target, backup);
+        backupPaths.push(backup);
+        const displaced = fs.readFileSync(backup);
+        changed = true;
+        if (!same(displaced, expected)) {
+          // Retain every displaced revision. Rebase only if our own published
+          // bytes are still current; otherwise leave the other writer alone.
+          if (!same(readOptional(target), output)) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
+          source = displaced; expected = output;
+          continue;
+        }
+      }
+      changed = true;
+      if (!same(readOptional(target), output)) throw new Error('Config changed after publication; displaced versions retained in backup directory');
+      return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
+    } finally { try { fs.unlinkSync(tmp); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
   }
-  const tmp = path.join(dir, `.compact-switch-${randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(tmp, updated, { flag: 'wx', mode: 0o600 });
-    if (original !== null) fs.chmodSync(tmp, fs.statSync(target).mode & 0o777);
-    beforeCommit?.();
-    let current;
-    try { current = fs.readFileSync(target); } catch (error) { if (error.code !== 'ENOENT') throw error; current = null; }
-    if (original === null ? current !== null : current === null || !current.equals(original)) throw new Error('Config changed concurrently');
-    fs.renameSync(tmp, target);
-    if (!fs.readFileSync(target).equals(Buffer.from(updated))) throw new Error('Config readback mismatch');
-    parseDocument(fs.readFileSync(target, 'utf8'));
-  } finally { try { fs.unlinkSync(tmp); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-  return { changed: true, backupPath };
+  throw new Error('Config changed repeatedly; displaced versions retained in backup directory');
 }

@@ -23,7 +23,7 @@ test('creates a missing config and is idempotent', t => {
   assert.equal(fs.statSync(file).mtimeMs, before.mtimeMs);
 });
 
-test('preserves BOM, CRLF, nested data and unrelated bytes; backups are exact', t => {
+test('preserves BOM, CRLF, nested data and unrelated bytes; backups are exact', { skip: process.platform !== 'win32' }, t => {
   const source = '\ufeff{\r\n  "other": {"enabled": false, "text": "中文😀"},\r\n  "sidecars": {\r\n    "other/x": { "enabled": false },\r\n    "compact-switch/app-auto-compact": { "enabled" : false, "nested": {"enabled": false} }\r\n  }\r\n}\r\n';
   const { homeDir, file } = fixture(t, source);
   const result = enableAppCompactSidecar({ homeDir });
@@ -33,7 +33,7 @@ test('preserves BOM, CRLF, nested data and unrelated bytes; backups are exact', 
   assert.equal(fs.readdirSync(path.dirname(result.backupPath)).length, 1);
 });
 
-test('adds missing structures and preserves existing entry members', t => {
+test('adds missing structures and preserves existing entry members', { skip: process.platform !== 'win32' }, t => {
   for (const source of ['{}', '{"sidecars":{}}', '{"sidecars":{"compact-switch/app-auto-compact":{"x":{"a":1}}}}']) {
     const { homeDir, file } = fixture(t, source);
     enableAppCompactSidecar({ homeDir });
@@ -60,8 +60,39 @@ test('rejects invalid and ambiguous config without changing it', t => {
   }
 });
 
-test('detects external changes before replacement and preserves them', t => {
+test('merges an update made immediately before atomic replacement and retains it', { skip: process.platform !== 'win32' }, t => {
   const { homeDir, file } = fixture(t, '{"other":1}');
-  assert.throws(() => enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, '{"other":2}') }), /concurrently/);
-  assert.equal(fs.readFileSync(file, 'utf8'), '{"other":2}');
+  const result = enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, '{"other":2}') });
+  assert.equal(fs.readFileSync(result.backupPaths[0], 'utf8'), '{"other":2}');
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(value.other, 2);
+  assert.equal(value.sidecars[name].enabled, true);
+});
+
+test('exclusive first publication does not overwrite a file created at the commit point', t => {
+  const { homeDir, file } = fixture(t);
+  const rival = '{"other":"new"}';
+  if (process.platform !== 'win32') {
+    assert.throws(() => enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, rival) }), /unsupported/);
+    assert.equal(fs.readFileSync(file, 'utf8'), rival);
+    return;
+  }
+  const result = enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, rival) });
+  assert.equal(fs.readFileSync(result.backupPath, 'utf8'), rival);
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(value.other, 'new');
+  assert.equal(value.sidecars[name].enabled, true);
+});
+
+test('an invalid displaced revision remains recoverable', { skip: process.platform !== 'win32' }, t => {
+  const { homeDir, file } = fixture(t, '{}');
+  assert.throws(() => enableAppCompactSidecar({ homeDir, beforeCommit: () => fs.writeFileSync(file, '{') }));
+  const backups = path.join(path.dirname(file), '.compact-switch-backups');
+  assert.equal(fs.readFileSync(path.join(backups, fs.readdirSync(backups)[0]), 'utf8'), '{');
+});
+
+test('other platforms refuse to replace existing configuration', { skip: process.platform === 'win32' }, t => {
+  const { homeDir, file } = fixture(t, '{"a":1}');
+  assert.throws(() => enableAppCompactSidecar({ homeDir }), /unsupported/);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"a":1}');
 });
