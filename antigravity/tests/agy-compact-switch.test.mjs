@@ -1041,8 +1041,20 @@ test('Codex tickets require a new terminal event and the managed daemon leaves t
   assert.deepEqual(poll(start + 30000), { status: 'already_consumed', reason: 'expired' });
 });
 
+test('legacy manual card copy report accepts an empty ticket', t => {
+  const tmp = testDirectory(t, 'cs-legacy-card-');
+  const env = { ...fixtureEnv, HOME: tmp, USERPROFILE: tmp, COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
+  const id = 'legacy-copy';
+  const state = loadSessionState(id, env);
+  state.pendingCompact = { cardAction: 'manual_compact_copy' };
+  saveSessionState(id, state, env);
+  assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: '', action: 'report', reportStatus: 'copied_slash_compact', env }).status, 'recorded');
+  assert.equal(loadSessionState(id, env).pendingCompact.reportStatus, 'copied_slash_compact');
+});
+
 test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, resources/list+read, and single-use ticket consumption flow', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-mcp-'));
+  let child;
   try {
     const convId = 'mcp-conv-99';
     const transcriptDir = path.join(tmp, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs');
@@ -1077,7 +1089,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     );
 
     const serverPath = path.join(ROOT, 'src', 'mcp-server.mjs');
-    const child = spawn(process.execPath, [serverPath], {
+    child = spawn(process.execPath, [serverPath], {
       cwd: tmp,
       env: {
         ...fixtureEnv,
@@ -1139,7 +1151,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
       params: { uri: 'ui://compact-switch/compact-card.html' },
     });
     sendLine({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} });
-    // The desktop compact card provides a copy action without an automatic ticket.
+    // Without a sidecar handshake, the agent must continue working and retry.
     sendLine({
       jsonrpc: '2.0',
       id: 5,
@@ -1188,18 +1200,15 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(ticketTool._meta.ui, { visibility: ['app'] });
 
     const compactCallRes = responses[4].result;
-    assert.match(compactCallRes.content[0].text, /聊天输入框输入 \/compact 回车/);
+    assert.match(compactCallRes.content[0].text, /暂不可用/);
+    assert.match(compactCallRes.content[0].text, /继续.*稍后/);
     assert.equal(compactCallRes._meta.ui.resourceUri, listedRes[0].uri);
-    const manual = compactCallRes.structuredContent;
-    assert.equal(manual.mode, 'compact');
-    assert.equal(manual.cardAction, 'manual_compact_copy');
-    assert.equal(manual.copyText, '/compact');
-    assert.equal(manual.slashCommand, '/compact');
-    assert.equal(manual.ticket, undefined);
     const stateEnv = { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
     const armed = loadSessionState(convId, stateEnv);
-    assert.equal(armed.pendingCompact.ticket, undefined);
     assert.ok(armed.pendingContinuePrompt);
+    // A previously issued manual card can still report its empty-ticket copy.
+    armed.pendingCompact = { cardAction: 'manual_compact_copy' };
+    saveSessionState(convId, armed, stateEnv);
     sendLine({ jsonrpc: '2.0', id: 50, method: 'tools/call', params: {
       name: 'compact_switch_consume_ticket',
       arguments: { action: 'report', ticket: '', reportStatus: 'copied_slash_compact', conversationId: convId },
@@ -1295,6 +1304,11 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     child.kill();
     await exited;
   } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      child.kill();
+      await exited;
+    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -1987,12 +2001,12 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
   }
 });
 
-test('root README describes the Antigravity copy and explicit handover flows separately from Codex auto-compact', () => {
+test('root README describes unattended Antigravity and explicit handover separately from Codex', () => {
   const readme = fs.readFileSync(path.join(ROOT, '..', 'README.md'), 'utf8');
   const lines = readme.split(/\r?\n/);
   const antigravity = lines.find(line => line.includes('**Antigravity App**'));
   const codex = lines.find(line => line.includes('**Codex App**'));
-  assert.match(antigravity, /复制 \/compact.*粘贴.*回车.*PreInvocation.*mode: "handover"/);
+  assert.match(antigravity, /已排队.*结束本轮.*暂不可用.*继续工作.*稍后再调.*PreInvocation.*mode: "handover"/);
   assert.match(codex, /结束本轮回复.*单次票据.*自动代发 `\/compact`/);
 });
 

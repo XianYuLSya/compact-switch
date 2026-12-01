@@ -12,7 +12,7 @@ description: 防压缩失忆与全角色自主压缩留言工具（适配 Antigr
    - **一键原样恢复（`restore: true`）**：在没有 `PreInvocation` 钩子的 CLI 环境（如 Codex CLI）完成压缩后的第 1 步，调用 `compact_switch_status({ restore: true })` 即可直接从磁盘把 **【总目标 + keep 自留原话 + 角色卡 + 看板顶】** 一字不改完整取回！
 2. **自主按需压缩与续跑（`compact_switch_compact`）**：
    - **自主原地压缩续跑（默认 `mode: "compact"`，推荐）**：调用 `compact_switch_compact({ keep: "1. 当前身份与进展... 2. 下一步第一件事... 3. 在途事项... 4. 关键路径与提交号...", mode: "compact", continuePrompt: "可选续跑引导" })` 后，按当前宿主操作：
-     - **Antigravity App**：用一句话请用户在聊天框输入 `/compact` 回车，或点「复制 /compact」后粘贴回车。压完首轮会原样注回留存内容和预设续跑指令。
+     - **Antigravity App**：调用一次后，已排队就结束本轮；自动压缩暂不可用时先别结束，继续工作，稍后再调。压完首轮会原样注回留存内容和预设续跑指令；原地压缩失败时自动尝试新会话续跑。
      - **Codex App**：结束本轮回复，卡片检测到收尾后凭单次票据自动下发 `/compact`。
      - **Antigravity CLI (`agy`)**：后台守护在本轮收尾后自动调用 `agy --conversation <id> -p "/compact ..."` 原地压缩续跑，压完首轮由 `PreInvocation` 钩子自动注回全部原话。
      - **Codex CLI (`codex`)**：后台守护在本轮 `task_complete` 后自动调用 `codex queue --thread <id> --message "/compact ..." --resume` 入队压缩续跑，压完首步调 `compact_switch_status({ restore: true })` 一键捞回全部原话。

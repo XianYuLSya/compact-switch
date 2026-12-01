@@ -127,7 +127,6 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
     const text = decode(source);
     const updated = enable(text);
     if (updated === text && source !== null && same(source, expected)) return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
-    if (expected !== null && process.platform !== 'win32') throw new Error('Safe replacement of existing config is unsupported on this platform');
     const output = Buffer.from(updated);
     parseDocument(updated);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -144,8 +143,23 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
       } else {
         fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
         const backup = path.join(backupDir, `config-${randomUUID()}.json`);
-        replaceWindows(tmp, target, backup);
-        backupPaths.push(backup);
+        if (process.platform === 'win32') {
+          replaceWindows(tmp, target, backup);
+        } else {
+          // POSIX rename is atomic, but does not offer compare-and-swap. Retain
+          // a private copy, detect changes immediately before rename, and rebase.
+          fs.copyFileSync(target, backup, fs.constants.COPYFILE_EXCL);
+          fs.chmodSync(backup, 0o600);
+          backupPaths.push(backup);
+          const current = readOptional(target);
+          if (!same(current, expected) || !same(fs.readFileSync(backup), expected)) {
+            source = current; expected = current;
+            continue;
+          }
+          fs.chmodSync(tmp, fs.statSync(target).mode & 0o777);
+          fs.renameSync(tmp, target);
+        }
+        if (process.platform === 'win32') backupPaths.push(backup);
         const displaced = fs.readFileSync(backup);
         changed = true;
         if (!same(displaced, expected)) {
