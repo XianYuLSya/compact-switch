@@ -12,7 +12,9 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLUGIN_VERSION, parseLoopbackLsAddress } from './src/core.mjs';
+import { PLUGIN_VERSION, appCompactManifestPath, parseLoopbackLsAddress, writeJsonAtomically } from './src/core.mjs';
+import { buildAppCompactManifest } from './src/mcp-runtime.mjs';
+import { enableAppCompactSidecar } from './install-sidecar-config.mjs';
 
 const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
@@ -194,13 +196,13 @@ export function refreshAntigravityMcpServer(
   });
 }
 
-export function installAntigravityCompactSwitch({
+export function installAntigravityAppPlugin({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
-  localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'),
   nodeExec = process.execPath,
 } = {}) {
-  const targetRoot = path.join(homeDir, '.gemini', 'config', 'plugins', 'compact-switch');
-  const binDir = path.join(homeDir, '.local', 'bin');
+  const targetRoot = path.resolve(homeDir, '.gemini', 'config', 'plugins', 'compact-switch');
+  if (!path.isAbsolute(nodeExec)) throw new TypeError('App installation requires an absolute Node executable path');
+  nodeExec = safeRealpath(nodeExec);
 
   const copyRelFiles = [
     'plugin.json',
@@ -211,10 +213,15 @@ export function installAntigravityCompactSwitch({
     'hooks/hook-runner.mjs',
     'bin/compact-cli.mjs',
     'bin/cli-auto-compact.mjs',
+    'bin/app-auto-compact.mjs',
     'bin/handover-reconciler.mjs',
     'ui/compact-card.html',
     'skills/compact-switch/SKILL.md',
   ];
+  // The App can run in place before the separately developed handover module is integrated.
+  if (fs.existsSync(path.join(SRC_ROOT, 'src', 'app-handover.mjs'))) {
+    copyRelFiles.push('src/app-handover.mjs');
+  }
 
   fs.mkdirSync(targetRoot, { recursive: true });
   for (const rel of copyRelFiles) {
@@ -245,6 +252,34 @@ export function installAntigravityCompactSwitch({
     },
   };
   fs.writeFileSync(path.join(targetRoot, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8');
+
+  const manifestPath = appCompactManifestPath(targetRoot);
+  const manifest = buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec });
+  let previous;
+  try {
+    previous = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+  }
+  const revision = previous?.env?.COMPACT_SWITCH_SIDECAR_REV;
+  if (typeof revision === 'string') manifest.env.COMPACT_SWITCH_SIDECAR_REV = revision;
+  const sidecarConfig = enableAppCompactSidecar({ homeDir });
+  if (JSON.stringify(previous) !== JSON.stringify(manifest)) {
+    fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+    writeJsonAtomically(manifestPath, manifest);
+  }
+  return { ok: true, version: PLUGIN_VERSION, targetRoot, nodeExec, mcpServerPath, manifestPath, sidecarConfig };
+}
+
+export function installAntigravityCompactSwitch({
+  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
+  localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'),
+  nodeExec = process.execPath,
+} = {}) {
+  const app = installAntigravityAppPlugin({ homeDir, nodeExec });
+  const { mcpServerPath, targetRoot } = app;
+  nodeExec = app.nodeExec;
+  const binDir = path.join(homeDir, '.local', 'bin');
 
   // Write pure-ASCII CLI shims in ~/.local/bin/
   fs.mkdirSync(binDir, { recursive: true });
@@ -289,9 +324,7 @@ export function installAntigravityCompactSwitch({
   }
 
   return {
-    ok: true,
-    version: PLUGIN_VERSION,
-    targetRoot,
+    ...app,
     binDir,
     cmdShimPath,
     ps1ShimPath,
