@@ -61,22 +61,45 @@ function snapshotSignature(transcript) {
   return createHash('sha256').update(JSON.stringify(transcript.steps)).digest('hex');
 }
 
-function resumedExternally(steps, checkpoint) {
-  const completed = new Set();
-  const stopped = new Set();
-  let turn = checkpoint.stepIndex;
+function resumedExternally(steps, checkpoint, excludedInputs) {
+  const oldIds = new Set(steps.filter(step => step.stepIndex <= checkpoint.stepIndex)
+    .map(step => step.turnId).filter(Boolean));
+  const turns = [];
+  const byId = new Map();
+  let current;
+  let inbound;
   for (const step of steps) {
     if (step.stepIndex <= checkpoint.stepIndex) continue;
-    if (step.isTurnInput || step.type === 'SYSTEM_MESSAGE') turn = step.turnId ?? step.stepIndex;
-    const key = step.turnId ?? turn;
     const planner = step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
-    if (planner && modelDone.test(step.status)) completed.add(key);
-    if (cancelled.test(step.type) || cancelled.test(step.status) || failed.test(step.type) ||
-        ((planner || step.isTurnInput || step.type === 'SYSTEM_MESSAGE') && failed.test(step.status))) {
-      stopped.add(key);
+    const stopped = cancelled.test(step.type) || failed.test(step.type) ||
+      (!step.toolResult && !step.tasksEnded && (cancelled.test(step.status) || failed.test(step.status)));
+    if (step.isTurnInput || (step.isSystemWake && !stopped)) {
+      if (excludedInputs.has(step.stepIndex) || oldIds.has(step.turnId)) {
+        current = inbound = undefined;
+        continue;
+      }
+      if (step.turnId && byId.has(step.turnId)) {
+        current = inbound = byId.get(step.turnId);
+        continue;
+      }
+      current = inbound = { id: step.turnId, stopped, completed: false };
+      turns.push(current);
+      if (current.id) byId.set(current.id, current);
+      continue;
     }
+    const turn = step.turnId
+      ? byId.get(step.turnId) ?? (planner && inbound && !inbound.id && !oldIds.has(step.turnId) ? inbound : undefined)
+      : current;
+    if (planner && step.turnId) current = turn;
+    if (!turn) continue;
+    if (planner && step.turnId && !turn.id) {
+      turn.id = step.turnId;
+      byId.set(step.turnId, turn);
+    }
+    if (planner && modelDone.test(step.status)) turn.completed = true;
+    if (stopped) turn.stopped = true;
   }
-  return [...completed].some(key => !stopped.has(key));
+  return turns.some(turn => turn.completed && !turn.stopped);
 }
 
 function observeSource(job, transcript, env) {
@@ -98,7 +121,8 @@ function observeSource(job, transcript, env) {
     (job.phase === 'compact' || job.phase === 'resume');
   const inherited = core.readAppInheritedDeliveries({ job, transcript, env });
   const delivery = core.appSourceDeliveryEvidence(job, transcript);
-  const nativeCancelled = step => step.type !== 'CHECKPOINT' && (cancelled.test(step.type) || cancelled.test(step.status));
+  const nativeCancelled = step => step.type !== 'CHECKPOINT' &&
+    (cancelled.test(step.type) || (!step.tasksEnded && cancelled.test(step.status)));
   const turns = delivery.turns.filter(({ input }) =>
     !inherited.steps.has(input.stepIndex)).map(({ input, purpose, attemptNo }) => {
     recognized.add(input.stepIndex);
@@ -147,8 +171,9 @@ function observeSource(job, transcript, env) {
     latest.input.stepIndex > deliveryWatermark && (latest.attemptNo !== undefined || !delivery.missingPlain) && latest.aborted :
     turns.some(turn => turn.aborted) || steps.some(step => !priorSteps.has(step) && nativeCancelled(step));
   const resume = turns.find(turn => turn.started);
+  const excludedInputs = new Set([...recognized, ...priorSteps, ...delivery.unverified, ...inherited.unverified]);
   return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns,
-    resumedExternally: externalWake && resumedExternally(steps, checkpoint),
+    resumedExternally: externalWake && resumedExternally(transcript.steps, checkpoint, excludedInputs),
     missingPriorPlain: inherited.missingPlain };
 }
 
@@ -311,7 +336,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (!appCompactStateMatches(state, job)) return 'recovery_state_changed';
   }
 
-  async function readSource(key, suppliedConversation, checkBackground = true) {
+  async function readSource(key, suppliedConversation) {
     const job = core.readAppCompactJob(key);
     if (!job || job.finishedAtMs !== undefined || closed) return { status: 'superseded', reason: 'recovery_state_changed' };
     const changed = stateChanged(job);
@@ -347,18 +372,15 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (job.phase === 'resume' && observed.resumedExternally) {
       return { status: 'resumed', reason: 'resumed_externally' };
     }
-    if (!job.resumeAttempt && !job.sourceWakeAttempt && !possibleTarget(job) &&
-        (job.phase === 'compact' || job.phase === 'resume' || job.phase === 'handover')) {
-      const entry = jobs.get(conversationId);
-      const logs = entry.taskLogs ??= new Set();
-      const checkpoint = job.phase === 'resume' ? observed.checkpoint : undefined;
-      const backgroundTask = core.appCompactHasBackgroundTask(transcript, logs, checkpoint);
-      if (checkBackground && (checkpoint || job.phase === 'handover') && (backgroundTask ||
-          await core.appCompactHasRunningSubagent({ transcript, checkpoint, env, getConversation }))) {
-        return canWrite(key, signature)
+    if (!possibleTarget(job) && ['resume', 'handover', 'source_wake'].includes(job.phase)) {
+      const runningSubagent = await core.appCompactHasRunningSubagent({ transcript, env, getConversation });
+      if (runningSubagent || core.appCompactHasBackgroundTask(transcript)) {
+        if (!canWrite(key, signature)) return { status: 'waiting', reason: 'waiting_for_idle' };
+        return observed.checkpoint
           ? { status: 'resumed', reason: 'awaiting_background_wakeup' }
-          : { status: 'waiting', reason: 'waiting_for_idle' };
+          : { status: 'retained', reason: 'compact_failed_background_wait' };
       }
+      if (runningSubagent === undefined) return { status: 'waiting', reason: 'waiting_for_host' };
     }
     return { status: 'ok', job, conversation, transcript, observed, signature };
   }
@@ -397,11 +419,12 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   }
 
   async function send(key, before, kind, signature) {
-    // Subagent checks can involve RPC. Read the source again afterwards before dispatching.
-    const fresh = await readSource(key, undefined, false);
+    // Recheck live suppression before dispatch, then revalidate the transcript after the RPC.
+    const fresh = await readSource(key);
     if (closed) return;
     if (fresh.status === 'superseded') return cancelSource(key, fresh.reason);
     if (fresh.status === 'resumed') return finish(key, 'completed', fresh.reason);
+    if (fresh.status === 'retained') return finish(key, 'failed', fresh.reason);
     if (fresh.status !== 'ok') return wait(key, fresh.reason, { abnormal: true });
     if (fresh.signature !== signature || fresh.job.phase !== before.phase ||
         !canWrite(key, signature)) return wait(key, 'waiting_for_idle', { abnormal: true });
@@ -495,6 +518,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         cancelSource(key, result.reason);
         return;
       }
+      if (result.status === 'retained') return finish(key, 'failed', result.reason);
       if (result.status === 'completed') {
         finish(key, 'completed', ['source_title_unconfirmed', 'source_title_changed', 'awaiting_background_wakeup'].includes(result.reason)
           ? result.reason : result.newConversationId ? 'resumed_in_new_conversation' : 'resumed_in_place');
@@ -569,6 +593,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (closed) return;
     if (source.status === 'superseded') return cancelSource(key, source.reason);
     if (source.status === 'resumed') return finish(key, 'completed', source.reason);
+    if (source.status === 'retained') return finish(key, 'failed', source.reason);
     if (job.acceptedAtMs === undefined || job.acceptedInstanceId !== owner.instanceId) {
       const acceptedAtMs = job.acceptedAtMs ?? nowMs();
       const r = patch(key, { acceptedAtMs, acceptedInstanceId: owner.instanceId, lastCheckedAtMs: nowMs() });

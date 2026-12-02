@@ -405,6 +405,7 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
 test('first App resume yields to native turns after the checkpoint', async t => {
   for (const [type, source, outcome] of [
     ['SYSTEM_MESSAGE', 'SYSTEM', 'resumed_externally'],
+    ['EPHEMERAL_MESSAGE', 'SYSTEM', 'resumed_externally'],
     ['USER_INPUT', 'SYSTEM_SDK', 'resumed_externally'],
     ['USER_INPUT', 'USER_EXPLICIT', 'user_intervened'],
     ['SYSTEM_MESSAGE', 'SYSTEM', 'resumed_in_place'],
@@ -454,17 +455,122 @@ test('first App resume yields to native turns after the checkpoint', async t => 
   }
 });
 
-const waitTask = `${owned}/task-785`;
+test('external wake requires a fresh inbound turn with a successful planner response', async t => {
+  const planner = turn_id => ({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id });
+  const wake = turn_id => ({ type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE', turn_id });
+  for (const [name, tail, externally] of [
+    ['late compact turn', [planner('compact')], false],
+    ['late untagged planner without an inbound trigger', [planner()], false],
+    ['older turn after a fresh trigger', [wake('wake'), planner('original')], false],
+    ['late compact planner after a fresh trigger', [wake(), planner('compact')], false],
+    ['fresh response amid old late planners', [wake(), planner('compact'), planner('wake')], true],
+    ['new inbound trigger without a planner', [wake('wake')], false],
+    ['unidentified failure belongs to the planner turn', [wake(), planner('wake'),
+      { type: 'TURN_FAILED', source: 'SYSTEM', status: 'DONE' }], false],
+    ['unidentified error belongs to the active wake', [wake('wake'), planner('wake'),
+      { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'ERROR' }], false],
+    ['old identified failure leaves a fresh planner valid', [wake('wake'), planner('wake'),
+      { type: 'TURN_FAILED', source: 'SYSTEM', status: 'DONE', turn_id: 'original' }], true],
+    ['failed wake followed by a successful different wake', [wake(), planner('a'),
+      { type: 'TURN_FAILED', source: 'SYSTEM', status: 'DONE' }, wake(), planner('b')], true],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t);
+      let sends = 0;
+      f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+        turn_id: 'original', content: 'initial task' });
+      f.model(owned, true);
+      f.start({
+        getConversation: async () => fixtureConversation(owned),
+        sendCompact: async () => {
+          f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', turn_id: 'compact', content: '/compact' });
+          f.checkpoint(owned);
+          for (const row of tail) f.add(owned, row);
+          return { status: 'ok' };
+        },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().reason, externally ? 'resumed_externally' : 'resumed_in_place');
+      assert.equal(sends, externally ? 0 : 1);
+    });
+  }
+});
 
-function startBackgroundWait(f, { name = 'run_command', daemon = false } = {}) {
+const waitTask = `${owned}/task-785`;
+const taskLog = f => path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'tasks', 'task-785.log');
+
+function writeTaskLog(f) {
+  const log = taskLog(f);
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, 'running');
+}
+
+function startBackgroundWait(f, { name = 'run_command', daemon = false, interleave } = {}) {
   f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
     { id: 'other', name: 'unrelated' },
     { id: 'wait', name, arguments: JSON.stringify({ CommandLine: 'futureaide-wait', IsDaemon: daemon }) },
   ] });
+  interleave?.();
   f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'wait',
     content: `Tool is running as a background task with task id: ${waitTask}` });
   f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'other' });
 }
+
+test('background waits survive compacted history, system steps, and quoted sender text', async t => {
+  for (const [name, setup] of [
+    ['context summary without a start receipt', f => f.add(owned, { type: 'USER_INPUT', source: 'SYSTEM', status: 'DONE',
+      content: '<CONTEXT_SUMMARY>\n# Running Background Tasks\n```json\n' +
+        JSON.stringify([{ taskId: waitTask, details: { status: 'RUNNING' } }], null, 2) + '\n```\n</CONTEXT_SUMMARY>' })],
+    ['existing task log without a start receipt', writeTaskLog],
+    ['system and planner rows between the call and tool receipt', f => startBackgroundWait(f, { interleave: () => {
+      f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE', content: 'queued update' });
+      f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ id: 'later', name: 'other' }] });
+    } })],
+    ['MODEL and USER quote a sender and terminal status', f => {
+      startBackgroundWait(f);
+      const quote = `sender=${waitTask}\nTask id "${waitTask}" finished`;
+      f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: quote, tool_calls: [] });
+      f.user(owned, quote);
+    }],
+    ['a timeout notification says the task is still running', f => {
+      startBackgroundWait(f);
+      f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE',
+        content: `sender=${waitTask}\nTask id "${waitTask}" is still running (NotificationTimeoutSeconds).` });
+    }],
+    ['deleting a log leaves a recorded task pending', f => {
+      startBackgroundWait(f);
+      writeTaskLog(f);
+      fs.unlinkSync(taskLog(f));
+    }],
+    ['failed manage_task kill does not end a task', f => {
+      startBackgroundWait(f);
+      f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
+        tool_calls: [{ id: 'kill', name: 'manage_task', arguments: { Action: 'kill', TaskId: waitTask } }] });
+      f.add(owned, { type: 'TOOL_RESULT', source: 'TOOL', tool_call_id: 'kill', status: 'FAILED',
+        content: `Task "${waitTask}" killed` });
+    }],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t);
+      setup(f);
+      f.seed(owned);
+      let sends = 0;
+      f.start({
+        getConversation: async () => fixtureConversation(owned),
+        sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().reason, 'awaiting_background_wakeup');
+      assert.equal(sends, 0);
+    });
+  }
+});
 
 test('a pending futureaide-wait completes silently and its reply restores the resident content once', async t => {
   const f = await fixture(t);
@@ -515,25 +621,64 @@ test('daemon and ended background tasks leave the ordinary resume available', as
     ['sender reply', false, `sender=${waitTask}`],
     ['killed', false, `Task "${waitTask}" killed`],
     ['no longer running', false, `cannot kill task "${waitTask}": task is not running`],
-    ['cleaned log', false],
+    ['daemon with a residual log', true],
   ]) {
     await t.test(name, async t => {
       const f = await fixture(t);
       f.seed(owned);
       startBackgroundWait(f, { daemon, name: name === 'schedule finished' ? 'schedule' : 'run_command' });
       if (end) f.add(owned, { source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: end });
-      const log = path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'tasks', 'task-785.log');
-      if (name === 'cleaned log') {
-        fs.mkdirSync(path.dirname(log), { recursive: true });
-        fs.writeFileSync(log, 'running');
-      }
+      if (name === 'daemon with a residual log') writeTaskLog(f);
       let sends = 0;
       f.start({
         getConversation: async () => fixtureConversation(owned),
         sendCompact: async () => {
           f.user(owned, '/compact');
-          if (name === 'cleaned log') fs.unlinkSync(log);
           f.checkpoint(owned);
+          return { status: 'ok' };
+        },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().reason, 'resumed_in_place');
+      assert.equal(sends, 1);
+    });
+  }
+});
+
+test('the current transcript tail settles all native background task terminal receipts', async t => {
+  for (const [name, finishTask] of [
+    ...['finished', 'failed', 'killed', 'terminated', 'cancelled', 'canceled', 'exited'].map(status => [status,
+      f => f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE',
+        content: (status === 'killed' ? 'Task' : 'Task id') + ` "${waitTask}" ${status}` })]),
+    ['manage_task kill', f => {
+      f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'compact',
+        tool_calls: [{ id: 'kill', name: 'manage_task', arguments: { Action: 'kill', TaskId: waitTask } }] });
+      f.add(owned, { type: 'TOOL_RESULT', source: 'TOOL', status: 'DONE', tool_call_id: 'kill', content: 'Success' });
+    }],
+    ['typed manage_task receipt with truncated invocation', f => {
+      f.add(owned, { type: 'TOOL_RESULT', source: 'TOOL', status: 'DONE', tool_name: 'manage_task',
+        content: `Task "${waitTask}" killed` });
+    }],
+    ['cancelled task status belongs to the notification', f => {
+      f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'CANCELLED',
+        content: `Task id "${waitTask}" cancelled` });
+    }],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      startBackgroundWait(f);
+      writeTaskLog(f);
+      let sends = 0;
+      f.start({
+        getConversation: async () => fixtureConversation(owned),
+        sendCompact: async () => {
+          f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', turn_id: 'compact', content: '/compact' });
+          f.checkpoint(owned);
+          finishTask(f);
           return { status: 'ok' };
         },
         sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
@@ -553,8 +698,8 @@ test('subagent RPC distinguishes active, idle and archived children of the App c
     ['cancelling', 'RUN_STATE_CANCELLING', true, true],
     ['idle', idle, true, false],
     ['archived', running, true, false],
-    ['unavailable, in summary', undefined, true, true],
-    ['unavailable, only in metadata', undefined, false, false],
+    ['transient 503 with stale summary', idle, true, false],
+    ['transient 503 with only metadata', idle, false, false],
     ['missing on host', undefined, true, false],
   ]) {
     await t.test(name, async t => {
@@ -573,7 +718,8 @@ test('subagent RPC distinguishes active, idle and archived children of the App c
         getConversation: async ({ conversationId }) => {
           if (conversationId === owned) return fixtureConversation(owned);
           childReads.push(conversationId);
-          if (!runState) throw rpc(name === 'missing on host' ? 404 : 503);
+          if (!runState) throw rpc(404);
+          if (name.startsWith('transient') && childReads.length === 1) throw rpc(503);
           return { id: child, state: { runState }, annotations: { archived: name === 'archived' } };
         },
         sendCompact: async () => {
@@ -588,10 +734,73 @@ test('subagent RPC distinguishes active, idle and archived children of the App c
       await until(() => f.job().finishedAtMs !== undefined);
       assert.equal(f.job().phase, 'completed');
       assert.equal(f.job().reason, deferred ? 'awaiting_background_wakeup' : 'resumed_in_place');
-      assert.deepEqual(childReads, [child]);
+      assert.deepEqual(childReads, Array(name.startsWith('transient') ? 3 : deferred ? 1 : 2).fill(child));
       assert.equal(sends, deferred ? 0 : 1);
     });
   }
+});
+
+test('the dispatch reread catches a newly active subagent or background task', async t => {
+  for (const condition of [running, 'RUN_STATE_CANCELLING', 'task log', 'task transcript']) {
+    await t.test(condition, async t => {
+      const f = await fixture(t);
+      const child = 'native-child';
+      let childReads = 0;
+      let sends = 0;
+      f.seed(owned);
+      f.start({
+        getConversation: async ({ conversationId }) => {
+          if (conversationId === owned) return fixtureConversation(owned);
+          childReads++;
+          if (childReads >= 2 && condition.startsWith('RUN_STATE_')) {
+            return { id: child, state: { runState: condition } };
+          }
+          if (childReads === 2 && condition === 'task log') writeTaskLog(f);
+          if (childReads === 2 && condition === 'task transcript') startBackgroundWait(f);
+          return fixtureConversation(child);
+        },
+        sendCompact: async () => {
+          f.user(owned, '/compact');
+          f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE',
+            content: '<CONTEXT_SUMMARY>\n' + JSON.stringify({ conversationId: child, running: true }) + '\n</CONTEXT_SUMMARY>' });
+          return { status: 'ok' };
+        },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().reason, 'awaiting_background_wakeup');
+      assert.equal(f.job().resumeAttempt, undefined);
+      assert.ok(childReads >= 2);
+      assert.equal(sends, 0);
+    });
+  }
+});
+
+test('the dispatch reread yields to an external wake that arrives before sending', async t => {
+  const f = await fixture(t);
+  let checkpoint;
+  let rereads = 0;
+  let sends = 0;
+  f.seed(owned);
+  f.start({
+    getConversation: async () => {
+      if (f.job()?.checkpointStepIndex === checkpoint && checkpoint !== undefined && ++rereads === 2) {
+        f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE', turn_id: 'cross-session' });
+        f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'cross-session' });
+      }
+      return fixtureConversation(owned);
+    },
+    sendCompact: async () => { f.user(owned, '/compact'); checkpoint = f.checkpoint(owned); return { status: 'ok' }; },
+    sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().reason, 'resumed_externally');
+  assert.equal(f.job().resumeAttempt, undefined);
+  assert.equal(sends, 0);
 });
 
 test('two rejected compact attempts preserve a source conversation with pending background work', async t => {
@@ -613,9 +822,12 @@ test('two rejected compact attempts preserve a source conversation with pending 
   assert.equal((await f.compact(owned)).content[0].text, queued);
   f.model(owned);
   await until(() => f.job().finishedAtMs !== undefined);
-  assert.equal(f.job().phase, 'completed');
-  assert.equal(f.job().reason, 'awaiting_background_wakeup');
+  assert.equal(f.job().phase, 'failed');
+  assert.equal(f.job().reason, 'compact_failed_background_wait');
   assert.equal(f.job().checkpointStepIndex, undefined);
+  const diagnosis = await f.status(owned);
+  assert.match(diagnosis, /压缩未完成，已保留原会话等待后台任务/);
+  assert.doesNotMatch(diagnosis, /已压缩，等待后台任务唤醒/);
   assert.deepEqual([attempts, handovers, sends], [2, 0, 0]);
 });
 

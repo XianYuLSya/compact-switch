@@ -30,7 +30,7 @@ node compact-switch/antigravity/install.mjs
 ## 可选进阶与测试
 
 - **团队看板与角色常驻（可选）**：支持通过 `~/.agents/compact-switch/config.json` 或环境变量绑定项目看板（`board`）与角色卡（`role`），压缩恢复时随 `goal` / `keep` 一并原样带回。
-- **运行测试**：先用 `npm ci --prefix antigravity/tests` 安装静态门禁的解析器，再运行 `node --test "antigravity/tests/*.test.mjs"`。
+- **运行测试**：直接运行 `node --test "antigravity/tests/*.test.mjs"`，无需安装依赖。
 
 ## 交流
 
