@@ -17,7 +17,7 @@ import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
 const keep = '  原样\r\n下一步 🧪\n ';
 const goal = ' 原始目标\n逐字保留 ';
-const highContextNotice = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
+const highContextNotice = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -237,13 +237,13 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.base, env, pid: 101 }), undefined);
 });
 
-test('Claude UserPromptSubmit warns above 120k and clears the warning on a native compact boundary', t => {
+test('Claude UserPromptSubmit warns above 312k and clears the warning on a native compact boundary', t => {
   const { hook, append } = session(sandbox(t));
   const usage = input_tokens => append({ type: 'assistant', message: { usage: { input_tokens } } });
   const submit = (prompt = '继续') => hook('UserPromptSubmit', { prompt });
-  usage(120000);
+  usage(312000);
   assert.deepEqual(submit(), {});
-  usage(120001);
+  usage(312001);
   assert.deepEqual(submit(), { hookSpecificOutput: {
     hookEventName: 'UserPromptSubmit', additionalContext: highContextNotice,
   } });

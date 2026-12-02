@@ -44,7 +44,7 @@ import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR)$)/i.test(key)));
-const highContextNotice = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
+const highContextNotice = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 const queuedReply = '已排队压缩，请结束本轮';
 const unavailableReply = '暂不可用，继续工作稍后再试';
 const assertWireReply = (result, text) => {
@@ -411,7 +411,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   const meta = { type: 'session_meta', payload: { id, cwd: home } };
   append(meta);
   append({ type: 'event_msg', payload: { type: 'user_message', message: 'PLAIN-INITIAL-REQUEST' } });
-  tokens(173000);
+  tokens(373000);
   const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
   const keep = '  Keep exact 🤝\r\n\tTrailing spaces  ';
   await runtime.handleToolCall('compact_switch_compact', { keep, mode: 'arm' });
@@ -421,7 +421,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   const assertRestored = async expectedCurrent => {
     const body = await restore();
     const recovery = `${core.KEEP_MARK}\n${keep}`;
-    assert.equal(body, expectedCurrent > 120000 ? `${highContextNotice}\n\n${recovery}` : recovery);
+    assert.equal(body, expectedCurrent > 312000 ? `${highContextNotice}\n\n${recovery}` : recovery);
     assert.equal(cliRestore(), body + '\n');
     assertRecoveryWithoutBilling(body);
     const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
@@ -432,9 +432,9 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
     const query = await runtime.handleToolCall('compact_switch_status', { diagnose: true });
     if (expectedCurrent) assert.match(query.content[0].text, new RegExp(`${expectedCurrent.toLocaleString('en-US')} tokens`));
   };
-  await assertRestored(173000);
+  await assertRestored(373000);
   append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
-  await assertRestored(173000);
+  await assertRestored(373000);
   append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
   await assertRestored(0);
   tokens(19000);
@@ -447,7 +447,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   await assertRestored(19000);
 });
 
-test('Codex status and restore keep the blocking line above 120k after keep is written', async t => {
+test('Codex status and restore keep the blocking line above 312k after keep is written', async t => {
   const home = testDirectory(t, 'cs-codex-high-water-');
   const id = 'codex-high-water';
   const codex = path.join(home, '.codex');
@@ -462,10 +462,10 @@ test('Codex status and restore keep the blocking line above 120k after keep is w
   const warned = text => `${highContextNotice}\n\n${text}`;
   const keep = '  刚写下的原话\r\n下一步  ';
   const recovery = `${core.KEEP_MARK}\n${keep}`;
-  tokens(120000);
+  tokens(312000);
   assertWireReply(await status(), '未保存');
   assertWireReply(await status({ keep: '' }), '已保存');
-  tokens(120001);
+  tokens(312001);
   assertWireReply(await status(), warned('未保存'));
   assertWireReply(await status({ keep }), warned('已保存'));
   assertWireReply(await status(), warned(recovery));
@@ -475,7 +475,7 @@ test('Codex status and restore keep the blocking line above 120k after keep is w
   assertWireReply(await status({ restore: true }), warned(recovery));
   append('compacted', { message: 'Completed summary' });
   assertWireReply(await status({ restore: true }), recovery);
-  tokens(120000);
+  tokens(312000);
   assertWireReply(await status(), recovery);
 });
 
@@ -492,11 +492,11 @@ test('Codex CLI status and save expose high water in JSON and restore prints it 
     [path.join(ROOT, 'bin', 'compact-cli.mjs'), cmd, '--host', 'codex', ...args],
     { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
   append('session_meta', { id, cwd: home });
-  tokens(120000);
+  tokens(312000);
   assert.equal(JSON.parse(cli('status')).highWatermarkWarning, undefined);
-  tokens(120001);
+  tokens(312001);
   const empty = JSON.parse(cli('status'));
-  assert.equal(empty.contextTokens, 120001);
+  assert.equal(empty.contextTokens, 312001);
   assert.equal(empty.highWatermarkWarning, highContextNotice);
   assert.equal(cli('restore'), `${highContextNotice}\n`);
   const saved = JSON.parse(cli('save', '--keep', 'NEW-KEEP'));
@@ -509,7 +509,7 @@ test('Codex CLI status and save expose high water in JSON and restore prints it 
   append('compacted', { message: 'Completed summary' });
   const compacted = JSON.parse(cli('status'));
   assert.equal(compacted.contextTokens, 0);
-  assert.equal(compacted.peakContextTokens, 120001);
+  assert.equal(compacted.peakContextTokens, 312001);
   assert.equal(compacted.highWatermarkWarning, undefined);
   assert.equal(cli('restore'), recovery);
 });
@@ -566,22 +566,22 @@ test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summ
   const append = row => fs.appendFileSync(transcript_path, JSON.stringify(row) + '\n');
   const hook = args => evaluateHookPayload({ conversation_id: id, transcript_path, lastUserInput: '', ...args }, env);
   const state = loadSessionState(id, env);
-  state.peakContextTokens = 200000;
+  state.peakContextTokens = 320000;
   state.pendingContinuePrompt = 'resume after completion';
   saveSessionState(id, state, env);
-  append({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 200000 });
+  append({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 320000 });
   const quoted = '<USER_REQUEST>请检查示例\n<CONTEXT_SUMMARY>quoted</CONTEXT_SUMMARY>\n# Resuming from a compaction\n</USER_REQUEST>';
   append({ step_index: 11, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: quoted });
   assert.equal(inspectTranscript(id, transcript_path, env).hasExplicitCompactStep, false);
   assert.equal(hook({ prompt: quoted }).injectSteps[0].systemMessage.systemMessage, highContextNotice);
 
-  append({ step_index: 12, type: 'CHECKPOINT', status: 'RUNNING', input_tokens: 240000 });
+  append({ step_index: 12, type: 'CHECKPOINT', status: 'RUNNING', input_tokens: 360000 });
   assert.deepEqual(hook({ summary: '<CONTEXT_SUMMARY>still generating</CONTEXT_SUMMARY>' }), {});
-  assert.equal(inspectTranscript(id, transcript_path, env).latestContextTokens, 200000);
+  assert.equal(inspectTranscript(id, transcript_path, env).latestContextTokens, 320000);
   assert.equal(loadSessionState(id, env).pendingContinuePrompt, 'resume after completion');
-  assert.equal(loadSessionState(id, env).peakContextTokens, 200000);
+  assert.equal(loadSessionState(id, env).peakContextTokens, 320000);
   assert.equal(loadSessionState(id, env).lastInjectedCompactStep, undefined);
-  append({ step_index: 12, type: 'CHECKPOINT', status: 'DONE', input_tokens: 240000 });
+  append({ step_index: 12, type: 'CHECKPOINT', status: 'DONE', input_tokens: 360000 });
   assert.match(hook().injectSteps[0].systemMessage.systemMessage, /resume after completion/);
 
   append({ step_index: 13, type: 'PLANNER_RESPONSE', input_tokens: 50000 });
@@ -630,7 +630,7 @@ test('either summary order restores once and a new normal model step separates i
   }
 });
 
-test('board defaults to 1500 characters and the high-water hook warns once per invocation above 120k', async t => {
+test('board defaults to 1500 characters and the high-water hook warns once per invocation above 312k', async t => {
   const dir = testDirectory(t, 'cs-stale-');
   const id = 'stale-keep';
   const env = { HOME: dir, USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir, ANTIGRAVITY_CONVERSATION_ID: id };
@@ -653,13 +653,13 @@ test('board defaults to 1500 characters and the high-water hook warns once per i
   const now = Date.now();
   const hook = () => evaluateHookPayload({ conversationId: id, hookEventName: 'PreInvocation' }, env, now);
   const warning = { injectSteps: [{ systemMessage: { systemMessage: highContextNotice } }] };
-  write(1, 119999);
+  write(1, 311999);
   assert.deepEqual(hook(), {});
   assert.ok(!(await status()).includes(highContextNotice));
-  write(2, 120000);
+  write(2, 312000);
   assert.deepEqual(hook(), {});
   assert.ok(!(await status()).includes(highContextNotice));
-  write(3, 120001);
+  write(3, 312001);
   assert.deepEqual(hook(), warning);
   assert.equal((await status()).split('\n')[0], highContextNotice);
   assert.deepEqual(hook(), warning);
@@ -678,7 +678,7 @@ test('board defaults to 1500 characters and the high-water hook warns once per i
   fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'CHECKPOINT', step_index: 4 }) + '\n');
   assert.equal(hook().injectSteps[0].systemMessage.systemMessage, `${core.KEEP_MARK}\nfresh`);
   assert.deepEqual(hook(), {});
-  write(5, 120001);
+  write(5, 312001);
   assert.deepEqual(hook(), warning);
 });
 
@@ -1203,7 +1203,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
         source: 'MODEL',
         type: 'PLANNER_RESPONSE',
         input_tokens: 30000,
-        cache_read_tokens: 150000,
+        cache_read_tokens: 300000,
       },
     ]);
     const r2 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续' }, env);
@@ -1274,7 +1274,7 @@ test('CHECKPOINT 514k compaction clears the high-water warning without double-tr
         model: 'gemini-4-carbon-high',
         created_at: '2026-11-30T07:10:00Z',
         input_tokens: 9000,
-        cache_read_tokens: 111000, // 120k, at the boundary
+        cache_read_tokens: 303000, // 312k, at the boundary
       },
     ];
     const flush = () =>
@@ -1288,7 +1288,7 @@ test('CHECKPOINT 514k compaction clears the high-water warning without double-tr
     st0.keep = '压完第一件事：直接跑双端回归测试。';
     saveSessionState(convId, st0, env);
 
-    // Context crosses 120k and emits one high-water warning.
+    // Context crosses 312k and emits one high-water warning.
     entries.push({
       step_index: 11,
       source: 'MODEL',
@@ -1297,7 +1297,7 @@ test('CHECKPOINT 514k compaction clears the high-water warning without double-tr
       model: 'gemini-4-carbon-high',
       created_at: '2026-11-30T07:15:00Z',
       input_tokens: 10000,
-      cache_read_tokens: 300000, // 310k
+      cache_read_tokens: 310000, // 320k
     });
     flush();
     const warn1 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);

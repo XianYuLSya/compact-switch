@@ -17,7 +17,7 @@ const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
 const QUEUED = '已排队压缩，请结束本轮'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
-const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
+const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
@@ -75,7 +75,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     queue: [],
     isCommandRefused: false,
     breakdowns: [],
-    contextTokens: 120000,
+    contextTokens: 312000,
     compactRuns: 0,
     compactMode: 'ok',
     isFinalClearBroken: false,
@@ -650,9 +650,9 @@ test('status 报会话 id、加载时的插件版本和实际加载的安装目�
 test('高水位 status 在没有待压留言且记录满一小时时提醒刷新 keep', async ($, on) => {
   const { clock, world } = setup(on, FILES)
   await start($)
-  world.contextTokens = 120000
+  world.contextTokens = 312000
   expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
-  world.contextTokens = 120001
+  world.contextTokens = 312001
   expect((await status($)).split('\n')[0]).toBe(HIGH_CONTEXT_NOTICE)
   await $.tool.call({ tool: COMPACT, keep: '原话' })
   expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
@@ -665,7 +665,7 @@ test('高水位 status 在没有待压留言且记录满一小时时提醒刷新
 
 test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) => {
   const { world } = setup(on, FILES)
-  world.contextTokens = 120001
+  world.contextTokens = 312001
   await start($)
   await runCompact($, undefined)
   const text = await status($)
@@ -675,7 +675,7 @@ test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) 
 
 test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
   const { clock, world } = setup(on, FILES)
-  world.contextTokens = 120001
+  world.contextTokens = 312001
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '本轮还在运行' })
   await clock.advance(3_599_999)
@@ -687,19 +687,19 @@ test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
   await runQueued($, world, clock)
 })
 
-test('prompt.compose 超过 120k 时在会话段首节警示，写入 keep 后持续到用量下降', async ($, on) => {
+test('prompt.compose 超过 312k 时在会话段首节警示，写入 keep 后持续到用量下降', async ($, on) => {
   const { world } = setup(on, FILES)
   await start($)
   const sections = async () => (await $.prompt.compose(compose)).sections
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:hint'])
-  world.contextTokens = 120001
+  world.contextTokens = 312001
   expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '刚写入的进展', goal: '当前目标' }))).toBe(QUEUED)
   const pending = await sections()
   expect(pending[0]?.id).toBe('intro')
   expect(pending[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
   expect(pending[2]?.text).toContain('当前目标')
-  world.contextTokens = 120000
+  world.contextTokens = 312000
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:resident'])
 })
 

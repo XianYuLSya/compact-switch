@@ -16,8 +16,8 @@ export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
 export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
-const HIGH_CONTEXT_TOKENS = 120000;
-const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
+const HIGH_CONTEXT_TOKENS = 312000;
+const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 export const STALE_KEEP_MAX_AGE_MS = 3600000;
 export const DEFAULT_TICKET_TTL_MS = 120000;
 export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
@@ -3455,7 +3455,7 @@ export function consumePendingCompactTicket({
   *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
   *   4) Transcript line-count shrinkage
   *   5) Explicit `armImmediateInject` flag
-  * - Prepends a high-water warning above 120,000 current context tokens.
+  * - Prepends a high-water warning above 312,000 current context tokens.
   */
 export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
   const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
