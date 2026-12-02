@@ -64,7 +64,7 @@ type World = {
 }
 
 /** stored：插件存储里事先有的（旧版本存下的设置）；env：另加的环境变量。 */
-type SetupOptions = { stored?: Record<string, unknown>; env?: Record<string, string> }
+type SetupOptions = { stored?: Record<string, unknown>; env?: Record<string, string>; caseInsensitiveReads?: boolean }
 
 function setup(on: On, files: Record<string, string>, options: SetupOptions = {}) {
   const world: World = {
@@ -128,7 +128,9 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const normTestPath = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
   on('fs.read', (_, e) => {
     const want = normTestPath(e.path)
-    const key = Object.keys(world.files).find(k => normTestPath(k) === want)
+    const keys = Object.keys(world.files)
+    const key = keys.find(k => normTestPath(k) === want) ??
+      (options.caseInsensitiveReads ? keys.find(k => normTestPath(k).toLowerCase() === want.toLowerCase()) : undefined)
     const text =
       key === undefined
         ? want.endsWith('/.claude-plugin/plugin.json') ? world.manifest : undefined
@@ -952,6 +954,40 @@ test('Claude 恢复跳过带链接的配置入口和自定义角色卡', async (
   const withoutCard = await restore()
   expect(withoutCard).toMatch(/链接入口文字[\s\S]+看板顶/)
   expect(withoutCard).not.toContain('链接角色卡文字')
+})
+
+test('Claude 恢复兼容 Windows 路径大小写并拦截目录连接', async ($, on) => {
+  const { world } = setup(on, {}, { caseInsensitiveReads: true })
+  await start($)
+  const restore = () => status($, { role: 'reviewer', restore: true })
+  const roots = [
+    ['C:/tmp/ntfs-roles', '/tmp/ntfs-roles'],
+    ['\\\\server\\share\\skill', '//server/share/skill'],
+    ['/tmp/posix-roles', '/tmp/posix-roles'],
+  ] as const
+  for (const [skillDir, diskRoot] of roots) {
+    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'cards/entry.md', roleFilePattern: 'cards/{role}.md' })
+    world.files[diskRoot + '/Cards/Entry.MD'] = '磁盘入口原文'
+    world.files[diskRoot + '/Cards/Reviewer.MD'] = '磁盘配置卡原文'
+    world.files[diskRoot + '/roles/Reviewer.MD'] = '磁盘通用卡原文'
+    if (skillDir.startsWith('/')) {
+      expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文/)
+      continue
+    }
+
+    expect(await restore()).toMatch(/磁盘入口原文[\s\S]+磁盘配置卡原文/)
+    // A second case-folded candidate must not hide a junction.
+    world.files[diskRoot + '/CARDS/Entry.MD'] = '根外入口原文'
+    world.links.add(diskRoot + '/CARDS')
+    expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文|根外入口原文/)
+    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'Cards/Entry.MD' })
+    expect(await restore()).toMatch(/磁盘入口原文[\s\S]+磁盘通用卡原文/)
+
+    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'cards/entry.md', roleFilePattern: 'cards/{role}.md' })
+    delete world.files[diskRoot + '/CARDS/Entry.MD']
+    world.links.add(diskRoot + '/Cards')
+    expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文/)
+  }
 })
 
 test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {

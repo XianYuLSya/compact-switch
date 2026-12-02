@@ -409,15 +409,23 @@ export async function buildResident(
 async function checkRootPath($: EngineInterface, root: string, path: string, leafKind: 'dir' | 'file') {
   // list() exposes link metadata for every component below the configured root.
   const names = path.slice(joinPath(root, '').length).split(/[\\/]/)
+  const isWindows = /^[a-zA-Z]:(?:[\\/]|$)|^\\\\/.test(root)
   let dir = root
   try {
     for (const [index, name] of names.entries()) {
       const kind = index === names.length - 1 ? leafKind : 'dir'
-      const entry = (await $.fs.list(dir)).find(entry => entry.name === name)
+      const entries = await $.fs.list(dir)
+      let entry = entries.find(entry => entry.name === name)
+      if (entry === undefined && isWindows) {
+        const lowerName = name.toLowerCase()
+        const matches = entries.filter(entry => entry.name.toLowerCase() === lowerName)
+        if (matches.some(entry => entry.isLink !== false)) return { error: '路径不能经过链接' }
+        entry = matches[0]
+      }
       if (entry === undefined) return { error: '文件不存在' }
       if (entry.isLink !== false) return { error: '路径不能经过链接' }
       if (entry.kind !== kind) return { error: entry.kind === 'dir' ? '路径是目录而非文件' : '路径不是目录' }
-      dir = joinPath(dir, name)
+      dir = joinPath(dir, entry.name)
     }
   } catch (err) {
     return { error: reason(err) }
