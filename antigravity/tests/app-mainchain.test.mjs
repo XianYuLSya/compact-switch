@@ -29,7 +29,6 @@ const rpc = (statusCode) => Object.assign(new Error('fake RPC failure'), { statu
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const request = id => ({ params: { _meta: { 'antigravity.google/conversation_id': id } } });
 const ui = { clientSupportsMcpUi: true };
-const resumeText = (job, purpose = 'resume', attemptNo = 1) => core.appCompactResumeText({ opRef: job.opRef, purpose, attemptNo });
 
 async function until(check, timeout = 4500) {
   const deadline = Date.now() + timeout;
@@ -348,11 +347,9 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
     states.set(conversationId, running);
     return { status: 'ok' };
   };
-  const sendResume = async ({ conversationId, purpose, attemptNo }) => {
-    const job = f.job(conversationId);
-    const text = resumeText(job, purpose, attemptNo);
+  const sendResume = async ({ conversationId }) => {
     resumeCalls.push(conversationId);
-    f.user(conversationId, text);
+    f.user(conversationId, '继续');
     return { status: 'ok' };
   };
   f.seed(owned);
@@ -389,7 +386,7 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   assert.deepEqual(resumeCalls, []);
   states.set(owned, idle);
   await until(() => resumeCalls.length === 1);
-  const payload = { conversation_id: owned, lastUserInput: resumeText(f.job()) };
+  const payload = { conversation_id: owned, lastUserInput: '继续' };
   const hook = core.evaluateHookPayload(payload, f.env);
   const injection = hook.injectSteps[0].systemMessage.systemMessage;
   for (const value of [keep, continuePrompt, goal]) assert.equal(injection.split(value).length - 1, 1);
@@ -427,9 +424,9 @@ test('default worker cadence survives pointer wakes during and after a native se
       compact.sentAt = performance.now();
       return { status: 'ok' };
     },
-    sendResume: async ({ purpose, attemptNo }) => {
+    sendResume: async () => {
       resume.readIndex = reads.length;
-      f.user(owned, resumeText(f.job(), purpose, attemptNo));
+      f.user(owned, '继续');
       f.model(owned);
       notify();
       resume.sentAt = performance.now();
@@ -470,7 +467,7 @@ test('late resume receipt after a lost response never sends twice, and user inte
   await until(() => f.job().resumeAttempt?.outcome === 'unknown' && f.job().reason === 'waiting_for_resume_input');
   await sleep(45);
   assert.equal(sends, 1);
-  f.user(owned, resumeText(f.job()));
+  f.user(owned, '继续');
   await until(() => f.job().reason === 'waiting_for_new_turn');
   f.model(owned);
   await until(() => f.job().phase === 'completed');
@@ -497,11 +494,11 @@ test('source retries stay on their selected conversation and wait for fresh IDLE
       return { id: owned, state: { runState } };
     },
     sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
-    sendResume: async ({ conversationId, purpose, attemptNo, authorizeWrite }) => {
+    sendResume: async ({ conversationId, attemptNo, authorizeWrite }) => {
       assert.equal(conversationId, owned);
       assert.equal(runState, idle);
       assert.equal(authorizeWrite(), true);
-      const text = resumeText(f.job(), purpose, attemptNo);
+      const text = '继续';
       sent.push({ text, attemptNo, sentAtMs: f.job().resumeAttempt.sentAtMs });
       if (attemptNo === 1) {
         readFailed = true;
@@ -524,7 +521,7 @@ test('source retries stay on their selected conversation and wait for fresh IDLE
   await until(() => runState === running);
   await sleep(timing.retryMs[1] + 50);
   assert.equal(sent.length, 2);
-  assert.notEqual(sent[0].text, sent[1].text);
+  assert.deepEqual(sent.map(attempt => attempt.text), ['继续', '继续']);
   assert.deepEqual(sent.map(attempt => attempt.attemptNo), [1, 2]);
   assert.ok(sent[1].sentAtMs - sent[0].sentAtMs >= timing.retryMs[0]);
   f.model(owned);
@@ -542,9 +539,9 @@ test('a missing native step can conceal a user boundary and never authorizes ano
       timing: { ...timing, anomalyBudgetMs: 510 },
       getConversation: async () => ({ id: owned, state: { runState: idle } }),
       sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
-      sendResume: async ({ purpose, attemptNo }) => {
+      sendResume: async () => {
         writes++;
-        assert.equal(f.user(owned, resumeText(f.job(), purpose, attemptNo)), 5);
+        assert.equal(f.user(owned, '继续'), 5);
         f.add(owned, { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' });
         return { status: 'ok' };
       },
@@ -620,9 +617,9 @@ test('two compact misses wait for quiet and fresh reads before starting fallback
       assert.equal(evidence.authorizeWrite(), true);
       return { status: 'exhausted', reason: 'source_model_unavailable' };
     },
-    sendResume: async ({ purpose, attemptNo }) => {
+    sendResume: async ({ purpose }) => {
       assert.equal(purpose, 'source_model_unavailable');
-      f.user(owned, resumeText(f.job(), purpose, attemptNo));
+      f.user(owned, '继续');
       f.model(owned);
       return { status: 'ok' };
     },
@@ -672,6 +669,7 @@ test('the installed HTTP adapter reconciles delayed compact and resume writes', 
       }
       const text = body.items[0].text;
       const type = text ? 'resume' : 'compact';
+      if (text) assert.equal(text, '继续');
       posts[type]++;
       const deliver = () => {
         f.user(owned, text || '/compact');
@@ -727,9 +725,9 @@ test('a late source checkpoint cannot switch a fallback already in progress to s
       handovers++;
       return exhausted ? { status: 'exhausted', reason: 'source_model_unavailable' } : { status: 'waiting' };
     },
-    sendResume: async ({ purpose, attemptNo }) => {
+    sendResume: async ({ purpose }) => {
       purposes.push(purpose);
-      f.user(owned, resumeText(f.job(), purpose, attemptNo));
+      f.user(owned, '继续');
       f.model(owned);
       return { status: 'ok' };
     },
@@ -747,7 +745,7 @@ test('a late source checkpoint cannot switch a fallback already in progress to s
   assert.equal(f.job().checkpointStepIndex, undefined);
 });
 
-test('an installed Stop hook records scoped cancellation or failure for a marked source send', async t => {
+test('an installed Stop hook records scoped cancellation or failure for a source send', async t => {
   for (const terminationReason of ['ERROR', 'USER_CANCELED']) await t.test(terminationReason, async t => {
     const f = await fixture(t);
     f.seed(owned);
@@ -756,8 +754,8 @@ test('an installed Stop hook records scoped cancellation or failure for a marked
       timing: { ...timing, retryMs: [1650, 2100] },
       getConversation: async () => ({ id: owned, state: { runState: idle } }),
       sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
-      sendResume: async ({ purpose, attemptNo }) => {
-        const text = resumeText(f.job(), purpose, attemptNo);
+      sendResume: async ({ attemptNo }) => {
+        const text = '继续';
         delivered.push({ text, stepIndex: f.user(owned, text) });
         if (attemptNo === 2) f.model(owned);
         return { status: 'ok' };
@@ -793,7 +791,7 @@ const refuseConnection = async () => {
   throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
 };
 
-test('source wake retries twice and terminates after the third marked delivery', async t => {
+test('source wake retries twice and terminates after the third delivery', async t => {
   const f = await fixture(t);
   f.seed(owned);
   const wakes = [];
@@ -805,7 +803,7 @@ test('source wake retries twice and terminates after the third marked delivery',
       assert.equal(authorizeWrite(), true);
       const { sourceWakeAttempt } = f.job();
       const status = attemptNo < 3 ? 'REJECTED' : 'DONE';
-      const text = resumeText(f.job(), purpose, attemptNo);
+      const text = '继续';
       wakes.push({ text, purpose, ...sourceWakeAttempt, step: f.user(owned, text, status) });
       if (status === 'DONE') f.model(owned);
       return { status: 'ok' };
@@ -833,9 +831,9 @@ test('late receipt of the second wake is independent of the first rejected input
     getConversation: async () => ({ id: owned, state: { runState: idle } }),
     sendCompact: refuseConnection,
     resumeInNewConversation: async () => ({ status: 'wake', reason: 'source_model_unavailable' }),
-    sendResume: async ({ purpose, attemptNo }) => {
+    sendResume: async () => {
       if (++wakes === 1) {
-        f.user(owned, resumeText(f.job(), purpose, attemptNo), 'REJECTED');
+        f.user(owned, '继续', 'REJECTED');
         return { status: 'ok' };
       }
       throw Object.assign(new Error('lost reply after possible delivery'), { code: 'ECONNRESET' });
@@ -847,7 +845,7 @@ test('late receipt of the second wake is independent of the first rejected input
   assert.equal(f.job().sourceWakeAttempt.outcome, 'unknown');
   await sleep(175);
   assert.equal(wakes, 2);
-  f.user(owned, resumeText(f.job(), 'source_model_unavailable', 2));
+  f.user(owned, '继续');
   f.model(owned);
   await until(() => f.job().phase === 'completed');
   assert.equal(wakes, 2);
@@ -864,7 +862,7 @@ test('legacy unmarked wake inputs remain attributable after a worker takes over'
   assert.equal((await f.compact(owned)).content[0].text, queued);
   const { ticket, opRef, armedAtStepIndex } = f.job();
   const purpose = 'source_model_unavailable';
-  f.user(owned, core.appCompactResumeText({ opRef, purpose }));
+  f.user(owned, `【压缩开关 · 自动续跑】 ref=${opRef}。原模型暂时无法新建会话，请在本会话继续当前任务。`);
   f.model(owned);
   assert.equal(core.updateAppCompactJob({ conversationId: owned, ticket, owner: worker.owner, env: f.env, update: () => ({
     phase: 'source_wake', sourceWakeAttempt: {
@@ -1495,7 +1493,7 @@ test('an earlier success retains the location of every later unconfirmed deliver
           return h.reply(response, 200, {});
         }
         if (!text) return h.reply(response, 429, { code: 'resource_exhausted', message: 'Too many requests' });
-        if (text.includes(original.opRef)) {
+        if ((f.job(cascadeId) ?? f.job(owned)).ticket === original.ticket) {
           originalPrompts.push(text);
           return h.reply(response, 429, { message: 'Unconfirmed' });
         }
@@ -1511,7 +1509,8 @@ test('an earlier success retains the location of every later unconfirmed deliver
       f.model(owned);
       const attemptKind = fromPredecessor ? 'targetAttempt' : 'resumeAttempt';
       await until(() => originalPrompts.length === 2 && f.job()[attemptKind]?.attempts[1]?.outcome === 'unknown');
-      assert.notEqual(originalPrompts[0], originalPrompts[1]);
+      if (fromPredecessor) assert.notEqual(originalPrompts[0], originalPrompts[1]);
+      else assert.deepEqual(originalPrompts, ['继续', '继续']);
 
       begin(destination, originalPrompts[0], true);
       await until(() => fromPredecessor ? f.job().newConversationId === destination : f.job().phase === 'completed');
@@ -1523,15 +1522,21 @@ test('an earlier success retains the location of every later unconfirmed deliver
       assert.ok(next.routingDependencies.some(row => row.ticket === original.ticket && row.opRef === original.opRef));
 
       end(destination);
-      const nextStart = await until(() => started.find(event => !event.text.includes(original.opRef)));
-      assert.equal(nextStart.id, destination);
-      // Release the second old delivery while the new attempt is running. The
-      // host serializes same-conversation inputs, including this delayed copy.
       const delayed = originalPrompts[1];
-      if (active.has(destination)) pending.set(destination, delayed);
-      else begin(destination, delayed);
-      assert.deepEqual([...active], [destination]);
-      end(nextStart.id);
+      if (fromPredecessor) {
+        const nextStart = await until(() => started[1]);
+        assert.deepEqual(nextStart, { id: destination, text: '继续' });
+        pending.set(destination, delayed);
+        assert.deepEqual([...active], [destination]);
+        end(destination);
+      } else {
+        // A missing old plain receipt and a new write would be indistinguishable.
+        await until(() => f.job(destination).reason === 'waiting_for_resume_input');
+        await sleep(190);
+        assert.equal(started.length, 1);
+        assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 3);
+        begin(destination, delayed);
+      }
       assert.equal(started.at(-1).text, delayed);
       await until(() => f.job(destination).reason === 'prior_source_delivery');
       end(destination);
@@ -1569,7 +1574,7 @@ test('a late native receipt only yields an accepted source ticket when its old m
         return h.reply(response, 200, {});
       }
       if (!text) return h.reply(response, 429, { code: 'resource_exhausted', message: 'Too many requests' });
-      if (text.includes(original.opRef)) {
+      if (f.job(owned).ticket === original.ticket) {
         oldPrompts.push(text);
         return h.reply(response, 429, { message: 'Unconfirmed' });
       }
@@ -1613,7 +1618,7 @@ test('a late native receipt only yields an accepted source ticket when its old m
       assert.deepEqual(newSends, []);
     } else {
       assert.equal(f.job().phase, 'completed');
-      assert.deepEqual(newSends, [{ cascadeId: owned, text: resumeText(next, 'source_model_unavailable') }]);
+      assert.deepEqual(newSends, [{ cascadeId: owned, text: '继续' }]);
       if (outcome === 'received') assert.ok(quietElapsed >= quietMs);
     }
   });
@@ -1745,6 +1750,6 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
   assert.equal(f.job().owner.pid, second.child.pid);
   assert.deepEqual(posts, [
     { cascadeId: owned, items: [{ item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } }] },
-    { cascadeId: owned, items: [{ text: resumeText(f.job()) }] },
+    { cascadeId: owned, items: [{ text: '继续' }] },
   ]);
 });

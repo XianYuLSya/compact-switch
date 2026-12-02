@@ -39,11 +39,9 @@ async function fixture(t, { wake = false, count = 1, legacy = true } = {}) {
   state.pendingCompact = { cardAction: 'app_auto_compact', createdAtMs, armedAtStepIndex: 4 };
   core.saveSessionState(conversationId, state, env, 'antigravity');
   const { routingPolicy, ...persisted } = core.issueAppCompactJob({ ...key, state, transcript: { lastStepIndex: 4 }, nowMs: createdAtMs });
-  const job = legacy ? persisted : { ...persisted, routingPolicy };
-  if (legacy) {
-    const file = path.join(core.appCompactDirectory(env), `${conversationId}.${job.ticket}.json`);
-    core.writeJsonAtomically(file, job);
-  }
+  const job = legacy ? persisted : { ...persisted, routingPolicy, executionConversationId: conversationId };
+  const file = path.join(core.appCompactDirectory(env), `${conversationId}.${job.ticket}.json`);
+  core.writeJsonAtomically(file, job);
   const purpose = wake ? 'source_model_unavailable' : 'resume';
   const phase = wake ? 'source_wake' : 'resume';
   const patch = fields => core.updateAppCompactJob({ ...key, ticket: job.ticket, update: () => fields });
@@ -60,7 +58,8 @@ async function fixture(t, { wake = false, count = 1, legacy = true } = {}) {
   fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
   const write = (...rows) => fs.writeFileSync(transcriptPath,
     rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8');
-  const text = core.appCompactResumeText({ opRef: job.opRef, purpose });
+  const text = !legacy ? '继续' : `【压缩开关 · 自动续跑】 ref=${job.opRef}。${wake
+    ? '原模型暂时无法新建会话，请在本会话继续当前任务。' : '请按恢复的内容继续当前任务。'}`;
   const stop = fields => core.evaluateHookPayload({
     hookEventName: 'Stop', conversationId, transcriptPath, fullyIdle: true,
     lastUserInput: text, terminationReason: 'ERROR', ...fields,
@@ -229,8 +228,8 @@ test('marked Stop events require the matching attempt and cannot consume a later
       { count: 1, attemptNo: 1, watermark: 4 }, { count: 2, attemptNo: 2, watermark: 6 },
     ] },
   }) });
-  const first = core.appCompactResumeText({ opRef: job.opRef, attemptNo: 1 });
-  const second = core.appCompactResumeText({ opRef: job.opRef, attemptNo: 2 });
+  const first = `【压缩开关 · 自动续跑】 ref=${job.opRef}。attempt=1。请按恢复的内容继续当前任务。`;
+  const second = `【压缩开关 · 自动续跑】 ref=${job.opRef}。attempt=2。请按恢复的内容继续当前任务。`;
   f.write(user(5, first), planner(6, { status: 'ERROR' }), user(7, second), planner(9, { status: 'ERROR' }));
   f.stop({ lastUserInput: first });
   f.stop({ lastUserInput: first, inputStepIndex: 7 });
@@ -243,4 +242,72 @@ test('marked Stop events require the matching attempt and cannot consume a later
   assert.deepEqual(f.read().resumeStops, [
     { stepIndex: 5, attemptNo: 1, outcome: 'failed' }, { stepIndex: 7, attemptNo: 2, outcome: 'cancelled' },
   ]);
+});
+
+test('pure resume Stops use native boundaries across repeated text and inserted system steps', async t => {
+  const f = await fixture(t, { legacy: false });
+  f.patch({
+    resumeAttempt: { count: 2, watermark: 7, attempts: [
+      { count: 1, plain: true, watermark: 4, outcome: 'unknown' },
+      { count: 2, plain: true, watermark: 7, outcome: 'unknown' },
+    ] },
+  });
+  const first = user(5, '继续', { turnId: 'first-turn' });
+  const failed = planner(6, { status: 'ERROR', turnId: 'first-turn' });
+  const second = user(8, '继续', { turnId: 'second-turn' });
+  f.write(first, failed, summary(7), second);
+
+  f.stop({});
+  f.stop({ inputStepIndex: 8, turnId: 'first-turn' });
+  assert.equal(f.read().resumeStops, undefined);
+  f.stop({ inputStepIndex: 5 });
+  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'failed' }]);
+  f.stop({ inputStepIndex: 5, terminationReason: 'USER_CANCELED' });
+  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'cancelled' }]);
+  f.start();
+  await assertWaiting(f);
+  f.write(first, failed, summary(7), second, planner(9, { turnId: 'second-turn' }));
+  await assertFinished(f, 'completed', 'resumed_in_place');
+});
+
+test('overlapping Unconfirmed receipts can pin a Stop to a turn without inventing an attempt number', async t => {
+  const f = await fixture(t, { legacy: false, wake: true });
+  f.patch({
+    sourceWakeAttempt: { count: 2, watermark: 4, attempts: [
+      { count: 1, plain: true, watermark: 4, outcome: 'unknown' },
+      { count: 2, plain: true, watermark: 4, outcome: 'unknown' },
+    ] },
+  });
+  f.write(user(5, '继续', { turnId: 'first-turn' }), summary(6), user(7, '继续', { turnId: 'second-turn' }));
+  f.stop({});
+  assert.equal(f.read().sourceWakeStops, undefined);
+  f.stop({ turnId: 'second-turn' });
+  assert.deepEqual(f.read().sourceWakeStops, [{ stepIndex: 7, turnId: 'second-turn', outcome: 'failed' }]);
+});
+
+test('an unrelated user input interrupts the pure resume replay', async t => {
+  const f = await fixture(t, { legacy: false });
+  f.patch({
+    resumeAttempt: { count: 2, watermark: 6, attempts: [
+      { count: 1, plain: true, watermark: 4 },
+      { count: 2, plain: true, watermark: 6 },
+    ] },
+  });
+  f.write(user(5, '继续', { status: 'REJECTED' }), summary(6), user(7, '继续'), user(8, '暂停当前任务'), planner(9));
+  f.start();
+  await assertFinished(f, 'cancelled', 'user_intervened');
+});
+
+test('a gap before a pure receipt defers both an indexed Stop and a matching planner', async t => {
+  const f = await fixture(t, { legacy: false });
+  f.patch({ resumeAttempt: { count: 1, plain: true, watermark: 4 } });
+  const receipt = user(7, '继续', { turnId: 'resume-turn' });
+  const response = planner(8, { turnId: 'resume-turn' });
+  f.write(summary(5), receipt, response);
+  f.stop({ inputStepIndex: 7 });
+  assert.equal(f.read().resumeStops, undefined);
+  f.start();
+  await assertWaiting(f, 'waiting_for_transcript');
+  f.write(summary(5), summary(6), receipt, response);
+  await assertFinished(f, 'completed', 'resumed_in_place');
 });

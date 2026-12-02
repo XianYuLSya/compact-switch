@@ -790,9 +790,10 @@ function appDeliveryHasEnded(job, transcript, input, kind) {
     (SUCCEEDED_STEP_STATUSES.has(planner.status) && !planner.hasToolCalls))));
 }
 
-function appDeliveryUnsettled(job, transcript, journal, kind) {
+function appTargetDeliveryUnsettled(job, transcript) {
+  const journal = job.targetAttempt;
   const count = journal?.count ?? 0;
-  const last = Math.max(count, job.deliveryIssued?.[kind] ?? 0);
+  const last = Math.max(count, job.deliveryIssued?.target ?? 0);
   if (!Number.isSafeInteger(last) || last > 3) return true;
   const used = new Set();
   for (let number = 1; number <= last; number++) {
@@ -803,11 +804,10 @@ function appDeliveryUnsettled(job, transcript, journal, kind) {
     const watermark = legacyEarlier ? journal.firstWatermark : recorded?.watermark ?? recorded?.firstWatermark;
     const through = legacyEarlier ? journal.watermark : recorded?.through;
     if (!Number.isSafeInteger(watermark)) return true;
-    const text = kind === 'target' ? appPromptText(buildAppHandoverPrompt({ job, attemptNo: number })) :
-      appCompactResumeText({ opRef: job.opRef, purpose: kind, attemptNo: recorded?.attemptNo });
+    const text = appPromptText(buildAppHandoverPrompt({ job, attemptNo: number }));
     const input = transcript.complete && transcript.explicitInputs.find(row => !used.has(row.stepIndex) &&
       row.text === text && row.stepIndex > watermark && (through === undefined || row.stepIndex <= through));
-    if (!input || !appDeliveryHasEnded(job, transcript, input, kind)) return true;
+    if (!input || !appDeliveryHasEnded(job, transcript, input, 'target')) return true;
     used.add(input.stepIndex);
   }
   return false;
@@ -830,15 +830,14 @@ function appPendingRouteDependencies({ conversationId, previous, env }) {
     let unresolved = !job;
     if (job?.conversationId === conversationId) {
       if (job.sourceExecutionSettledAtMs !== undefined) continue;
-      const wake = job.createIntent?.wake;
-      const wakeJournal = job.sourceWakeAttempt ?? (wake && { count: 1, watermark: wake.sentAfter });
-      unresolved = appDeliveryUnsettled(job, transcript, job.resumeAttempt, 'resume') ||
-        appDeliveryUnsettled(job, transcript, wakeJournal, 'source_model_unavailable');
+      const { turns, missing } = appSourceDeliveryEvidence(job, transcript);
+      unresolved = missing || turns.some(({ input, purpose }) =>
+        !transcript.complete || !appDeliveryHasEnded(job, transcript, input, purpose));
     } else if (job) {
       if (job.targetExecutionSettledAtMs !== undefined && job.settledTargetId === conversationId) continue;
       unresolved = legacyAppTargetMayHaveTask(job) || (job.executionConversationId === conversationId &&
         ((job.finishedAtMs === undefined && !job.newConversationId) ||
-          appDeliveryUnsettled(job, transcript, job.targetAttempt, 'target')));
+          appTargetDeliveryUnsettled(job, transcript)));
     }
     if (unresolved) pending.set(ref.opRef, job ? appTicketRef(job) : ref);
   }
@@ -1106,12 +1105,13 @@ function appStopField(kind) {
 
 export function appCompactStopOutcome(job, transcript, input, wake = false) {
   const { attemptNo } = readAppStopPrompt(input.text);
+  const plain = input.text === appCompactResumeText();
   const records = job[appStopField(wake)];
   const recorded = records?.find(stop => stop.stepIndex === input.stepIndex &&
-    stop.attemptNo === attemptNo &&
+    (plain || stop.attemptNo === attemptNo) &&
     (!stop.turnId || stop.turnId === input.turnId));
   if (recorded) return recorded.outcome;
-  if (wake === 'target' || attemptNo !== undefined) return undefined;
+  if (plain || wake === 'target' || attemptNo !== undefined) return undefined;
   // Older hooks chose the last same-text input. Reuse their evidence only
   // while there is still exactly one possible input for that callback.
   const legacy = wake ? job.sourceWakeStop : job.resumeStop;
@@ -1137,16 +1137,15 @@ function recordAppCompactStop(payload, env, nowMs) {
   if (!isAppConversationId(conversationId) || fullyIdle !== true ||
     !['ERROR', 'USER_CANCELED'].includes(terminationReason) || isManagedSingleTurnCli(env)) return;
   const text = appPromptText(payload.lastUserInput);
+  const plain = text === appCompactResumeText();
   const header = readAppStopPrompt(text);
-  if (!header.opRef || (header.attemptNo !== undefined && !validAppAttemptNo(header.attemptNo))) return;
+  if ((!plain && !header.opRef) || (header.attemptNo !== undefined && !validAppAttemptNo(header.attemptNo))) return;
   const sourceId = header.sourceConversationId ?? conversationId;
   const job = readAppCompactJob({ conversationId: sourceId, env });
-  if (!job || job.opRef !== header.opRef || job.finishedAtMs !== undefined) return;
-  const kind = header.target ? 'target' : ['resume', 'source_model_unavailable'].find(purpose =>
-    appCompactResumeText({ opRef: job.opRef, purpose, attemptNo: header.attemptNo }) === text);
-  if (!kind || typeof transcriptPath !== 'string') return;
-  const wake = kind === 'source_model_unavailable';
-  const stopKind = header.target ? 'target' : wake;
+  if (!job || (!plain && job.opRef !== header.opRef) || job.finishedAtMs !== undefined) return;
+  const legacyKind = header.target ? 'target' : !plain && ['resume', 'source_model_unavailable'].find(purpose =>
+    legacyAppResumeText({ opRef: job.opRef, purpose, attemptNo: header.attemptNo }) === text);
+  if ((!plain && !legacyKind) || typeof transcriptPath !== 'string') return;
   const requestedPath = transcriptPath.startsWith('~/') ? path.join(resolveHomeDir(env), transcriptPath.slice(2)) : transcriptPath;
   const paths = appJobPaths(sourceId, env);
   withCurrentAppJob({ conversationId: sourceId, ticket: job.ticket, env }, (current, save) => {
@@ -1160,23 +1159,37 @@ function recordAppCompactStop(payload, env, nowMs) {
       (rawTurnId !== undefined && !turnId)) return;
     // Stop can arrive after a replay. Without a unique match, let the
     // worker continue reconciling native evidence for each candidate.
-    const attempt = header.attemptNo === undefined ? undefined : appDeliveryAttempt(
-      header.target ? current.targetAttempt : wake ? current.sourceWakeAttempt : current.resumeAttempt, header.attemptNo);
-    if (header.attemptNo !== undefined && (!attempt || current.executionConversationId !== conversationId)) return;
-    const marked = header.attemptNo !== undefined;
-    const inputs = marked ? native.explicitInputs.filter(input => input.text === text &&
-      input.stepIndex > (attempt.watermark ?? attempt.firstWatermark ?? -1) &&
-      (!header.target || appTargetAttemptMatches(current, input))) : appResumeStopInputs(current, native, text, wake);
-    if (header.target && !appTargetInputPosition(current, native, header.attemptNo, text)) return;
-    const candidates = inputs.filter(input =>
+    let turns;
+    if (plain) {
+      if (current.executionConversationId !== conversationId) return;
+      const inherited = readAppInheritedSourceDeliveries({ job: current, transcript: native, env });
+      if (inherited.missingPlain) return;
+      turns = appSourceDeliveryEvidence(current, native).turns.filter(({ input }) =>
+        input.text === text && !inherited.steps.has(input.stepIndex));
+    } else {
+      const wake = legacyKind === 'source_model_unavailable';
+      const marked = header.attemptNo !== undefined;
+      const attempt = marked && appDeliveryAttempt(
+        header.target ? current.targetAttempt : wake ? current.sourceWakeAttempt : current.resumeAttempt, header.attemptNo);
+      if (marked && (!attempt || current.executionConversationId !== conversationId)) return;
+      const inputs = marked ? native.explicitInputs.filter(input => input.text === text &&
+        input.stepIndex > (attempt.watermark ?? attempt.firstWatermark ?? -1) &&
+        (!header.target || appTargetAttemptMatches(current, input))) : appResumeStopInputs(current, native, text, wake);
+      if (header.target && !appTargetInputPosition(current, native, header.attemptNo, text)) return;
+      turns = inputs.map(input => ({ input, purpose: legacyKind, attemptNo: header.attemptNo }));
+    }
+    const candidates = turns.filter(({ input }) =>
       (inputStepIndex === undefined || input.stepIndex === inputStepIndex) && (!turnId || input.turnId === turnId));
     if (candidates.length !== 1) return;
-    const [input] = candidates;
+    const [{ input, purpose, attemptNo }] = candidates;
+    const stopKind = header.target ? 'target' : purpose === 'source_model_unavailable';
     if (inputStepIndex === undefined && !turnId) {
-      if (marked) {
+      if (plain || attemptNo !== undefined) {
+        if (plain && ((current.resumeAttempt?.count ?? 0) + (current.sourceWakeAttempt?.count ?? 0) !== 1 ||
+          native.explicitInputs.some(row => row.stepIndex !== input.stepIndex && row.text === text))) return;
         const turn = readAppCompactTurn(native, input);
         if (!turn.latest || !turn.continuous) return;
-      } else if (!canAttributeAppResumeStopByText(current, native, input, wake)) return;
+      } else if (!canAttributeAppResumeStopByText(current, native, input, stopKind)) return;
     }
     const field = appStopField(stopKind);
     const previous = appCompactStopOutcome(current, native, input, stopKind);
@@ -1186,7 +1199,7 @@ function recordAppCompactStop(payload, env, nowMs) {
       stop.outcome === outcome)) return;
     const records = journal.filter(stop => stop.stepIndex !== input.stepIndex);
     records.push({ stepIndex: input.stepIndex, ...(input.turnId ? { turnId: input.turnId } : {}),
-      ...(marked ? { attemptNo: header.attemptNo } : {}), outcome });
+      ...(attemptNo === undefined ? {} : { attemptNo }), outcome });
     records.sort((a, b) => a.stepIndex - b.stepIndex);
     save({ ...current, [field]: records, updatedAtMs: nowMs });
     // Wake only this ticket. Ordinary journal writes do not wake the worker.
@@ -1580,6 +1593,117 @@ function appDeliveryAttempt(attempt, attemptNo) {
   return attempt?.attempts?.find(row => row.count === attemptNo) ?? (attempt?.count === attemptNo ? attempt : undefined);
 }
 
+export function appDeliveryAttempts(journal) {
+  if (!journal) return [];
+  if (journal.attempts) return journal.attempts;
+  // Older journals kept the first watermark and only the latest outcome.
+  const count = journal.count ?? 1;
+  const watermark = journal.watermark ?? journal.firstWatermark;
+  return Array.from({ length: count }, (_, index) => index === count - 1 ? { ...journal, count, watermark } : {
+    watermark: journal.firstWatermark, through: watermark, sentAtMs: journal.sentAtMs, outcome: 'unknown',
+  });
+}
+
+export function appHistoricalSourceWake(job) {
+  const wake = job.createIntent?.wake;
+  return wake && { count: 1, watermark: wake.sentAfter, firstWatermark: wake.sentAfter, sentAtMs: wake.sentAtMs };
+}
+
+export function appSourceDeliveryEvidence(job, transcript) {
+  const inputs = transcript.explicitInputs.filter(input => input.stepIndex > job.armedAtStepIndex &&
+    (job.armedAtStepIndex >= 0 || input.timestampMs >= job.createdAtMs));
+  const turns = [];
+  const used = new Set();
+  const plain = [];
+  let missing = false;
+  let missingPlain = false;
+  for (const [purpose, journal] of [
+    ['resume', job.resumeAttempt],
+    ['source_model_unavailable', job.sourceWakeAttempt ?? appHistoricalSourceWake(job)],
+  ]) {
+    const count = Math.max(journal?.count ?? 0, job.deliveryIssued?.[purpose] ?? 0);
+    if (!Number.isSafeInteger(count) || count > 3) {
+      missing = missingPlain = true;
+      continue;
+    }
+    const attempts = appDeliveryAttempts(journal);
+    for (let index = 0; index < count; index++) {
+      const record = attempts[index];
+      if (['not_sent', 'rejected'].includes(record?.outcome)) continue;
+      if (!Number.isSafeInteger(record?.watermark)) {
+        missing = true;
+        if (!record || record.plain) missingPlain = true;
+        continue;
+      }
+      if (record.plain) {
+        plain.push({ ...record, purpose });
+        continue;
+      }
+      const text = legacyAppResumeText({ opRef: job.opRef, purpose, attemptNo: record.attemptNo });
+      const matches = inputs.filter(input => !used.has(input.stepIndex) && input.text === text &&
+        input.stepIndex > record.watermark && (record.through === undefined || input.stepIndex <= record.through));
+      const [input] = matches;
+      if (!input || (record.attemptNo !== undefined && matches.length !== 1)) {
+        missing = true;
+        continue;
+      }
+      used.add(input.stepIndex);
+      turns.push({ input, purpose, attemptNo: record.attemptNo });
+    }
+  }
+
+  plain.sort((a, b) => a.watermark - b.watermark || a.sentAtMs - b.sentAtMs || a.count - b.count);
+  let through = plain[0]?.watermark;
+  if (transcript.complete && through !== undefined) {
+    for (const step of transcript.steps) {
+      if (step.stepIndex <= through) continue;
+      if (step.stepIndex !== through + 1) break;
+      through = step.stepIndex;
+    }
+  }
+  const unverified = new Set();
+  const eligible = [];
+  let next = 0;
+  for (const input of inputs) {
+    if (input.text !== appCompactResumeText()) continue;
+    // At the next watermark the row was already visible to the sender. A
+    // missing older receipt can still land later, so overlapping attempts
+    // consume one native row each without claiming an exact attempt number.
+    while (next < plain.length && plain[next].watermark < input.stepIndex) eligible.push(plain[next++]);
+    if (!eligible.length) continue;
+    if (input.stepIndex > through) {
+      unverified.add(input.stepIndex);
+      continue;
+    }
+    if (eligible.length > 1) {
+      for (const attempt of eligible) attempt.ambiguous = true;
+    }
+    const attempt = eligible.shift();
+    turns.push({ input, purpose: attempt.purpose, attemptNo: attempt.ambiguous ? undefined : attempt.count });
+  }
+  const pendingPlain = missingPlain || next < plain.length || eligible.length > 0;
+  return { turns, unverified, missing: missing || pendingPlain, missingPlain: pendingPlain };
+}
+
+export function readAppInheritedSourceDeliveries({ job, transcript, env }) {
+  const steps = new Set();
+  const unverified = new Set();
+  let missingPlain = false;
+  for (const ref of job.routingDependencies ?? []) {
+    if (ref.conversationId !== job.conversationId) continue;
+    const prior = retainedAppJob(ref, env);
+    if (!prior) {
+      missingPlain = true;
+      continue;
+    }
+    const evidence = appSourceDeliveryEvidence(prior, transcript);
+    missingPlain ||= evidence.missingPlain;
+    for (const { input } of evidence.turns) steps.add(input.stepIndex);
+    for (const stepIndex of evidence.unverified) unverified.add(stepIndex);
+  }
+  return { steps, unverified, missingPlain };
+}
+
 export function parseAppHandoverHeader(rawText) {
   const firstLine = appPromptText(rawText).split(/\r?\n/, 1)[0];
   if (!firstLine.startsWith(APP_HANDOVER_HEADER)) return undefined;
@@ -1616,7 +1740,7 @@ export function extractCleanUserRequest(rawText) {
 
 function extractInitialUserGoal(rawText) {
   const body = appPromptText(rawText);
-  if (HANDOVER_PROMPT_HEADER_RE.test(body) || body.startsWith(APP_HANDOVER_HEADER) ||
+  if (body === appCompactResumeText() || HANDOVER_PROMPT_HEADER_RE.test(body) || body.startsWith(APP_HANDOVER_HEADER) ||
     body.startsWith('【压缩开关 · 自动续跑】 ref=')) return '';
   return extractCleanUserRequest(rawText);
 }
@@ -3677,14 +3801,15 @@ export async function getAppCompactConversation({ conversationId, env = process.
   return conversation;
 }
 
-export function appCompactResumeText({ opRef, purpose = 'resume', attemptNo }) {
-  if (!APP_JOB_ID_RE.test(opRef)) throw new TypeError('Invalid App compact operation reference');
-  if (attemptNo !== undefined && !validAppAttemptNo(attemptNo)) throw new TypeError('Invalid App resume attempt');
+export function appCompactResumeText() {
+  return '继续';
+}
+
+function legacyAppResumeText({ opRef, purpose, attemptNo }) {
   const marker = attemptNo === undefined ? '' : `attempt=${attemptNo}。`;
   const prefix = `【压缩开关 · 自动续跑】 ref=${opRef}。${marker}`;
   if (purpose === 'resume') return `${prefix}请按恢复的内容继续当前任务。`;
-  if (purpose === 'source_model_unavailable') return `${prefix}原模型暂时无法新建会话，请在本会话继续当前任务。`;
-  throw new TypeError('Invalid App compact resume purpose');
+  return `${prefix}原模型暂时无法新建会话，请在本会话继续当前任务。`;
 }
 
 async function sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite, targetId = conversationId,
@@ -3708,14 +3833,30 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
       (job.createIntent?.mode === 'empty' && (kind !== 'source_model_unavailable' || job.phase !== 'source_wake')))) {
       return { status: 'execution_conflict' };
     }
-    if (!compact && (job.routingPolicy === 3 || target || attemptNo !== undefined)) {
-      const attempt = target ? job.targetAttempt : kind === 'resume' ? job.resumeAttempt : job.sourceWakeAttempt;
+    const attemptField = target ? 'targetAttempt' : kind === 'resume' ? 'resumeAttempt' : 'sourceWakeAttempt';
+    let sourceAttempt;
+    if (!compact) {
+      const attempt = job[attemptField];
       if (!validAppAttemptNo(attemptNo) || attempt?.count !== attemptNo) return { status: 'attempt_mismatch' };
       if ((job.deliveryIssued?.[kind] ?? 0) >= attemptNo) return { status: 'attempt_already_dispatched' };
+      if (!target) {
+        if (job.routingDependencies?.some(ref => ref.conversationId === conversationId) &&
+          readAppInheritedSourceDeliveries({ job, transcript: readAppCompactTranscript({ conversationId, env }), env }).missingPlain) {
+          return { status: 'execution_conflict' };
+        }
+        const attempts = appDeliveryAttempts(attempt);
+        const record = attempts.at(-1);
+        if (attemptNo > 3 || !Number.isSafeInteger(record?.watermark) || record.count !== attemptNo) {
+          return { status: 'attempt_mismatch' };
+        }
+        const dispatched = { ...record, plain: true, sentAtMs: record.sentAtMs ?? Date.now() };
+        sourceAttempt = { ...attempt, ...dispatched, attempts: [...attempts.slice(0, -1), dispatched] };
+      }
     }
     const dispatch = () => {
       const items = itemsForJob(job);
-      if (attemptNo !== undefined) save({ ...job, deliveryIssued: { ...job.deliveryIssued, [kind]: attemptNo } });
+      if (attemptNo !== undefined) save({ ...job, ...(sourceAttempt && { [attemptField]: sourceAttempt }),
+        deliveryIssued: { ...job.deliveryIssued, [kind]: attemptNo } });
       const value = postAntigravityRpc(LANGUAGE_SERVER_SERVICE, 'SendUserCascadeMessage', {
         cascadeId: targetId, items,
       }, env, true);
@@ -3758,8 +3899,8 @@ export function sendAppCompact({ conversationId, ticket, owner, authorizeWrite, 
 export async function sendAppCompactResume({ conversationId, ticket, owner, authorizeWrite, purpose = 'resume', attemptNo,
   env = process.env }) {
   if (!['resume', 'source_model_unavailable'].includes(purpose)) throw new TypeError('Invalid App compact resume purpose');
-  return sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite, kind: purpose, attemptNo }, job => [
-    { text: appCompactResumeText({ opRef: job.opRef, purpose, attemptNo }) },
+  return sendAppCascadeMessage({ conversationId, ticket, owner, env, authorizeWrite, kind: purpose, attemptNo }, () => [
+    { text: appCompactResumeText() },
   ]);
 }
 

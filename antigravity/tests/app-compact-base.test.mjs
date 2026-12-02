@@ -68,6 +68,20 @@ const checkpoint = (step_index, status = 'DONE') => ({ step_index, type: 'CHECKP
 const nativePrompt = text =>
   `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfixture context\n</ADDITIONAL_METADATA>`;
 
+test('a pure App resume does not become the initial user goal', t => {
+  const env = fixture(t);
+  const conversationId = 'source';
+  const run = rows => {
+    const transcriptPath = writeTranscript(env, conversationId, rows);
+    core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId, transcriptPath,
+      lastUserInput: rows.at(-1).content }, env);
+    return core.loadSessionState(conversationId, env).autoGoal;
+  };
+  const resume = explicit(0, nativePrompt('继续'));
+  assert.equal(run([resume]), undefined);
+  assert.equal(run([resume, explicit(1, nativePrompt('继续完成第 3 项'))]), '继续完成第 3 项');
+});
+
 test('App jobs merge active requests and fence finished tickets without touching legacy cards', async t => {
   const env = fixture(t);
   const pluginRoot = path.join(env.HOME, '.gemini', 'config', 'plugins', 'compact-switch');
@@ -281,8 +295,8 @@ test('a mixed unmarked and marked source journal releases only after both turns 
     ] },
     phase: 'completed', finishedAtMs: Date.now(),
   }) });
-  const legacy = explicit(5, core.appCompactResumeText({ opRef: prior.opRef }));
-  const marked = explicit(7, core.appCompactResumeText({ opRef: prior.opRef, attemptNo: 2 }));
+  const legacy = explicit(5, `【压缩开关 · 自动续跑】 ref=${prior.opRef}。请按恢复的内容继续当前任务。`);
+  const marked = explicit(7, `【压缩开关 · 自动续跑】 ref=${prior.opRef}。attempt=2。请按恢复的内容继续当前任务。`);
   writeTranscript(env, 'source', [marked, terminal(8)]);
   const pinned = issue(env);
   assert.equal(pinned.executionConversationId, 'source');
@@ -393,8 +407,7 @@ test('native transcript exposes indexed steps and exact explicit inputs for the 
   const absent = core.readAppCompactTranscript(options);
   assert.equal(absent.exists, false);
   assert.equal(absent.missing, true);
-  const ref = 'a'.repeat(32);
-  const resume = core.appCompactResumeText({ opRef: ref });
+  const resume = '继续';
   const file = writeTranscript(env, 'source', [
     explicit(1, '首条'),
     { ...terminal(4), model: 'gemini-3.5-flash-lite' },
@@ -679,11 +692,13 @@ test('each dispatched attempt must settle before the same task can leave its cur
       const firstIndex = inbound ? 0 : 5;
       const journal = [];
       for (const count of [1, 2]) {
-        journal.push({ count, attemptNo: count, watermark: firstIndex - 1, outcome: 'unknown' });
+        journal.push({ count, attemptNo: count, watermark: firstIndex - 1, outcome: 'unknown',
+          ...(!inbound && { plain: true }) });
         core.updateAppCompactJob({ ...key, update: () => ({ [field]: { ...journal.at(-1), attempts: journal } }) });
         await assert.rejects(send({ ...key, targetId: destination, attemptNo: count }), { statusCode: 429 });
       }
       assert.deepEqual(deliveries.map(entry => entry.cascadeId), [destination, destination]);
+      if (!inbound) assert.deepEqual(deliveries.map(entry => entry.items), [[{ text: '继续' }], [{ text: '继续' }]]);
       const firstInput = explicit(firstIndex, deliveries[0].items[0].text);
       const tools = { ...terminal(firstIndex + 1), model: 'fixture-model', tool_calls: [{}] };
       writeTranscript(env, destination, [firstInput, tools]);
@@ -796,8 +811,8 @@ test('fixed loopback RPC writes require the current owner and use the verified R
     assert.equal(request.body.cascadeId, 'source');
   }
   assert.deepEqual(requests[0].body.items, [{ item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } }]);
-  assert.deepEqual(requests[1].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, attemptNo: 1 }) }]);
-  assert.deepEqual(requests[2].body.items, [{ text: core.appCompactResumeText({ opRef: job.opRef, purpose: 'source_model_unavailable', attemptNo: 1 }) }]);
+  assert.deepEqual(requests[1].body.items, [{ text: '继续' }]);
+  assert.deepEqual(requests[2].body.items, [{ text: '继续' }]);
   assert.equal(requests[3].url, '/product.v1.ConversationService/GetConversation');
 
   const handover = prepareHandover(env, newer);

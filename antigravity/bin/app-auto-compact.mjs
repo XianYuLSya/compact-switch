@@ -46,25 +46,6 @@ function hostEnvironment(env, installedRoot) {
   }
 }
 
-function attemptsFor(attempt) {
-  if (!attempt) return [];
-  if (attempt.attempts) return attempt.attempts;
-  // Earlier versions kept the first watermark and only the latest outcome.
-  const count = attempt.count ?? 1;
-  const watermark = attempt.watermark ?? attempt.firstWatermark;
-  return Array.from({ length: count }, (_, index) => ({
-    watermark: index === count - 1 ? watermark : attempt.firstWatermark,
-    ...(index < count - 1 && { through: watermark }),
-    sentAtMs: attempt.sentAtMs,
-    outcome: index === count - 1 ? attempt.outcome : 'unknown',
-  }));
-}
-
-function historicalWake(job) {
-  const wake = job.createIntent?.wake;
-  return wake && { count: 1, watermark: wake.sentAfter, firstWatermark: wake.sentAfter, sentAtMs: wake.sentAtMs };
-}
-
 function possibleTarget(job) {
   return (job.executionConversationId && job.executionConversationId !== job.conversationId) ||
     job.newConversationId || core.legacyAppTargetMayHaveTask(job);
@@ -80,46 +61,43 @@ function snapshotSignature(transcript) {
   return createHash('sha256').update(JSON.stringify(transcript.steps)).digest('hex');
 }
 
-function observeSource(job, transcript) {
+function observeSource(job, transcript, env) {
   const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
     (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
   const inputs = steps.filter(step => step.isTurnInput);
   const recognized = new Set();
-  function matchingInputs(attempt, textFor) {
-    return attemptsFor(attempt).flatMap(record => {
-      const text = textFor(record);
-      const matches = inputs.filter(step => !recognized.has(step) && step.text === text &&
-        step.stepIndex > record.watermark && (record.through === undefined || step.stepIndex <= record.through));
-      const [input] = matches;
-      if (!input || (record.attemptNo !== undefined && matches.length !== 1)) return [];
-      recognized.add(input);
-      return [input];
-    });
-  }
-  const compactInputs = matchingInputs(job.compactAttempt, () => '/compact');
+  const compactInputs = core.appDeliveryAttempts(job.compactAttempt).flatMap(record => {
+    const input = inputs.find(step => !recognized.has(step.stepIndex) && step.text === '/compact' &&
+      step.stepIndex > record.watermark && (record.through === undefined || step.stepIndex <= record.through));
+    if (!input) return [];
+    recognized.add(input.stepIndex);
+    return [input];
+  });
   const checkpoint = [...steps].reverse().find(step => step.type === 'CHECKPOINT' &&
     step.status === 'DONE' && step.source === 'SYSTEM' && compactInputs.some(input => input.stepIndex < step.stepIndex));
-  const turns = [
-    [job.resumeAttempt, 'resume'],
-    [job.sourceWakeAttempt ?? historicalWake(job), 'source_model_unavailable'],
-  ].flatMap(([attempt, purpose]) => matchingInputs(attempt, ({ attemptNo }) =>
-    core.appCompactResumeText({ opRef: job.opRef, purpose, attemptNo })).map(input => {
+  const inherited = core.readAppInheritedSourceDeliveries({ job, transcript, env });
+  const delivery = core.appSourceDeliveryEvidence(job, transcript);
+  const nativeCancelled = step => step.type !== 'CHECKPOINT' && (cancelled.test(step.type) || cancelled.test(step.status));
+  const turns = delivery.turns.filter(({ input }) =>
+    !inherited.steps.has(input.stepIndex)).map(({ input, purpose, attemptNo }) => {
+    recognized.add(input.stepIndex);
     const turn = core.readAppCompactTurn(transcript, input);
     const stop = core.appCompactStopOutcome(job, transcript, input, purpose !== 'resume');
     return {
-      purpose, input,
+      purpose, input, attemptNo,
       started: !failed.test(input.status) && turn.steps.some(step =>
         step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' && modelDone.test(step.status)),
-      aborted: stop === 'cancelled' || cancelled.test(input.status),
+      aborted: stop === 'cancelled' || nativeCancelled(input) || turn.steps.some(nativeCancelled),
     };
-  }));
+  });
   const priorSteps = new Set();
   const priorPending = [];
   let priorStarted = false;
   let otherInput;
   for (const input of inputs) {
-    if (recognized.has(input)) continue;
-    if (!inheritedInput(job, input)) {
+    if (recognized.has(input.stepIndex) || delivery.unverified.has(input.stepIndex) ||
+      inherited.unverified.has(input.stepIndex)) continue;
+    if (!inheritedInput(job, input, inherited.steps)) {
       otherInput ??= input;
       continue;
     }
@@ -138,19 +116,25 @@ function observeSource(job, transcript) {
       priorPending.push(input);
     }
   }
-  const aborted = turns.some(turn => turn.aborted) || steps.some(step => step.type !== 'CHECKPOINT' &&
-    !priorSteps.has(step) && (cancelled.test(step.type) || cancelled.test(step.status)));
+  const latest = turns.reduce((last, turn) => !last || turn.input.stepIndex > last.input.stepIndex ? turn : last, undefined);
+  const deliveryWatermark = Math.max(job.resumeAttempt?.watermark ?? -1,
+    job.sourceWakeAttempt?.watermark ?? core.appHistoricalSourceWake(job)?.watermark ?? -1);
+  // A late Stop for an older replay belongs to that turn, including when the
+  // latest send has not yet landed or shares the older send's watermark.
+  const aborted = latest?.input.text === core.appCompactResumeText() ?
+    latest.input.stepIndex > deliveryWatermark && (latest.attemptNo !== undefined || !delivery.missingPlain) && latest.aborted :
+    turns.some(turn => turn.aborted) || steps.some(step => !priorSteps.has(step) && nativeCancelled(step));
   const resume = turns.find(turn => turn.started);
-  return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns };
+  return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns,
+    missingPriorPlain: inherited.missingPlain };
 }
 
-function inheritedInput(job, input) {
+function inheritedInput(job, input, inheritedSteps) {
+  if (inheritedSteps.has(input.stepIndex)) return true;
   if (!input.text || !job.routingDependencies?.length) return false;
   const header = core.parseAppHandoverHeader(input.text);
-  return job.routingDependencies.some(({ conversationId, opRef }) =>
-    header ? header.sourceConversationId === conversationId && header.opRef === opRef :
-      /^[0-9a-f]{32}$/.test(opRef) && ['resume', 'source_model_unavailable'].some(purpose =>
-        [undefined, 1, 2, 3].some(attemptNo => input.text === core.appCompactResumeText({ opRef, purpose, attemptNo }))));
+  return header && job.routingDependencies.some(({ conversationId, opRef }) =>
+    header.sourceConversationId === conversationId && header.opRef === opRef);
 }
 
 function sourceInterruption(observed) {
@@ -161,7 +145,7 @@ function sourceInterruption(observed) {
 
 function coversSource(job, transcript) {
   const watermark = Math.max(job.armedAtStepIndex, job.compactAttempt?.watermark ?? -1,
-    job.resumeAttempt?.watermark ?? -1, job.sourceWakeAttempt?.watermark ?? historicalWake(job)?.watermark ?? -1,
+    job.resumeAttempt?.watermark ?? -1, job.sourceWakeAttempt?.watermark ?? core.appHistoricalSourceWake(job)?.watermark ?? -1,
     job.checkpointStepIndex ?? -1);
   return transcript.complete && transcript.lastStepIndex >= watermark &&
     transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex).length ===
@@ -331,7 +315,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     const runState = conversation.state?.runState;
     if (cancelled.test(runState)) return { status: 'superseded', reason: 'source_cancelled' };
     const transcript = readTranscript({ conversationId, env });
-    const observed = observeSource(job, transcript);
+    const observed = observeSource(job, transcript, env);
     const superseded = sourceInterruption(observed);
     if (superseded) return { status: 'superseded', reason: superseded };
     // A start verifies that attempt. Admission separately accounts for every issued delivery.
@@ -397,15 +381,16 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (selected.status !== 'ok') return wait(key, 'write_unauthorized', { abnormal: true });
       job = selected.job;
     }
-    const previous = job[kind] ?? (kind === 'sourceWakeAttempt' ? historicalWake(job) : undefined);
+    const previous = job[kind] ?? (kind === 'sourceWakeAttempt' ? core.appHistoricalSourceWake(job) : undefined);
     const count = (previous?.count ?? 0) + 1;
     const watermark = fresh.transcript.lastStepIndex;
     const sentAtMs = nowMs();
     const attemptNo = kind === 'compactAttempt' ? undefined : count;
-    const record = { count, ...(attemptNo === undefined ? {} : { attemptNo }), sentAtMs, watermark, outcome: 'unknown' };
+    const record = { count, ...(attemptNo === undefined ? {} : { attemptNo, plain: true }),
+      sentAtMs, watermark, outcome: 'unknown' };
     const journal = {
       ...record, count, firstWatermark: previous?.firstWatermark ?? previous?.watermark ?? watermark,
-      attempts: [...attemptsFor(previous), record],
+      attempts: [...core.appDeliveryAttempts(previous), record],
     };
     if (patch(key, { [kind]: journal, quiet: null, lastCheckedAtMs: sentAtMs }).status !== 'ok') return;
 
@@ -440,11 +425,11 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
 
   function sourceRetry(key, job, kind, source) {
     const wake = kind === 'sourceWakeAttempt';
-    const attempt = job[kind] ?? (wake ? historicalWake(job) : undefined);
+    const attempt = job[kind] ?? (wake ? core.appHistoricalSourceWake(job) : undefined);
     if (!attempt) return send(key, job, kind, source.signature);
     const purpose = wake ? 'source_model_unavailable' : 'resume';
-    const text = core.appCompactResumeText({ opRef: job.opRef, purpose, attemptNo: attempt.attemptNo });
-    const current = source.observed.turns.find(turn => turn.input.stepIndex > (attempt.watermark ?? -1) && turn.input.text === text);
+    const current = source.observed.turns.find(turn =>
+      turn.purpose === purpose && turn.input.stepIndex > (attempt.watermark ?? -1));
     const staticIdle = quietStatus(key, job, source.signature);
     const count = attempt.count ?? 1;
     const sinceSend = nowMs() - (attempt.sentAtMs ?? job.createdAtMs);
@@ -522,7 +507,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (own) {
         const changed = stateChanged(current);
         if (changed) return cancelSource(key, changed);
-        const observed = observeSource(current, readTranscript({ conversationId, env }));
+        const observed = observeSource(current, readTranscript({ conversationId, env }), env);
         const interrupted = sourceInterruption(observed);
         if (interrupted) return cancelSource(key, interrupted);
       } else if (current.owner && core.appCompactOwnerIsCurrent(current.owner, current.claimedAtMs) !== false) {
@@ -575,6 +560,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       abnormal: true, fields: job.priorSourceQuiet && { priorSourceQuiet: null },
     });
     const { transcript, observed, signature } = source;
+    if (observed.missingPriorPlain) return wait(key, 'waiting_for_resume_input', { abnormal: true });
     if (observed.priorPending.length &&
         !quietStatus(key, job, snapshotSignature({ steps: observed.priorPending }), 'priorSourceQuiet')) {
       return wait(key, 'waiting_for_new_turn');
@@ -614,7 +600,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (job.phase === 'handover') {
       // A legacy journal may already have sent work before recording a route.
       if ((job.executionConversationId === conversationId || job.resumeAttempt) && !possibleTarget(job)) {
-        const phase = job.sourceWakeAttempt || historicalWake(job) ? 'source_wake' : 'resume';
+        const phase = job.sourceWakeAttempt || core.appHistoricalSourceWake(job) ? 'source_wake' : 'resume';
         if (advance(key, phase).status === 'ok') return 0;
         return;
       }
