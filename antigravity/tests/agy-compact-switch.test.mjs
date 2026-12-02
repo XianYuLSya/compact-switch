@@ -2400,15 +2400,13 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
   }
 });
 
-test('root README describes unattended Antigravity and explicit handover separately from Codex', () => {
+test('root README stays concise as the single README and documents unified install, tools, and tests', () => {
   const readme = fs.readFileSync(path.join(ROOT, '..', 'README.md'), 'utf8');
-  const lines = readme.split(/\r?\n/);
-  const antigravity = lines.find(line => line.includes('**Antigravity App**'));
-  const codex = lines.find(line => line.includes('**Codex App**'));
-  assert.ok(lines.includes('node --test "antigravity/tests/*.test.mjs"'));
-  assert.match(antigravity, /已排队.*结束本轮.*暂不可用.*继续工作.*稍后再调.*PreInvocation.*mode: "handover"/);
-  assert.match(antigravity, /后续重试只在同一会话进行.*compact_switch_status/);
-  assert.match(codex, /结束本轮回复.*单次票据.*自动代发 `\/compact`/);
+  assert.equal(fs.existsSync(path.join(ROOT, 'README.md')), false);
+  assert.match(readme, /Antigravity \/ Codex \/ Claude Code 通用/);
+  assert.match(readme, /旧上下文无助后续时，存目标与进展并压缩/);
+  assert.match(readme, /node compact-switch\/antigravity\/install\.mjs/);
+  assert.match(readme, /node --test "antigravity\/tests\/\*\.test\.mjs"/);
 });
 
 test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token reading (no cached double-count), restore:true, and COMPACT_SWITCH_MANAGED_CLI guard', async () => {
