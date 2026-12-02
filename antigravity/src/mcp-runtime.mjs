@@ -222,7 +222,7 @@ const cardResource = {
 const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
-    description: '保存或取回目标与进展',
+    description: '保存或取回目标与后续所需信息',
     inputSchema: {
       type: 'object',
       properties: {
@@ -232,7 +232,7 @@ const MODEL_TOOLS = [
         },
         keep: {
           type: 'string',
-          description: '要原样保留的进展',
+          description: '后续要用的关键信息',
         },
         restore: {
           type: 'boolean',
@@ -243,13 +243,13 @@ const MODEL_TOOLS = [
   },
   {
     name: 'compact_switch_compact',
-    description: '保存进展并排队压缩',
+    description: '保存后续所需信息并排队压缩',
     inputSchema: {
       type: 'object',
       properties: {
         keep: {
           type: 'string',
-          description: '原样进展，省略用已存进展',
+          description: '后续要用的关键信息，省略用已存',
         },
         goal: {
           type: 'string',
@@ -320,7 +320,6 @@ export function createMcpRuntime(core, {
     resolveSessionRole,
     safeReadTextFile,
     saveSessionState,
-    staleKeepWarning,
     writeJsonAtomically,
   } = core;
   const defaultHost = detectHost({ argv, env });
@@ -706,9 +705,7 @@ export function createMcpRuntime(core, {
           ? '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）'
           : '开启';
 
-    const stale = host === 'codex' ? '' : staleKeepWarning(state, current, env);
     const lines = [
-      ...(stale ? [stale] : []),
       `压缩开关（${hostTitle} v${PLUGIN_VERSION}）｜会话：${convId}${transcript.model ? `｜模型：${transcript.model}` : ''}`,
       `- 当前上下文用量：${ctxStr}`,
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
@@ -773,15 +770,15 @@ export function createMcpRuntime(core, {
       if (changed || writesKeep) saveSessionState(convId, state, env, host);
       const writesState = typeof args.goal === 'string' || writesKeep || typeof args.role === 'string' ||
         typeof args.board === 'string' || typeof args.paused === 'boolean';
-      const warning = host === 'codex' ? highContextWarning(transcript.latestContextTokens) : '';
-      const reply = text => ({ content: [{ type: 'text', text: [warning, text].filter(Boolean).join('\n\n') }] });
-      if (writesState && args.restore !== true && args.diagnose !== true) {
-        return reply(saved);
-      }
       const resident = buildResidentPayload(state, env, {
         restore: args.restore === true,
         transcript,
       });
+      const warning = highContextWarning(resident.currentContextTokens, host);
+      const reply = text => ({ content: [{ type: 'text', text: [warning, text].filter(Boolean).join('\n\n') }] });
+      if (writesState && args.restore !== true && args.diagnose !== true) {
+        return reply(saved);
+      }
       if (args.restore === true) return reply(resident.text);
       if (args.diagnose !== true) return reply(resident.text || unsaved);
       const status = formatStatusReport(host, convId, state, transcript, resident) +

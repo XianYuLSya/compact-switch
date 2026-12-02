@@ -16,9 +16,9 @@ export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
 export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
-const HIGH_CONTEXT_TOKENS = 312000;
-const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
-export const STALE_KEEP_MAX_AGE_MS = 3600000;
+const HIGH_CONTEXT_TOKENS = { antigravity: 180_000, codex: 180_000, claude: 140_000 };
+const HIGH_CONTEXT_WARNING_INTERVAL = 60_000;
+const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
 export const DEFAULT_TICKET_TTL_MS = 120000;
 export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
 export const APP_COMPACT_SIDECAR_ID = 'app-auto-compact';
@@ -1509,13 +1509,27 @@ export function saveSessionState(conversationId, state, env = process.env, host 
   return commitSessionState(conversationId, state, env, host, nowMs, mergeSessionChanges);
 }
 
-export function updateClaudeSessionState(id, env, update) {
+function isReadOnlyStateError(error) {
+  return ['EACCES', 'EPERM', 'EROFS', 'ERR_ACCESS_DENIED'].includes(error?.code);
+}
+
+export function updateClaudeSessionState(id, env, update, { allowReadOnly = false } = {}) {
   if (!isClaudeSessionId(id)) return;
   let output;
-  commitSessionState(id, {}, env, 'claude', Date.now(), state => {
+  const apply = state => {
     output = update(state);
     return output === undefined ? null : state;
-  });
+  };
+  let applied = false;
+  try {
+    commitSessionState(id, {}, env, 'claude', Date.now(), state => {
+      applied = true;
+      return apply(state);
+    });
+  } catch (error) {
+    if (!allowReadOnly || !isReadOnlyStateError(error)) throw error;
+    if (!applied) apply(readRawSessionState(id, env, 'claude', false));
+  }
   return output;
 }
 
@@ -2183,17 +2197,21 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-export function highContextWarning(contextTokens) {
-  return contextTokens > HIGH_CONTEXT_TOKENS ? HIGH_CONTEXT_NOTICE : '';
+export function highContextWarning(contextTokens, host = 'antigravity') {
+  return contextTokens > HIGH_CONTEXT_TOKENS[host] ? HIGH_CONTEXT_NOTICE : '';
 }
 
-export function staleKeepWarning(state, contextTokens, env = process.env, nowMs = Date.now()) {
-  const maxAge = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_MAX_AGE_MS, STALE_KEEP_MAX_AGE_MS);
-  const updatedAt = Date.parse(state.keepUpdatedAt);
-  if (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge) {
-    return '';
-  }
-  return highContextWarning(contextTokens);
+function nextHighWaterWarningTokens(state, contextTokens, host) {
+  if (contextTokens <= HIGH_CONTEXT_TOKENS[host]) return 0;
+  const warned = state.highWaterWarnedTokens || 0;
+  return !warned || contextTokens - warned >= HIGH_CONTEXT_WARNING_INTERVAL ? contextTokens : warned;
+}
+
+export function updateHighWaterWarning(state, contextTokens, host) {
+  const next = nextHighWaterWarningTokens(state, contextTokens, host);
+  if (next === (state.highWaterWarnedTokens || 0)) return '';
+  state.highWaterWarnedTokens = next;
+  return next ? HIGH_CONTEXT_NOTICE : '';
 }
 
 export function resolveCodexHome(env = process.env) {
@@ -3455,7 +3473,7 @@ export function consumePendingCompactTicket({
   *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
   *   4) Transcript line-count shrinkage
   *   5) Explicit `armImmediateInject` flag
-  * - Prepends a high-water warning above 312,000 current context tokens.
+  * - Warns on crossing the high-water threshold and after each further 60,000 tokens.
   */
 export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
   const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
@@ -3544,7 +3562,11 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   // Never advance compaction watermarks or consume `pendingContinuePrompt` outside PreInvocation, otherwise
   // SessionStart on `agy --conversation` resume or App reload steals the one-shot post-CHECKPOINT recovery!
   if (rawHookEvent && !/^pre[_-]?invocation$/i.test(rawHookEvent)) {
-    if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
+    try {
+      if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
+    } catch (error) {
+      if (!isReadOnlyStateError(error)) throw error;
+    }
     return {};
   }
 
@@ -3662,9 +3684,9 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   }
 
   const freshTelemetry = isFreshRecoveryStep(modelStep) && !transcript.compactionRunning;
+  const actualCompaction = compactionReason && compactionReason !== 'explicit-inject-armed';
   let resident;
   if (compactionReason) {
-    const actualCompaction = compactionReason !== 'explicit-inject-armed';
     if (actualCompaction) {
       const explicitCheckpoint = compactionReason.startsWith('transcript-compact-step-');
       const summaryOnly = compactionReason === 'hook-compaction-summary';
@@ -3713,11 +3735,31 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     dirty = true;
   }
 
-  if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
-
-  const warning = canRecover && (resident || freshTelemetry)
-    ? highContextWarning(resident?.currentContextTokens ?? transcript.latestContextTokens)
-    : '';
+  const host = 'antigravity';
+  const current = resident?.currentContextTokens ?? transcript.latestContextTokens;
+  const checkWarning = actualCompaction || current <= HIGH_CONTEXT_TOKENS[host] ||
+    (canRecover && (resident || freshTelemetry));
+  const warningTokens = actualCompaction ? 0 : current;
+  let warning = '';
+  let checked = false;
+  const updateWarning = target => {
+    warning = updateHighWaterWarning(target, warningTokens, host);
+    checked = true;
+  };
+  try {
+    if (checkWarning && nextHighWaterWarningTokens(state, warningTokens, host) !== (state.highWaterWarnedTokens || 0)) {
+      commitSessionState(conversationId, state, env, host, nowMs, (base, pending, baseline) => {
+        const merged = mergeSessionChanges(base, pending, baseline, conversationId, env, host);
+        updateWarning(merged);
+        return dirty || warning || merged.highWaterWarnedTokens !== base.highWaterWarnedTokens ? merged : null;
+      });
+    } else if (dirty) {
+      saveSessionState(conversationId, state, env, host, nowMs);
+    }
+  } catch (error) {
+    if (!isReadOnlyStateError(error)) throw error;
+    if (checkWarning && !checked) updateWarning(state);
+  }
   const text = [warning, resident?.text].filter(Boolean).join('\n\n');
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }

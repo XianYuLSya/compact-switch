@@ -14,7 +14,7 @@ export const CUT_NOTE = '（以下截断，原文见文件）'
  */
 export const HINT =
   `压缩开关：先用 ToolSearch 载入 ${TOOL_STATUS} 或 ${TOOL_COMPACT}，` +
-  '旧上下文无助后续时，存目标与进展并压缩。'
+  '旧记录无用时，只存目标与后续所需并压缩。'
 
 /** 单项常驻内容读取情况。 */
 export type ResidentPart = {

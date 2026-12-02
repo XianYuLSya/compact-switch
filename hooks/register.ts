@@ -22,7 +22,6 @@ import {
 
 const PENDING = { plugin: 'compact-switch', key: 'pending' } as const
 const LAST = { plugin: 'compact-switch', key: 'last' } as const
-const LAST_KEEP = { plugin: 'compact-switch', key: 'last-keep-at' } as const
 const ERROR = { plugin: 'compact-switch', key: 'error' } as const
 
 const SECTION_ID = 'compact-switch:resident'
@@ -40,9 +39,8 @@ export const INSTRUCTIONS_LEAD =
 const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用不算数，没有读写任何状态。'
 /** 代发 /compact 前等一下：不在工具钩子里直接调（那里会被拒），交给定时器。 */
 const SEND_DELAY_MS = 500
-const HIGH_CONTEXT_TOKENS = 312_000
-const STALE_KEEP_MAX_AGE_MS = 3_600_000
-const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
+const HIGH_CONTEXT_TOKENS = 140_000
+const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
 const QUEUED = '已排队压缩，请结束本轮'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const SAVED = '已保存'
@@ -311,7 +309,7 @@ const COMPACT_SCHEMA = {
   properties: {
     keep: {
       type: 'string',
-      description: '原样进展，省略用已存进展',
+      description: '后续要用的关键信息，省略用已存',
     },
     goal: {
       type: 'string',
@@ -329,7 +327,7 @@ const STATUS_SCHEMA = {
     },
     keep: {
       type: 'string',
-      description: '要原样保留的进展',
+      description: '后续要用的关键信息',
     },
     restore: {
       type: 'boolean',
@@ -349,12 +347,12 @@ export const register: Register = on => {
     loadedVersion = pluginVersion($)
     await $.tool.register({
       name: 'compact',
-      description: '保存进展并排队压缩',
+      description: '保存后续所需信息并排队压缩',
       inputSchema: COMPACT_SCHEMA,
     })
     await $.tool.register({
       name: 'status',
-      description: '查询用量，保存或恢复进展',
+      description: '保存或取回目标与后续所需信息',
       inputSchema: STATUS_SCHEMA,
     })
     await $.command.register({
@@ -380,11 +378,8 @@ export const register: Register = on => {
     const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
     const remembered = await remember($, { ...e, keep })
     if ('problem' in remembered) return { deny: remembered.problem }
+    if (mode !== 'compact') return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
     const now = await $.clock.now()
-    if (mode !== 'compact') {
-      await $.state.set(LAST_KEEP, now)
-      return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
-    }
 
     // 有没压完的要求（waiting、sent）：编号不变，只带版本把原话换成新的，不再排定时器、
     // 不代发第二条；compacting 的不记。没有就新建。版本冲突重读一次再按阶段处理。
@@ -416,7 +411,6 @@ export const register: Register = on => {
       return { result: UNAVAILABLE }
     }
     try {
-      await $.state.set(LAST_KEEP, now)
       await $.state.set(ERROR, null)
       if (createdId !== undefined) scheduleSend($, createdId)
       return { result: QUEUED }
@@ -437,14 +431,15 @@ export const register: Register = on => {
     if ('problem' in remembered) return { deny: remembered.problem }
     const saved = remembered.saved
     const now = await $.clock.now()
-    if (typeof e.keep === 'string') await $.state.set(LAST_KEEP, now)
-    if (e.restore === true) {
+    if (e.restore === true || typeof e.goal === 'string' || typeof e.keep === 'string') {
+      const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+      const warning = (usage?.context.tokens ?? 0) > HIGH_CONTEXT_TOKENS ? HIGH_CONTEXT_NOTICE : ''
+      if (e.restore !== true) return { result: [warning, SAVED].filter(Boolean).join('\n\n') }
       const pending = (await $.state.get(PENDING)).value
       const keep = saved.keep ?? (isKnown(pending) ? pending.keep : '')
       const resident = await buildResident($, saved, now, { restore: true })
-      return { result: [resident.text, keep && `${KEEP_MARK}\n${keep}`].filter(Boolean).join('\n\n') }
+      return { result: [warning, resident.text, keep && `${KEEP_MARK}\n${keep}`].filter(Boolean).join('\n\n') }
     }
-    if (typeof e.goal === 'string' || typeof e.keep === 'string') return { result: SAVED }
     const lines: string[] = [await usageLine($)]
 
     // summary 是本地估算，不调计数接口
@@ -481,14 +476,7 @@ export const register: Register = on => {
     lines.push(`暂停：${saved.paused ? '是（/compact-switch on 恢复）' : '否'}`)
 
     const last = (await $.state.get(LAST)).value
-    if ((contextTokens ?? 0) > HIGH_CONTEXT_TOKENS) {
-      const lastKeepAt = (await $.state.get(LAST_KEEP)).value
-      const pendingAt = isKnown(pending) ? pending.at : undefined
-      const keepAt = Math.max(lastKeepAt ?? (last?.isOurs ? last.at : -Infinity), pendingAt ?? -Infinity)
-      if (now - keepAt >= STALE_KEEP_MAX_AGE_MS) {
-        lines.unshift(HIGH_CONTEXT_NOTICE)
-      }
-    }
+    if ((contextTokens ?? 0) > HIGH_CONTEXT_TOKENS) lines.unshift(HIGH_CONTEXT_NOTICE)
     if (last) {
       const from = { manual: '/compact', auto: '系统自动', plugin: '插件' }[last.trigger] ?? last.trigger
       const fmt = (n: number | null) => (n === null ? '未知' : n.toLocaleString('en-US'))

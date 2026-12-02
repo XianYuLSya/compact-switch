@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  buildResidentPayload, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
+  buildResidentPayload, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
   resolveClaudeTranscriptPath, resolveHomeDir, sameClaudePath, startClaudeTurn, updateClaudeSessionState,
+  updateHighWaterWarning,
 } from '../src/core.mjs';
 
 export function runClaudeHook(payload, env = process.env) {
@@ -60,8 +61,13 @@ export function runClaudeHook(payload, env = process.env) {
     const clean = deliveryMatches && stage === 'clean' && event === 'UserPromptSubmit';
     const recovered = boundary && boundary !== state.lastClaudeRecoveryBoundary &&
       (event === 'UserPromptSubmit' || payload.source === 'compact');
-    const warning = event === 'UserPromptSubmit' && !state.paused && !/^\s*\/compact\b/.test(payload.prompt)
-      ? highContextWarning(transcript.latestContextTokens)
+    const promptSubmit = event === 'UserPromptSubmit';
+    if (boundary && boundary !== state.lastClaudeHighWaterBoundary) {
+      state.lastClaudeHighWaterBoundary = boundary;
+      updateHighWaterWarning(state, 0, 'claude');
+    }
+    const warning = promptSubmit && !state.paused && !/^\s*\/compact\b/i.test(payload.prompt)
+      ? updateHighWaterWarning(state, transcript.latestContextTokens, 'claude')
       : '';
     let text;
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
@@ -79,7 +85,7 @@ export function runClaudeHook(payload, env = process.env) {
     }
     const additionalContext = [warning, text].filter(Boolean).join('\n\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
-  }) ?? {};
+  }, { allowReadOnly: event === 'UserPromptSubmit' || event === 'SessionStart' || event === 'PreCompact' }) ?? {};
 }
 
 if (process.argv[1] && sameClaudePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) {

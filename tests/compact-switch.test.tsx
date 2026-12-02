@@ -17,7 +17,7 @@ const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
 const QUEUED = '已排队压缩，请结束本轮'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
-const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
+const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
@@ -75,7 +75,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     queue: [],
     isCommandRefused: false,
     breakdowns: [],
-    contextTokens: 312000,
+    contextTokens: 140_000,
     compactRuns: 0,
     compactMode: 'ok',
     isFinalClearBroken: false,
@@ -383,18 +383,27 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
 
 test('Claude 只公布精简参数，status 原样保存和恢复，换新不可用时不发命令', async ($, on) => {
   const { world, clock } = setup(on, FILES)
-  world.contextTokens = 278144
   await start($)
-  const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => {
-    expect([...description.trim()].length <= 20).toBe(true)
-    for (const field of Object.values(inputSchema.properties)) {
-      expect([...field.description.trim()].length <= 20).toBe(true)
-    }
-    return [name, Object.fromEntries(Object.entries(inputSchema.properties).map(([name, field]) => [name, field.type]))]
-  }))
+  const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => [
+    name, { description, properties: inputSchema.properties },
+  ]))
+  const goalSchema = { type: 'string', description: '总目标，空串清除' }
   expect(published).toEqual({
-    compact: { keep: 'string', goal: 'string' },
-    status: { goal: 'string', keep: 'string', restore: 'boolean' },
+    compact: {
+      description: '保存后续所需信息并排队压缩',
+      properties: {
+        keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
+        goal: goalSchema,
+      },
+    },
+    status: {
+      description: '保存或取回目标与后续所需信息',
+      properties: {
+        goal: goalSchema,
+        keep: { type: 'string', description: '后续要用的关键信息' },
+        restore: { type: 'boolean', description: '取回已保存内容' },
+      },
+    },
   })
 
   const goal = '  原样目标 😀\r\n\t第二行  '
@@ -406,7 +415,7 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
   expect(recovered).toContain('审查卡原文')
   expect(recovered).toContain('现在在定什么')
   expect(/\d[\d,]* tokens|keep \d+ 字/.test(recovered)).toBe(false)
-  expect(await status($)).toContain('278,144 / 1,000,000 tokens')
+  expect(await status($)).toContain('140,000 / 1,000,000 tokens')
   expect(textOf(await $.tool.call({ tool: COMPACT, keep, handover: true }))).toBe(UNAVAILABLE)
   await clock.advance(1000)
   expect(world.commands).toEqual([])
@@ -647,25 +656,30 @@ test('status 报会话 id、加载时的插件版本和实际加载的安装目�
   expect(world.breakdowns).not.toContain('full')
 })
 
-test('高水位 status 在没有待压留言且记录满一小时时提醒刷新 keep', async ($, on) => {
+test('status 和 restore 在 140k 上方按当前用量提醒，包括写入 keep、等待和压缩后', async ($, on) => {
   const { clock, world } = setup(on, FILES)
   await start($)
-  world.contextTokens = 312000
+  world.contextTokens = 140_000
   expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
-  world.contextTokens = 312001
+  world.contextTokens = 140_001
   expect((await status($)).split('\n')[0]).toBe(HIGH_CONTEXT_NOTICE)
+  expect(await status($, { keep: '原话' })).toBe(`${HIGH_CONTEXT_NOTICE}\n\n已保存`)
+  expect(await status($, { restore: true })).toBe(`${HIGH_CONTEXT_NOTICE}\n\n${MARK}\n原话`)
   await $.tool.call({ tool: COMPACT, keep: '原话' })
-  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
+  const pending = await status($)
+  expect(pending.split('\n')[0]).toBe(HIGH_CONTEXT_NOTICE)
+  expect(pending).toContain('待压的要求：有')
   await clock.advance(500)
   await runQueued($, world, clock)
+  expect((await status($)).split('\n')[0]).toBe(HIGH_CONTEXT_NOTICE)
+  world.contextTokens = 40_000
   expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
-  await clock.advance(3_600_000)
-  expect((await status($)).split('\n')).toContain(HIGH_CONTEXT_NOTICE)
+  expect(await status($, { restore: true })).toBe(`${MARK}\n原话`)
 })
 
 test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) => {
   const { world } = setup(on, FILES)
-  world.contextTokens = 312001
+  world.contextTokens = 140_001
   await start($)
   await runCompact($, undefined)
   const text = await status($)
@@ -673,33 +687,20 @@ test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) 
   expect(text.split('\n')).toContain(HIGH_CONTEXT_NOTICE)
 })
 
-test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
-  const { clock, world } = setup(on, FILES)
-  world.contextTokens = 312001
-  await start($)
-  await $.tool.call({ tool: COMPACT, keep: '本轮还在运行' })
-  await clock.advance(3_599_999)
-  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
-  await clock.advance(1)
-  const stale = await status($)
-  expect(stale).toContain('待压的要求：有')
-  expect(stale.split('\n')).toContain(HIGH_CONTEXT_NOTICE)
-  await runQueued($, world, clock)
-})
-
-test('prompt.compose 超过 312k 时在会话段首节警示，写入 keep 后持续到用量下降', async ($, on) => {
+test('prompt.compose 超过 140k 时按当前用量在会话段首节警示', async ($, on) => {
   const { world } = setup(on, FILES)
   await start($)
   const sections = async () => (await $.prompt.compose(compose)).sections
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:hint'])
-  world.contextTokens = 312001
+  world.contextTokens = 140_001
+  expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
   expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '刚写入的进展', goal: '当前目标' }))).toBe(QUEUED)
   const pending = await sections()
   expect(pending[0]?.id).toBe('intro')
   expect(pending[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
   expect(pending[2]?.text).toContain('当前目标')
-  world.contextTokens = 312000
+  world.contextTokens = 140_000
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:resident'])
 })
 
@@ -816,7 +817,7 @@ test('独立设置 goal 或独立设置 board（均不设 role）也能组装常
   expect(hint?.scope).toBe('session')
   const line = hint?.text ?? ''
   expect(line).toContain('ToolSearch 载入 mcp__compact-switch__status')
-  expect(line).toContain('旧上下文无助后续时，存目标与进展并压缩')
+  expect(line).toContain('旧记录无用时，只存目标与后续所需并压缩')
   expect(/\b(?:board|role)\b/.test(line)).toBe(false)
   expect(line.includes('\n')).toBe(false)
   expect([...line].length).toBeLessThan(160)

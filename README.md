@@ -1,20 +1,22 @@
 # compact-switch（压缩开关）
 
-让 Agent 自己存下目标与进展、一键压缩上下文并原样恢复接着干的极简小工具（Antigravity / Codex / Claude Code 通用）。
+让 Agent 保存目标与后续所需信息、一键压缩上下文并原样恢复的工具（Antigravity / Codex / Claude Code 通用）。
 
 ## 解决什么问题
 
 任务推进中，前期排查、试错和讨论的过程一旦走完，留着只会白占上下文、干扰后续判断；但直接 `/compact` 又容易把总目标、关键红线和下一步安排压丢。
 
-`compact-switch` 把多端差异与故障兜底全部收进后台代码，对外只给 Agent 露 **不超过 20 字的说明** 和 **两个极简工具**——Agent 判断旧过程对后续没帮助时，自己存下目标与进展调一次压缩、结束本轮，后台即自动完成 `/compact` 并将原话一字不改带回下一轮接着干，全程无需人工盯守，也不刷任何 Token 统计废话。
+`compact-switch` 提供 **不超过 20 字的技能说明** 和 **两个工具**。手头步骤做完且旧记录已无用时，Agent 保存目标与后续所需信息，调用压缩并结束本轮。后台完成 `/compact` 后，下一轮会收到保存的原文。
 
 ## Agent 看到的全部内容
 
 | 入口 | Agent 看到的内容 | 调用返回 |
 | --- | --- | --- |
-| `SKILL.md` | `旧上下文无助后续时，存目标与进展并压缩` | — |
-| `compact_switch_status({ goal?, keep?, restore? })` | `保存或取回目标与进展` | `已保存` / 原样内容 |
-| `compact_switch_compact({ keep?, goal? })` | `保存进展并排队压缩` | `已排队压缩，请结束本轮` |
+| `SKILL.md` | `旧记录无用时，只存目标与后续所需并压缩` | — |
+| `compact_switch_status({ goal?, keep?, restore? })` | `保存或取回目标与后续所需信息` | `已保存` / 原样内容 |
+| `compact_switch_compact({ keep?, goal? })` | `保存后续所需信息并排队压缩` | `已排队压缩，请结束本轮` |
+
+Antigravity 和 Codex 的提醒阈值为 180,000 Token，Claude Code 为 140,000 Token。Antigravity `PreInvocation` 和 Claude Code `UserPromptSubmit` 首次过线提醒一次，水位较上次提醒每增加 60,000 Token 再提醒一次。回到阈值或完成压缩后，下一次过线重新提醒。状态查询和 Claude 会话提示按当前用量判断。
 
 ## 安装
 

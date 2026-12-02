@@ -17,7 +17,7 @@ import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
 const keep = '  原样\r\n下一步 🧪\n ';
 const goal = ' 原始目标\n逐字保留 ';
-const highContextNotice = '【高水位阻断警示】当前上下文已超 312k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
+const highContextNotice = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -237,20 +237,61 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.base, env, pid: 101 }), undefined);
 });
 
-test('Claude UserPromptSubmit warns above 312k and clears the warning on a native compact boundary', t => {
-  const { hook, append } = session(sandbox(t));
+test('Claude UserPromptSubmit warns above 140k and on a further 60k, then resets on native compaction', async t => {
+  const box = sandbox(t);
+  const { hook, append, load, id } = session(box);
+  const runtime = createMcpRuntime(core, {
+    argv: ['--host', 'claude'], cwd: box.cwd, env: { ...box.env, CLAUDE_CODE_SESSION_ID: id },
+  });
+  const status = async args => (await runtime.handleToolCall('compact_switch_status', args)).content[0].text;
   const usage = input_tokens => append({ type: 'assistant', message: { usage: { input_tokens } } });
   const submit = (prompt = '继续') => hook('UserPromptSubmit', { prompt });
-  usage(312000);
-  assert.deepEqual(submit(), {});
-  usage(312001);
-  assert.deepEqual(submit(), { hookSpecificOutput: {
+  const warning = { hookSpecificOutput: {
     hookEventName: 'UserPromptSubmit', additionalContext: highContextNotice,
-  } });
-  assert.deepEqual(submit('/compact'), {});
-  append({ type: 'system', subtype: 'compact_boundary' });
-  assert.equal(submit().hookSpecificOutput.additionalContext, `${core.GOAL_MARK}\nseed`);
+  } };
+  usage(140000);
   assert.deepEqual(submit(), {});
+  assert.equal(await status(), '未保存');
+  usage(140001);
+  assert.deepEqual(submit(), warning);
+  assert.equal(load().highWaterWarnedTokens, 140001);
+  assert.deepEqual(submit(), {});
+  usage(200000);
+  assert.deepEqual(submit(), {});
+  assert.equal((await status()).split('\n')[0], highContextNotice);
+  assert.equal((await status({ diagnose: true })).split('\n')[0], highContextNotice);
+  usage(200001);
+  assert.deepEqual(submit(), warning);
+  assert.deepEqual(submit(), {});
+  usage(140000);
+  assert.deepEqual(submit(), {});
+  assert.equal(load().highWaterWarnedTokens, 0);
+  usage(140001);
+  assert.deepEqual(submit(), warning);
+  assert.deepEqual(submit('/compact'), {});
+  hook('PreCompact', { trigger: 'auto' });
+  usage(140003);
+  assert.deepEqual(submit(), {});
+  assert.equal(load().highWaterWarnedTokens, 140001);
+  append({ type: 'system', subtype: 'compact_boundary' });
+  usage(140004);
+  assert.equal(submit().hookSpecificOutput.additionalContext, `${highContextNotice}\n\n${core.GOAL_MARK}\nseed`);
+  assert.equal(load().highWaterWarnedTokens, 140004);
+  assert.deepEqual(submit(), {});
+});
+
+test('Claude UserPromptSubmit can emit the first warning when its state cannot be written', t => {
+  const box = sandbox(t);
+  const { hook, append, id, load } = session(box);
+  const statePath = core.sessionFilePath(id, box.env, 'claude');
+  const mkdir = fs.mkdirSync;
+  t.mock.method(fs, 'mkdirSync', (dir, options) => {
+    if (dir === path.dirname(statePath)) throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+    return mkdir(dir, options);
+  });
+  append({ type: 'assistant', message: { usage: { input_tokens: 140001 } } });
+  assert.equal(hook('UserPromptSubmit', { prompt: '继续' }).hookSpecificOutput.additionalContext, highContextNotice);
+  assert.equal(load().highWaterWarnedTokens, undefined);
 });
 
 test('installed Claude MCP replies to empty compact with saved progress and refuses a closed session', async t => {
