@@ -140,6 +140,7 @@ const appReasonLabel = {
   waiting_for_transcript: '正在等待会话记录',
   waiting_for_final_response: '正在等待本轮最终回复',
   waiting_for_checkpoint: '正在查证本次压缩检查点',
+  waiting_background_wakeup: '已压缩，等待后台任务唤醒',
   waiting_for_resume_input: '正在查证续跑消息',
   waiting_for_new_turn: '续跑消息已落盘，正在查证新一轮',
   resume_delivery_unconfirmed: '正在核对续跑投递结果',
@@ -505,7 +506,8 @@ export function createMcpRuntime(core, {
       source_wake: '等待原会话继续',
     }[job?.phase];
     const statuses = [...new Set([job?.reason, access.reason])].filter(Boolean)
-      .map(code => appReasonLabel[code] ?? '宿主结果尚未确认');
+      .map(code => code === 'awaiting_background_wakeup' && job.outcome === code
+        ? '压缩后已由后台任务唤醒' : appReasonLabel[code] ?? '宿主结果尚未确认');
     const target = job?.newConversationId || (job?.executionConversationId !== conversationId ? job?.executionConversationId : undefined) ||
       (job?.routingPolicy !== 3 ? job?.verifiedLegacyTargetId || job?.createIntent?.responseId : undefined);
     const attempts = job && [

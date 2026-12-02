@@ -23,6 +23,7 @@ const continuePrompt = '  继续\n  检查 😀  ';
 const goal = '  总目标  ';
 const timing = {
   pollMs: 8, resumeCheckMs: 8, quietMs: 55, observationGapMs: 100, retryMs: [110, 180],
+  backgroundWakeGraceMs: 50,
   phaseDeadlineMs: 4000, anomalyBudgetMs: 1100, receiptDeadlineMs: 2500, pickupDeadlineMs: 1000,
 };
 const rpc = (statusCode) => Object.assign(new Error('fake RPC failure'), { statusCode });
@@ -501,6 +502,14 @@ test('external wake requires a fresh inbound turn with a successful planner resp
 
 const waitTask = `${owned}/task-785`;
 const taskLog = f => path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'tasks', 'task-785.log');
+const restartText = 'All your background tasks have been stopped due to server restart';
+const restartNotice = { source: 'SYSTEM', type: 'EPHEMERAL_MESSAGE', status: 'DONE', content: restartText };
+
+function finishBackgroundWait(f) {
+  f.add(owned, { source: 'SYSTEM', type: 'EPHEMERAL_MESSAGE', status: 'DONE',
+    content: `Task id "${waitTask}" finished` });
+  f.model(owned);
+}
 
 function writeTaskLog(f) {
   const log = taskLog(f);
@@ -519,12 +528,209 @@ function startBackgroundWait(f, { name = 'run_command', daemon = false, interlea
   f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'other' });
 }
 
+function nativeTaskCall(f, name, args) {
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+    tool_calls: [{ function: { name, arguments: JSON.stringify(JSON.stringify(args)) } }] });
+}
+
+function nativeTaskResult(f, content, status = 'DONE') {
+  f.add(owned, { source: 'MODEL', type: 'GENERIC', status, content });
+}
+
+function nativeTaskStart(f, taskId, name = 'run_command', args = { CommandLine: 'futureaide-wait' }) {
+  nativeTaskCall(f, name, args);
+  nativeTaskResult(f, `Tool is running as a background task with task id: ${taskId}`);
+}
+
+function nativeSummary(f, body) {
+  f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE',
+    content: `<CONTEXT_SUMMARY>\n${body}\n</CONTEXT_SUMMARY>` });
+}
+
+const hasNativeBackground = f => core.appCompactHasBackgroundTask(
+  core.readAppCompactTranscript({ conversationId: owned, env: f.env }),
+);
+
+async function nativeWakeHost(f, checkpoint, workerTiming = timing) {
+  const h = await fixtureHost(f);
+  const sends = [];
+  h.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+    assert.equal(cascadeId, owned);
+    if (items[0].text) {
+      sends.push(items);
+      f.user(owned, items[0].text);
+      f.model(owned);
+    } else {
+      f.user(owned, '/compact');
+      checkpoint();
+    }
+    h.reply(response, 200, {});
+  };
+  const worker = f.start({ timing: workerTiming });
+  return { sends, worker };
+}
+
+test('desktop restart traces a1dee7ee and b125dc14 resume once with plain text', async t => {
+  const f = await fixture(t);
+  const daemon = `${owned}/task-daemon`;
+  const timer = `${owned}/task-timer`;
+  const absent = `${owned}/task-absent`;
+  const killed = `${owned}/task-killed`;
+  writeTaskLog(f);
+  nativeTaskStart(f, waitTask);
+  nativeTaskCall(f, 'run_command', { CommandLine: 'old unpaired call' });
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING' });
+  assert.equal(hasNativeBackground(f), true);
+  f.user(owned, restartText);
+  assert.equal(hasNativeBackground(f), true);
+  f.add(owned, restartNotice);
+  nativeTaskResult(f, `Tool is running as a background task with task id: ${owned}/task-late`);
+  assert.equal(hasNativeBackground(f), false);
+
+  nativeTaskStart(f, daemon, 'run_command', { IsDaemon: true });
+  assert.equal(hasNativeBackground(f), false);
+  nativeTaskStart(f, timer, 'schedule', { Prompt: 'Check the other task' });
+  assert.equal(hasNativeBackground(f), true);
+  f.add(owned, { source: 'SYSTEM', type: 'EPHEMERAL_MESSAGE', status: 'DONE',
+    content: `<EPHEMERAL_MESSAGE sender=${timer}>\nCheck whether Task id "${waitTask}" is still running.\n</EPHEMERAL_MESSAGE>` });
+  assert.equal(hasNativeBackground(f), false);
+  nativeTaskStart(f, absent);
+  nativeTaskCall(f, 'manage_task', { Action: 'kill', TaskId: absent });
+  nativeTaskResult(f, `cannot kill task "${absent}": task is not running (status: DONE)`, 'ERROR');
+  assert.equal(hasNativeBackground(f), false);
+  nativeTaskStart(f, killed);
+  nativeTaskCall(f, 'manage_task', { Action: 'kill', TaskId: killed });
+  nativeTaskResult(f, `Task "${killed}" killed`);
+  assert.equal(hasNativeBackground(f), false);
+
+  f.seed(owned);
+  const { sends } = await nativeWakeHost(f, () => nativeSummary(f, '# Running Background Tasks\n' +
+    [JSON.stringify({ taskId: daemon, details: { status: 'RUNNING' } }),
+      JSON.stringify({ taskId: absent, status: 'DONE' })].join('\n')));
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().reason, 'resumed_in_place');
+  assert.equal(f.job().backgroundWake, undefined);
+  assert.deepEqual(sends, [[{ text: '继续' }]]);
+});
+
+test('the latest structured checkpoint accounts for each live bare task object', async t => {
+  const f = await fixture(t);
+  const second = `${owned}/task-second`;
+  nativeSummary(f, '# Running Background Tasks\n' +
+    [JSON.stringify({ taskId: waitTask, details: { status: 'RUNNING', message: 'escaped "}" and { braces' } }, null, 2),
+      JSON.stringify({ taskId: second, status: 'RUNNING' }, null, 2)].join('\n'));
+  assert.equal(hasNativeBackground(f), true);
+  f.add(owned, { ...restartNotice, content: `Task id "${waitTask}" finished` });
+  assert.equal(hasNativeBackground(f), true);
+  f.add(owned, { ...restartNotice, content: `Task id "${second}" finished` });
+  assert.equal(hasNativeBackground(f), false);
+  nativeSummary(f, '# Running Background Tasks\n' + JSON.stringify({ taskId: `${owned}/task-omitted` }));
+  assert.equal(hasNativeBackground(f), true);
+  const terminals = ['DONE', 'ERROR', 'FAILED', 'KILLED', 'CANCELED', 'CANCELLED'].map((status, index) => {
+    const taskId = `${owned}/task-terminal-${index}`;
+    return JSON.stringify(index % 2 ? { taskId, status } : { taskId, details: { status } });
+  });
+  nativeSummary(f, '# Running Background Tasks\n' + terminals.join('\n'));
+  assert.equal(hasNativeBackground(f), false);
+  nativeSummary(f, '# Running Background Tasks\n' + JSON.stringify({ taskId: `${owned}/task-live` }));
+  nativeSummary(f, '# User Requests\nContinue the work');
+  assert.equal(hasNativeBackground(f), false);
+});
+
+test('Android a18a3722 trace waits through the restart generation and completes on a native planner turn', async t => {
+  const f = await fixture(t);
+  writeTaskLog(f);
+  nativeTaskStart(f, `${owned}/task-stale`);
+  f.add(owned, restartNotice);
+  nativeTaskStart(f, waitTask);
+  f.seed(owned);
+  const { sends } = await nativeWakeHost(f, () => nativeSummary(f, '# Running Background Tasks\n' +
+    JSON.stringify({ taskId: waitTask, details: { status: 'RUNNING' } }, null, 2)));
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().reason === 'waiting_background_wakeup');
+  f.add(owned, { source: 'SYSTEM_SDK', type: 'USER_INPUT', status: 'DONE', content: 'Post-checkpoint hook' });
+  const beforeHook = f.job().lastCheckedAtMs;
+  await until(() => f.job().lastCheckedAtMs > beforeHook);
+  assert.equal(f.job().finishedAtMs, undefined);
+  assert.deepEqual(sends, []);
+  finishBackgroundWait(f);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'completed');
+  assert.equal(f.job().outcome, 'awaiting_background_wakeup');
+  assert.match(await f.status(owned), /压缩后已由后台任务唤醒/);
+  assert.deepEqual(sends, []);
+});
+
+test('background wake grace handles lost wakeups, active planners, and real user intervention', async t => {
+  for (const mode of ['host restart', 'silent exit', 'failed native turn', 'active native turn', 'user intervention']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t);
+      let offset = 0;
+      const workerTiming = { ...timing, backgroundWakeGraceMs: 200, nowMs: () => Date.now() + offset };
+      f.seed(owned);
+      nativeTaskStart(f, waitTask);
+      const { sends } = await nativeWakeHost(f, () => f.checkpoint(owned), workerTiming);
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().reason === 'waiting_background_wakeup');
+      const anomaly = f.job().sourceProgress.abnormalMs;
+      const checkedAt = f.job().lastCheckedAtMs;
+      offset = timing.phaseDeadlineMs + 100;
+      await until(() => f.job().lastCheckedAtMs > checkedAt + timing.phaseDeadlineMs);
+      assert.equal(f.job().sourceProgress.abnormalMs, anomaly);
+      assert.equal(f.job().finishedAtMs, undefined);
+      f.user(owned, 'Rejected input', 'REJECTED');
+      f.user(owned, 'Canceled input', 'CANCELED');
+      if (mode === 'user intervention') {
+        f.user(owned, 'Accepted input');
+      } else if (mode === 'host restart') {
+        f.add(owned, { ...restartNotice, source: 'SYSTEM_SDK', type: 'USER_INPUT' });
+      } else {
+        nativeSummary(f, '# Conversation Logs\nNo tasks remain');
+        f.add(owned, { source: 'SYSTEM_SDK', type: 'USER_INPUT', status: 'DONE', content: 'Hook without a planner' });
+      }
+      if (mode !== 'user intervention') {
+        await until(() => f.job().backgroundWake?.inactiveSinceMs != null);
+        assert.equal(f.job().finishedAtMs, undefined);
+        assert.deepEqual(sends, []);
+        if (mode === 'active native turn') {
+          f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING' });
+        } else if (mode === 'failed native turn') {
+          f.model(owned);
+          f.add(owned, { source: 'SYSTEM', type: 'TURN_FAILED', status: 'DONE' });
+        }
+      }
+      await until(() => f.job().finishedAtMs !== undefined);
+      const reason = mode === 'user intervention' ? 'user_intervened' :
+        mode === 'active native turn' ? 'awaiting_background_wakeup' : 'resumed_in_place';
+      assert.equal(f.job().reason, reason);
+      assert.equal(f.job().phase, mode === 'user intervention' ? 'cancelled' : 'completed');
+      assert.deepEqual(sends, reason === 'resumed_in_place' ? [[{ text: '继续' }]] : []);
+    });
+  }
+});
+
+test('periodic pointer scan picks up tickets without fs.watch events', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const { sends, worker } = await nativeWakeHost(f, () => f.checkpoint(owned), { ...timing, scanMs: 20 });
+  worker.watcher.removeAllListeners('change');
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.user(owned, 'Rejected before the checkpoint', 'REJECTED');
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().reason, 'resumed_in_place');
+  assert.deepEqual(sends, [[{ text: '继续' }]]);
+});
+
 test('background waits survive compacted history, system steps, and quoted sender text', async t => {
   for (const [name, setup] of [
-    ['context summary without a start receipt', f => f.add(owned, { type: 'USER_INPUT', source: 'SYSTEM', status: 'DONE',
+    ['context summary without a start receipt', f => f.add(owned, { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE',
       content: '<CONTEXT_SUMMARY>\n# Running Background Tasks\n```json\n' +
         JSON.stringify([{ taskId: waitTask, details: { status: 'RUNNING' } }], null, 2) + '\n```\n</CONTEXT_SUMMARY>' })],
-    ['existing task log without a start receipt', writeTaskLog],
     ['system and planner rows between the call and tool receipt', f => startBackgroundWait(f, { interleave: () => {
       f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE', content: 'queued update' });
       f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ id: 'later', name: 'other' }] });
@@ -539,6 +745,11 @@ test('background waits survive compacted history, system steps, and quoted sende
       startBackgroundWait(f);
       f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE',
         content: `sender=${waitTask}\nTask id "${waitTask}" is still running (NotificationTimeoutSeconds).` });
+    }],
+    ['a timeout template directly follows the sender envelope', f => {
+      startBackgroundWait(f);
+      f.add(owned, { type: 'EPHEMERAL_MESSAGE', source: 'SYSTEM', status: 'DONE',
+        content: `<EPHEMERAL_MESSAGE sender=${waitTask} recipient=model>\nThe task is still running after the notification timeout.\n</EPHEMERAL_MESSAGE>` });
     }],
     ['deleting a log leaves a recorded task pending', f => {
       startBackgroundWait(f);
@@ -565,6 +776,9 @@ test('background waits survive compacted history, system steps, and quoted sende
       });
       assert.equal((await f.compact(owned)).content[0].text, queued);
       f.model(owned);
+      await until(() => f.job().reason === 'waiting_background_wakeup');
+      assert.equal(f.job().finishedAtMs, undefined);
+      finishBackgroundWait(f);
       await until(() => f.job().finishedAtMs !== undefined);
       assert.equal(f.job().reason, 'awaiting_background_wakeup');
       assert.equal(sends, 0);
@@ -591,9 +805,8 @@ test('a pending futureaide-wait completes silently and its reply restores the re
   });
   assert.equal((await f.compact(owned, { role, board })).content[0].text, queued);
   f.model(owned);
-  await until(() => f.job().finishedAtMs !== undefined);
-  assert.equal(f.job().phase, 'completed');
-  assert.equal(f.job().reason, 'awaiting_background_wakeup');
+  await until(() => f.job().reason === 'waiting_background_wakeup');
+  assert.equal(f.job().finishedAtMs, undefined);
   assert.equal(f.job().resumeAttempt, undefined);
   assert.equal(sends, 0);
   assert.match(await f.status(owned), /已压缩，等待后台任务唤醒/);
@@ -610,6 +823,10 @@ test('a pending futureaide-wait completes silently and its reply restores the re
   for (const value of [goal, keep, roleText, boardText]) assert.equal(message.split(value).length - 1, 1);
   assert.equal(core.loadSessionState(owned, f.env).lastInjectedCompactStep, f.job().checkpointStepIndex);
   assert.deepEqual(core.evaluateHookPayload(payload, f.env), {});
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'completed');
+  assert.equal(f.job().reason, 'awaiting_background_wakeup');
   assert.equal(sends, 0);
 });
 
@@ -731,10 +948,17 @@ test('subagent RPC distinguishes active, idle and archived children of the App c
       });
       assert.equal((await f.compact(owned)).content[0].text, queued);
       f.model(owned);
+      if (deferred) {
+        await until(() => f.job().reason === 'waiting_background_wakeup');
+        assert.equal(f.job().finishedAtMs, undefined);
+        f.add(owned, { source: 'SYSTEM_SDK', type: 'USER_INPUT', status: 'DONE', content: 'Child result' });
+        f.model(owned);
+      }
       await until(() => f.job().finishedAtMs !== undefined);
       assert.equal(f.job().phase, 'completed');
       assert.equal(f.job().reason, deferred ? 'awaiting_background_wakeup' : 'resumed_in_place');
-      assert.deepEqual(childReads, Array(name.startsWith('transient') ? 3 : deferred ? 1 : 2).fill(child));
+      if (deferred) assert.ok(childReads.length >= 1);
+      else assert.deepEqual(childReads, Array(name.startsWith('transient') ? 3 : 2).fill(child));
       assert.equal(sends, deferred ? 0 : 1);
     });
   }
@@ -756,7 +980,9 @@ test('the dispatch reread catches a newly active subagent or background task', a
             return { id: child, state: { runState: condition } };
           }
           if (childReads === 2 && condition === 'task log') writeTaskLog(f);
-          if (childReads === 2 && condition === 'task transcript') startBackgroundWait(f);
+          if (childReads === 2 && condition === 'task transcript') {
+            nativeSummary(f, '# Running Background Tasks\n' + JSON.stringify({ taskId: waitTask }));
+          }
           return fixtureConversation(child);
         },
         sendCompact: async () => {
@@ -769,11 +995,15 @@ test('the dispatch reread catches a newly active subagent or background task', a
       });
       assert.equal((await f.compact(owned)).content[0].text, queued);
       f.model(owned);
+      if (condition !== 'task log') {
+        await until(() => f.job().reason === 'waiting_background_wakeup');
+        assert.equal(f.job().finishedAtMs, undefined);
+        finishBackgroundWait(f);
+      }
       await until(() => f.job().finishedAtMs !== undefined);
-      assert.equal(f.job().reason, 'awaiting_background_wakeup');
-      assert.equal(f.job().resumeAttempt, undefined);
+      assert.equal(f.job().reason, condition === 'task log' ? 'resumed_in_place' : 'awaiting_background_wakeup');
       assert.ok(childReads >= 2);
-      assert.equal(sends, 0);
+      assert.equal(sends, condition === 'task log' ? 1 : 0);
     });
   }
 });

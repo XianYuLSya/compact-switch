@@ -15,11 +15,14 @@ const cancelled = /^(?:RUN_STATE_CANCEL(?:LING|LED|ED)|TURN_ABORTED|TASK_ABORTED
 const failed = /^(?:TURN_FAILED|TURN_REJECTED|FAILED|REJECTED|ERROR)$/;
 const modelDone = /^(?:DONE|COMPLETED|SUCCESS|OK)$/;
 const modelStarted = /^(?:RUNNING|IN_PROGRESS|STARTED|DONE|COMPLETED|SUCCESS|OK)$/;
+const rejectedInput = step => step.isTurnInput && /^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status);
 const unauthorized = error => [401, 403].includes(error?.statusCode);
 const minute = 60000;
 const timings = {
   nowMs: Date.now,
   pollMs: 2000,
+  scanMs: 5000,
+  backgroundWakeGraceMs: 5000,
   resumeCheckMs: 1500,
   quietMs: 2 * minute,
   observationGapMs: minute,
@@ -69,7 +72,12 @@ function resumedExternally(steps, checkpoint, excludedInputs) {
   let current;
   let inbound;
   for (const step of steps) {
-    if (step.stepIndex <= checkpoint.stepIndex) continue;
+    if (step.stepIndex <= checkpoint.stepIndex || rejectedInput(step)) continue;
+    if (step.backgroundRestart) {
+      if (current) current.stopped = true;
+      current = inbound = undefined;
+      continue;
+    }
     const planner = step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
     const stopped = cancelled.test(step.type) || failed.test(step.type) ||
       (!step.toolResult && !step.tasksEnded && (cancelled.test(step.status) || failed.test(step.status)));
@@ -82,10 +90,14 @@ function resumedExternally(steps, checkpoint, excludedInputs) {
         current = inbound = byId.get(step.turnId);
         continue;
       }
-      current = inbound = { id: step.turnId, stopped, completed: false };
+      current = inbound = { id: step.turnId, stopped, started: false };
       turns.push(current);
       if (current.id) byId.set(current.id, current);
       continue;
+    }
+    if (planner && !step.turnId && !current && !oldIds.size) {
+      current = { stopped: false, started: false };
+      turns.push(current);
     }
     const turn = step.turnId
       ? byId.get(step.turnId) ?? (planner && inbound && !inbound.id && !oldIds.has(step.turnId) ? inbound : undefined)
@@ -96,16 +108,16 @@ function resumedExternally(steps, checkpoint, excludedInputs) {
       turn.id = step.turnId;
       byId.set(step.turnId, turn);
     }
-    if (planner && modelDone.test(step.status)) turn.completed = true;
+    if (planner && modelStarted.test(step.status)) turn.started = true;
     if (stopped) turn.stopped = true;
   }
-  return turns.some(turn => turn.completed && !turn.stopped);
+  return turns.some(turn => turn.started && !turn.stopped);
 }
 
 function observeSource(job, transcript, env) {
   const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
     (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
-  const inputs = steps.filter(step => step.isTurnInput);
+  const inputs = steps.filter(step => step.isTurnInput && !step.backgroundRestart);
   const recognized = new Set();
   const compactInputs = core.appDeliveryAttempts(job.compactAttempt).flatMap(record => {
     const input = inputs.find(step => !recognized.has(step.stepIndex) && step.text === '/compact' &&
@@ -121,7 +133,7 @@ function observeSource(job, transcript, env) {
     (job.phase === 'compact' || job.phase === 'resume');
   const inherited = core.readAppInheritedDeliveries({ job, transcript, env });
   const delivery = core.appSourceDeliveryEvidence(job, transcript);
-  const nativeCancelled = step => step.type !== 'CHECKPOINT' &&
+  const nativeCancelled = step => step.type !== 'CHECKPOINT' && !rejectedInput(step) &&
     (cancelled.test(step.type) || (!step.tasksEnded && cancelled.test(step.status)));
   const turns = delivery.turns.filter(({ input }) =>
     !inherited.steps.has(input.stepIndex)).map(({ input, purpose, attemptNo }) => {
@@ -140,10 +152,12 @@ function observeSource(job, transcript, env) {
   let priorStarted = false;
   let otherInput;
   for (const input of inputs) {
-    if (recognized.has(input.stepIndex) || delivery.unverified.has(input.stepIndex) ||
+    if (rejectedInput(input) || recognized.has(input.stepIndex) || delivery.unverified.has(input.stepIndex) ||
       inherited.unverified.has(input.stepIndex)) continue;
     if (!inherited.steps.has(input.stepIndex)) {
-      if (externalWake && input.stepIndex > checkpoint.stepIndex && input.source !== 'USER_EXPLICIT') continue;
+      if (checkpoint && input.stepIndex > checkpoint.stepIndex &&
+          (input.source === 'SYSTEM' || input.source === 'SYSTEM_SDK' ||
+            (externalWake && input.source !== 'USER_EXPLICIT'))) continue;
       otherInput ??= input;
       continue;
     }
@@ -252,7 +266,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     };
   }
 
-  function budgetReason(progress, now) {
+  function budgetReason(job, progress, now) {
+    if (job.backgroundWake) return;
     if (progress.abnormalMs >= timing.anomalyBudgetMs) return progress.abnormalReason || 'no_progress';
     if (now >= progress.startedAtMs + timing.phaseDeadlineMs) {
       return progress.abnormalSinceMs != null ? progress.abnormalReason || 'phase_deadline' : 'phase_deadline';
@@ -260,7 +275,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   }
 
   function terminal(reason, phase = 'failed', now = nowMs()) {
-    return { phase, reason, finishedAtMs: now, lastCheckedAtMs: now, nextCheckAtMs: null, quiet: null };
+    return { phase, reason, finishedAtMs: now, lastCheckedAtMs: now, nextCheckAtMs: null, quiet: null,
+      ...(reason === 'awaiting_background_wakeup' && { outcome: reason }) };
   }
 
   function finish(key, phase, reason) {
@@ -279,7 +295,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       update(job) {
         if (job.finishedAtMs !== undefined) return;
         const progress = sourceProgress(job, now);
-        const phaseExpired = (job.workStartedAtMs != null || !job.receiptRequired) && budgetReason(progress, now);
+        const phaseExpired = (job.workStartedAtMs != null || !job.receiptRequired) && budgetReason(job, progress, now);
         const reason = lifecycle(job, now) || phaseExpired;
         if (reason) return { ...budgetTerminal(job, reason, now), sourceProgress: progress };
       },
@@ -291,8 +307,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   } = {}) {
     const now = nowMs();
     const update = job => {
-      const progress = sourceProgress(job, now, reason, abnormal);
-      const end = lifecycle(job, now) || budgetReason(progress, now);
+      const next = { ...job, ...fields };
+      const progress = sourceProgress(job, now, reason, abnormal && !next.backgroundWake);
+      const end = lifecycle(job, now) || budgetReason(next, progress, now);
       if (end) return { ...budgetTerminal(job, end, now), sourceProgress: progress };
       return {
         ...fields, sourceProgress: progress, reason, lastCheckedAtMs: now,
@@ -314,7 +331,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       job.receiptRequired && job.receiptConfirmedAtMs == null ? job.createdAtMs + timing.receiptDeadlineMs : Infinity,
       job.receiptRequired && job.workStartedAtMs == null && job.receiptConfirmedAtMs != null
         ? job.receiptConfirmedAtMs + timing.pickupDeadlineMs : Infinity,
-      progress ? progress.startedAtMs + timing.phaseDeadlineMs : Infinity,
+      progress && !job.backgroundWake ? progress.startedAtMs + timing.phaseDeadlineMs : Infinity,
       progress?.abnormalSinceMs != null ? now + timing.anomalyBudgetMs - progress.abnormalMs : Infinity,
     );
     return Math.max(0, Math.min(pollMs, deadline - now));
@@ -365,24 +382,47 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       return { status: 'resumed', reason };
     }
     if (!coversSource(job, transcript)) return { status: 'waiting', reason: 'waiting_for_transcript' };
-    if (runState !== idle || (!observed.resumedExternally && core.appCompactNativeActive(transcript))) {
-      return { status: 'waiting', reason: 'waiting_for_idle' };
-    }
     const signature = snapshotSignature(transcript);
     if (job.phase === 'resume' && observed.resumedExternally) {
-      return { status: 'resumed', reason: 'resumed_externally' };
+      return { status: 'resumed', reason: job.backgroundWake ? 'awaiting_background_wakeup' : 'resumed_externally' };
+    }
+    const sourceIdle = runState === idle && !core.appCompactNativeActive(transcript);
+    const canMonitorBackground = job.phase === 'resume' && observed.checkpoint &&
+      !job.resumeAttempt && !job.sourceWakeAttempt && !possibleTarget(job);
+    if (!sourceIdle && !canMonitorBackground && !(job.phase === 'compact' && observed.checkpoint)) {
+      return { status: 'waiting', reason: 'waiting_for_idle' };
     }
     if (!possibleTarget(job) && ['resume', 'handover', 'source_wake'].includes(job.phase)) {
       const runningSubagent = await core.appCompactHasRunningSubagent({ transcript, env, getConversation });
-      if (runningSubagent || core.appCompactHasBackgroundTask(transcript)) {
-        if (!canWrite(key, signature)) return { status: 'waiting', reason: 'waiting_for_idle' };
-        return observed.checkpoint
-          ? { status: 'resumed', reason: 'awaiting_background_wakeup' }
-          : { status: 'retained', reason: 'compact_failed_background_wait' };
+      const hasBackgroundTask = core.appCompactHasBackgroundTask(transcript);
+      if (runningSubagent || hasBackgroundTask) {
+        if (canMonitorBackground) return { status: 'background', inactiveSinceMs: null };
+        if (!observed.checkpoint) {
+          if (!canWrite(key, signature)) return { status: 'waiting', reason: 'waiting_for_idle' };
+          return { status: 'retained', reason: 'compact_failed_background_wait' };
+        }
+        return { status: 'waiting', reason: 'waiting_for_new_turn' };
       }
       if (runningSubagent === undefined) return { status: 'waiting', reason: 'waiting_for_host' };
+      if (canMonitorBackground && job.backgroundWake) {
+        const now = nowMs();
+        const inactiveSinceMs = job.backgroundWake.inactiveSinceMs ?? now;
+        if (!sourceIdle || now - inactiveSinceMs < timing.backgroundWakeGraceMs) {
+          return { status: 'background', inactiveSinceMs };
+        }
+      }
     }
+    if (!sourceIdle && canMonitorBackground) return { status: 'waiting', reason: 'waiting_for_idle' };
     return { status: 'ok', job, conversation, transcript, observed, signature };
+  }
+
+  function waitForSource(key, source) {
+    if (source.status === 'background') {
+      return wait(key, 'waiting_background_wakeup', {
+        fields: { backgroundWake: { inactiveSinceMs: source.inactiveSinceMs } },
+      });
+    }
+    return wait(key, source.reason, { abnormal: true, fields: { priorSourceQuiet: null } });
   }
 
   function cancelSource(key, reason) {
@@ -402,7 +442,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     const now = nowMs();
     if (!job || job.finishedAtMs !== undefined || job.owner?.instanceId !== owner.instanceId ||
       (job.receiptRequired && (job.receiptConfirmedAtMs == null || job.workStartedAtMs == null)) ||
-      lifecycle(job, now) || budgetReason(sourceProgress(job, now), now) || stateChanged(job)) return false;
+      lifecycle(job, now) || budgetReason(job, sourceProgress(job, now), now) || stateChanged(job)) return false;
     const transcript = readTranscript({ conversationId: key.conversationId, env });
     return coversSource(job, transcript) && !core.appCompactNativeActive(transcript) &&
       snapshotSignature(transcript) === signature;
@@ -425,7 +465,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (fresh.status === 'superseded') return cancelSource(key, fresh.reason);
     if (fresh.status === 'resumed') return finish(key, 'completed', fresh.reason);
     if (fresh.status === 'retained') return finish(key, 'failed', fresh.reason);
-    if (fresh.status !== 'ok') return wait(key, fresh.reason, { abnormal: true });
+    if (fresh.status !== 'ok') return waitForSource(key, fresh);
     if (fresh.signature !== signature || fresh.job.phase !== before.phase ||
         !canWrite(key, signature)) return wait(key, 'waiting_for_idle', { abnormal: true });
     let job = fresh.job;
@@ -450,7 +490,12 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       ...record, count, firstWatermark: previous?.firstWatermark ?? previous?.watermark ?? watermark,
       attempts: [...core.appDeliveryAttempts(previous), record],
     };
-    if (patch(key, { [kind]: journal, quiet: null, lastCheckedAtMs: sentAtMs }).status !== 'ok') return;
+    if (patch(key, {
+      [kind]: journal, quiet: null, lastCheckedAtMs: sentAtMs,
+      ...(job.backgroundWake && {
+        backgroundWake: null, sourceProgress: { ...sourceProgress(job, sentAtMs, undefined, false), startedAtMs: sentAtMs },
+      }),
+    }).status !== 'ok') return;
 
     let outcome;
     let reason;
@@ -612,14 +657,12 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       job = r.job;
     }
     const now = nowMs();
-    const end = lifecycle(job, now) || budgetReason(sourceProgress(job, now), now);
+    const end = lifecycle(job, now) || budgetReason(job, sourceProgress(job, now), now);
     if (end) {
       patch(key, budgetTerminal(job, end, now));
       return;
     }
-    if (source.status !== 'ok') return wait(key, source.reason, {
-      abnormal: true, fields: job.priorSourceQuiet && { priorSourceQuiet: null },
-    });
+    if (source.status !== 'ok') return waitForSource(key, source);
     const { transcript, observed, signature } = source;
     if (observed.missingPriorPlain) return wait(key, 'waiting_for_resume_input', { abnormal: true });
     if (observed.priorPending.length &&
@@ -678,6 +721,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       entry = {};
       jobs.set(conversationId, entry);
     }
+    entry.ticket = ticket;
     if (entry.running) {
       entry.wakeTicket = ticket;
       return;
@@ -692,7 +736,10 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (closed) return;
       entry.delayedTicket = undefined;
       entry.running = true;
-      const task = step(conversationId).catch(() => timing.pollMs)
+      const task = step(conversationId).catch(err => {
+        console.error(`[app-auto-compact] Checking conversation ${conversationId}`, err);
+        return timing.pollMs;
+      })
         .then(next => {
           entry.running = false;
           if (closed) return;
@@ -714,26 +761,30 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     schedule(0);
   }
 
-  function onPointer(name) {
+  function onPointer(name, fromScan = false) {
     if (!name.endsWith(pointerSuffix)) return;
     const id = name.slice(0, -pointerSuffix.length);
     if (!core.isSafeConversationId(id)) return;
     try {
       const job = core.readAppCompactJob({ conversationId: id, env });
+      if (fromScan && jobs.get(id)?.ticket === job?.ticket) return;
       if (job && (job.finishedAtMs === undefined || (job.targetCheckRequestedAtMs &&
         !job.targetExecutionSettledAtMs && targetChecks.get(id) !== job.targetCheckRequestedAtMs))) wake(id, job.ticket);
-    } catch {
-      // Invalid pointers do not schedule work.
+    } catch (err) {
+      console.error(`[app-auto-compact] Reading pointer ${name}`, err);
     }
   }
 
   function scan() {
-    for (const file of fs.readdirSync(directory)) onPointer(file);
+    for (const file of fs.readdirSync(directory)) onPointer(file, true);
   }
 
+  const rescan = () => {
+    try { scan(); } catch (err) { console.error('[app-auto-compact] Scanning work directory', err); }
+  };
   const watcher = fs.watch(directory, (_event, filename) => {
     if (filename) onPointer(filename);
-    else scan();
+    else rescan();
   });
   const host = {
     version: 1, support: 'observed', basis: 'host_handshake',
@@ -746,11 +797,13 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     watcher.close();
     throw err;
   }
+  const scanTimer = setInterval(rescan, timing.scanMs);
 
   function close() {
     if (closeTask) return closeTask;
     closed = true;
     watcher.close();
+    clearInterval(scanTimer);
     for (const entry of jobs.values()) clearTimeout(entry.timer);
     jobs.clear();
     withAppCompactLock(directory, 'host', () => {
@@ -777,7 +830,8 @@ if (process.argv[1] && path.relative(fileURLToPath(import.meta.url), path.resolv
         stop();
       });
     }
-  } catch {
+  } catch (err) {
+    console.error('[app-auto-compact] Starting worker', err);
     process.exitCode = 1;
   }
 }

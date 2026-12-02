@@ -712,7 +712,7 @@ export function appCompactLifecycleReason(job, nowMs, {
 
 function expireAppAdmission(job, nowMs, timing) {
   let reason = appCompactLifecycleReason(job, nowMs, timing);
-  if (!reason && (!job.receiptRequired || job.workStartedAtMs != null)) {
+  if (!reason && !job.backgroundWake && (!job.receiptRequired || job.workStartedAtMs != null)) {
     const { phaseDeadlineMs = 12 * APP_COMPACT_MINUTE, anomalyBudgetMs = 6 * APP_COMPACT_MINUTE } = timing;
     const handover = job.phase === 'handover' ? job.handoverProgress : undefined;
     const source = job.sourceProgress?.stage === (handover?.stage ?? job.phase) ? job.sourceProgress : undefined;
@@ -1805,21 +1805,29 @@ const appTaskEndPattern = new RegExp(
 const appTaskKilledPattern = new RegExp(`\\bTask(?: id)? "(${appTaskIdPattern})" killed\\b`, 'i');
 const appTaskSenderPattern = new RegExp(`(?:^|\\s)sender=(?:"(${appTaskIdPattern})"|(${appTaskIdPattern}))(?=\\s|>|$)`, 'g');
 const appTaskAbsentPattern = new RegExp(`cannot kill task "(${appTaskIdPattern})": task is not running`, 'gi');
+const appTaskRunningPattern = new RegExp(`\\bTask(?: id)? "(${appTaskIdPattern})" is still running\\b`, 'gi');
 const appTaskId = new RegExp(`^${appTaskIdPattern}$`);
+const appTaskTerminal = /^(?:DONE|ERROR|FAILED|KILLED|CANCELED|CANCELLED)$/i;
+const appBackgroundRestart = /All your background tasks have been stopped due to server restart/i;
+const appSummaryHeading = /^#+[ \t]+(?:User Requests|Conversation Logs|Running Background Tasks|Subagents)[ \t]*\r?$/im;
 
 function appSummaryTasks(summary) {
   const section = /^#+[ \t]+Running Background Tasks[ \t]*\r?$/im.exec(summary);
   if (!section) return [];
   const body = summary.slice(section.index + section[0].length).split(/^#+[ \t]/m, 1)[0].trim();
-  const fences = Array.from(body.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)```/gi), match => match[1]);
   const tasks = [];
-  for (const block of fences.length ? fences : [body]) {
+  let depth = 0;
+  let start;
+  for (const token of body.matchAll(/"(?:\\[\s\S]|[^"\\])*"|[{}]/g)) {
+    if (token[0] === '{') {
+      if (depth++ === 0) start = token.index;
+      continue;
+    }
+    if (token[0] !== '}' || depth === 0 || --depth !== 0) continue;
     try {
-      const parsed = JSON.parse(block);
-      const entries = Array.isArray(parsed) ? parsed : [parsed];
-      for (const task of entries) {
-        const { taskId, IsDaemon, isDaemon } = task ?? {};
-        if (appTaskId.test(taskId)) tasks.push({ taskId, daemon: [true, 'true'].includes(IsDaemon ?? isDaemon) });
+      const { taskId, IsDaemon, isDaemon, status, details } = JSON.parse(body.slice(start, token.index + 1));
+      if (appTaskId.test(taskId) && ![status, details?.status].some(value => appTaskTerminal.test(value))) {
+        tasks.push({ taskId, daemon: [true, 'true'].includes(IsDaemon ?? isDaemon) });
       }
     } catch { /* Incomplete summary records supply no task evidence. */ }
   }
@@ -1844,8 +1852,11 @@ function appNativeWakeEvidence(entry, type, status, summary) {
       const tool = call?.function ?? call;
       const args = tool?.args ?? tool?.arguments ?? tool?.parameters ?? tool?.tool_args ?? tool?.input;
       let parameters = args;
-      if (typeof args === 'string') {
-        try { parameters = JSON.parse(args); } catch { parameters = undefined; }
+      try {
+        if (typeof parameters === 'string') parameters = JSON.parse(parameters);
+        if (typeof parameters === 'string') parameters = JSON.parse(parameters);
+      } catch {
+        parameters = undefined;
       }
       const name = tool?.name ?? tool?.tool_name;
       const taskId = parameters?.TaskId ?? parameters?.taskId ?? parameters?.task_id;
@@ -1861,29 +1872,44 @@ function appNativeWakeEvidence(entry, type, status, summary) {
   const name = entry.tool_name ?? entry.name ??
     (appBackgroundTools.has(toolType) || toolType === 'manage_task' ? toolType : undefined);
   const source = typeof entry.source === 'string' ? entry.source : '';
-  const isSystem = source === 'SYSTEM' || source.startsWith('SYSTEM_');
-  const inputOrPlanner = type === 'USER_INPUT' || type === 'PLANNER_RESPONSE';
-  const toolResult = !inputOrPlanner && (type === 'TOOL_RESULT' || entry.source === 'TOOL' ||
-    appBackgroundTools.has(name) || name === 'manage_task');
-  const notification = !toolResult && !inputOrPlanner && !summary &&
-    (type === 'SYSTEM_MESSAGE' || type === 'EPHEMERAL_MESSAGE' || (isSystem && type !== 'CHECKPOINT')) &&
-    source !== 'MODEL' && !source.startsWith('USER');
-  const stillRunning = /\bstill running\b/i.test(content);
+  const notificationType = type === 'SYSTEM_MESSAGE' || type === 'EPHEMERAL_MESSAGE';
+  const systemSource = source === 'SYSTEM' || source === 'SYSTEM_SDK';
+  const canBeResult = !['USER_INPUT', 'PLANNER_RESPONSE', 'CHECKPOINT'].includes(type);
+  const explicitResult = type === 'TOOL_RESULT' || source === 'TOOL' ||
+    appBackgroundTools.has(name) || name === 'manage_task';
+  const toolResult = canBeResult && !notificationType &&
+    (explicitResult || (type === 'GENERIC' && source === 'MODEL'));
+  const notification = !toolResult && !summary && canBeResult &&
+    (notificationType || systemSource) && source !== 'MODEL' && source !== 'TOOL' && !source.startsWith('USER');
+  const backgroundRestart = (notification || (systemSource && type === 'USER_INPUT')) && appBackgroundRestart.test(content);
+  const summaryIsCheckpoint = type === 'CHECKPOINT' && systemSource && SUCCEEDED_STEP_STATUSES.has(status) &&
+    /^\s*<CONTEXT_SUMMARY>/i.test(content) && appSummaryHeading.test(summary);
   const tasksEnded = notification ? [
     ...Array.from(content.matchAll(appTaskEndPattern), match => match[1]),
     ...Array.from(content.matchAll(appTaskAbsentPattern), match => match[1]),
   ] : [];
-  if (notification && !stillRunning) {
-    for (const [, quoted, bare] of content.matchAll(appTaskSenderPattern)) tasksEnded.push(quoted ?? bare);
+  if (notification) {
+    const running = new Set(Array.from(content.matchAll(appTaskRunningPattern), match => match[1]));
+    for (const match of content.matchAll(appTaskSenderPattern)) {
+      const taskId = match[1] ?? match[2];
+      const following = content.slice(match.index + match[0].length).replace(/^[^<>\r\n]*>/, '');
+      const firstLine = following.trimStart().split(/\r?\n/, 1)[0];
+      const timeout = !running.size && /\b(?:NotificationTimeoutSeconds|notification timeout)\b/i.test(firstLine) &&
+        /\bstill running\b/i.test(firstLine) && !/\b(?:finished|failed|killed)\b/i.test(firstLine);
+      if (!running.has(taskId) && !timeout) tasksEnded.push(taskId);
+    }
   }
   return {
-    ...(notification && (type === 'SYSTEM_MESSAGE' || type === 'EPHEMERAL_MESSAGE') && { isSystemWake: true }),
+    ...(backgroundRestart && { backgroundRestart: true }),
+    ...(notification && notificationType && !backgroundRestart && { isSystemWake: true }),
     ...(tasksEnded.length && { tasksEnded }),
     ...(toolResult && { toolResult: { id: entry.tool_call_id ?? entry.toolCallId, name, taskStarted,
       succeeded: SUCCEEDED_STEP_STATUSES.has(status) && !/\bcannot kill\b/i.test(content),
       killedTask: content.match(appTaskKilledPattern)?.[1],
+      absentTasks: Array.from(content.matchAll(appTaskAbsentPattern), match => match[1]),
     } }),
-    ...(summary && { summaryTasks: appSummaryTasks(summary), runningSubagents: appRunningSubagents(summary) }),
+    ...(summaryIsCheckpoint && { summaryTasks: appSummaryTasks(summary) }),
+    ...(summary && { runningSubagents: appRunningSubagents(summary) }),
   };
 }
 
@@ -1907,33 +1933,32 @@ export function appCompactHasBackgroundTask(transcript) {
     }
   };
   for (const step of transcript.steps) {
-    for (const { taskId, daemon } of step.summaryTasks ?? []) start(taskId, daemon);
+    if (step.backgroundRestart) {
+      for (const task of pending) ended.add(task);
+      pending.clear();
+      calls.length = 0;
+    }
+    if (step.summaryTasks) {
+      pending.clear();
+      for (const { taskId, daemon } of step.summaryTasks) start(taskId, daemon);
+    }
     if (step.toolCalls) {
       calls.push(...step.toolCalls.map(call => ({ ...call, turnId: step.turnId })));
     } else if (step.toolResult) {
-      const { id, name, taskStarted, succeeded, killedTask } = step.toolResult;
+      const { id, name, taskStarted, succeeded, killedTask, absentTasks } = step.toolResult;
       let index = id ? calls.findIndex(call => call.id === id) : -1;
       if (index < 0) index = calls.findIndex(call => (!id || !call.id) &&
         (!step.turnId || !call.turnId || step.turnId === call.turnId) &&
-        (name ? name === call.name : !taskStarted || appBackgroundTools.has(call.name)));
+        (name ? name === call.name : taskStarted ? appBackgroundTools.has(call.name) :
+          killedTask || absentTasks.length ? call.name === 'manage_task' : true));
       const [call] = index < 0 ? [] : calls.splice(index, 1);
       if (appBackgroundTools.has(call?.name)) start(taskStarted, call.daemon);
-      if (succeeded && (call?.name ?? name) === 'manage_task') {
-        const task = call?.killTask ?? killedTask;
-        if (task) stop(task);
+      if ((call?.name ?? name) === 'manage_task') {
+        for (const task of absentTasks) stop(task);
+        if (succeeded && (killedTask || call?.killTask)) stop(killedTask ?? call.killTask);
       }
     }
     for (const task of step.tasksEnded ?? []) stop(task);
-  }
-  const directory = path.resolve(path.dirname(transcript.path), '..', 'tasks');
-  try {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isFile() && /^task-[A-Za-z0-9_-]+\.log$/.test(entry.name)) {
-        start(`${transcript.conversationId}/${entry.name.slice(0, -4)}`, false);
-      }
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
   }
   return pending.size > 0;
 }
@@ -2003,7 +2028,8 @@ export function readAppCompactTranscript({ conversationId, afterStepIndex = -1, 
 export function readAppCompactTurn(transcript, input) {
   // Summary rows are part of the turn. Other native inputs are boundaries
   // even when they have no user-visible request text.
-  const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex);
+  const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex &&
+    !/^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status));
   const otherTurnIds = !input.turnId && new Set(transcript.steps.filter(step =>
     step.turnId && (step.stepIndex < input.stepIndex || (step.isTurnInput && step.stepIndex !== input.stepIndex)))
     .map(step => step.turnId));
@@ -2030,7 +2056,8 @@ export function hasAppNativePrefixThrough(transcript, stepIndex) {
 
 export function appCompactNativeActive(transcript) {
   const active = status => IN_PROGRESS_STEP_STATUSES.has(status) || status === 'STARTED' || status === 'QUEUED';
-  if (transcript.compactionRunning || active(transcript.steps.at(-1)?.status)) return true;
+  const tail = transcript.steps.at(-1);
+  if (transcript.compactionRunning || (!tail?.backgroundRestart && active(tail?.status))) return true;
   const turnEnded = /^(?:TURN_(?:ABORTED|CANCELLED|CANCELED|FAILED|REJECTED)|TASK_ABORTED|USER_CANCEL(?:LED|ED))$/;
   const endStep = /^(?:CANCEL(?:LED|ED)|ABORTED)$/;
   // A queued input can advance the log while an earlier turn is still executing.
@@ -2044,6 +2071,12 @@ export function appCompactNativeActive(transcript) {
       turn = step.stepIndex;
     }
     previousIndex = step.stepIndex;
+    if (step.backgroundRestart) {
+      running.clear();
+      turn = step.stepIndex;
+      continue;
+    }
+    if (step.isTurnInput && /^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status)) continue;
     if (step.isTurnInput || (step.isSystemWake && (step.tasksEnded || !FAILED_STEP_STATUSES.has(step.status)))) {
       turn = step.turnId ?? step.stepIndex;
       continue;
@@ -2164,13 +2197,15 @@ function inspectAntigravityTranscript(candidates, native) {
       const source = entry.source;
       const isTurnInput = typeStr === 'USER_INPUT' && !summary;
       const turnId = normalizeAppTurnId(entry.turn_id ?? entry.turnId);
+      const wakeEvidence = appNativeWakeEvidence(entry, typeStr, status, summary);
+      if (wakeEvidence.backgroundRestart && stepIndex > lastCompactRecordStepIndex) compactionRunning = false;
       nativeSteps.set(stepIndex, {
         stepIndex, type: typeStr, status, source, timestampMs: stepTs, hasToolCalls,
         ...(isTurnInput ? { isTurnInput: true } : {}),
         ...(isTurnInput && source === 'USER_EXPLICIT' ? { text: appPromptText(entry.content) } : {}),
         ...(turnId ? { turnId } : {}),
         ...(source === 'MODEL' && typeof entry.model === 'string' ? { model: entry.model } : {}),
-        ...appNativeWakeEvidence(entry, typeStr, status, summary),
+        ...wakeEvidence,
       });
     }
 
