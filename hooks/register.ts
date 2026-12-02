@@ -40,9 +40,9 @@ export const INSTRUCTIONS_LEAD =
 const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用不算数，没有读写任何状态。'
 /** 代发 /compact 前等一下：不在工具钩子里直接调（那里会被拒），交给定时器。 */
 const SEND_DELAY_MS = 500
-const DEFAULT_STALE_KEEP_TOKENS = 250_000
+const HIGH_CONTEXT_TOKENS = 120_000
 const STALE_KEEP_MAX_AGE_MS = 3_600_000
-const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩'
+const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
 const QUEUED = '已排队压缩，请结束本轮'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const SAVED = '已保存'
@@ -485,12 +485,12 @@ export const register: Register = on => {
     lines.push(`暂停：${saved.paused ? '是（/compact-switch on 恢复）' : '否'}`)
 
     const last = (await $.state.get(LAST)).value
-    if ((contextTokens ?? 0) >= DEFAULT_STALE_KEEP_TOKENS) {
+    if ((contextTokens ?? 0) > HIGH_CONTEXT_TOKENS) {
       const lastKeepAt = (await $.state.get(LAST_KEEP)).value
       const pendingAt = isKnown(pending) ? pending.at : undefined
       const keepAt = Math.max(lastKeepAt ?? (last?.isOurs ? last.at : -Infinity), pendingAt ?? -Infinity)
       if (now - keepAt >= STALE_KEEP_MAX_AGE_MS) {
-        lines.push(HIGH_CONTEXT_NOTICE)
+        lines.unshift(HIGH_CONTEXT_NOTICE)
       }
     }
     if (last) {

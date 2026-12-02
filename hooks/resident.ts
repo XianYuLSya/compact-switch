@@ -18,7 +18,7 @@ export const HINT =
 
 /** 单项常驻内容读取情况。 */
 export type ResidentPart = {
-  /** 核心目标 / 入口 / 角色卡 / 看板顶 */
+  /** 核心目标 / 入口 / 角色卡 / 阶段单关 / 看板顶 */
   label: string
   /** 读的文件路径；纯内存目标或未找到目录时为空。 */
   path: string
@@ -364,6 +364,24 @@ export async function buildResident(
       })
       if (!restore) blocks.push(`――― 看板顶（${config.board}）―――\n读不到：${got.error}`)
     } else {
+      const role = config.role?.trim()
+      const rolePath = parts.find(part => part.isRead && part.label === `角色卡 ${role}`)?.path
+      const firstLine = got.text.trimStart().split(/\r?\n/, 1)[0] ?? ''
+      const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1]
+      if (rolePath && stage) {
+        const roleDir = rolePath.slice(0, Math.max(rolePath.lastIndexOf('/'), rolePath.lastIndexOf('\\')) + 1)
+        const stageName = `${stage}.md`
+        const entries = await $.fs.list(roleDir).catch(() => [])
+        if (entries.some(entry => entry.kind === 'file' && entry.name === stageName)) {
+          const stagePath = joinPath(roleDir, stageName)
+          const stageFile = await readFile($, stagePath)
+          if ('text' in stageFile && stageFile.text.trim()) {
+            const label = `阶段单关 ${role}/${stage}`
+            parts.push({ label, path: stagePath, chars: countChars(stageFile.text), isRead: true })
+            blocks.push(`――― ${label}（${stagePath}）―――\n${stageFile.text}`)
+          }
+        }
+      }
       const top = boardTop(got.text)
       parts.push({
         label: '看板顶',

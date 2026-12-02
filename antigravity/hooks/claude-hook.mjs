@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  buildResidentPayload, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
+  buildResidentPayload, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
   resolveClaudeTranscriptPath, resolveHomeDir, sameClaudePath, startClaudeTurn, updateClaudeSessionState,
 } from '../src/core.mjs';
 
@@ -60,19 +60,25 @@ export function runClaudeHook(payload, env = process.env) {
     const clean = deliveryMatches && stage === 'clean' && event === 'UserPromptSubmit';
     const recovered = boundary && boundary !== state.lastClaudeRecoveryBoundary &&
       (event === 'UserPromptSubmit' || payload.source === 'compact');
-    if (!clean && !recovered && !(event === 'UserPromptSubmit' && state.armImmediateInject)) return {};
-
-    const text = buildResidentPayload({ ...state, goal: state.goal || state.autoGoal }, env, {
-      includeContinuePrompt: false,
-    }).text;
-    if (!text) return {};
-    if (recovered) {
-      state.lastClaudeRecoveryBoundary = boundary;
-      state.compactionCount += 1;
+    const warning = event === 'UserPromptSubmit' && !state.paused && !/^\s*\/compact\b/.test(payload.prompt)
+      ? highContextWarning(transcript.latestContextTokens)
+      : '';
+    let text;
+    if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
+      text = buildResidentPayload({ ...state, goal: state.goal || state.autoGoal }, env, {
+        includeContinuePrompt: false,
+      }).text;
+      if (text) {
+        if (recovered) {
+          state.lastClaudeRecoveryBoundary = boundary;
+          state.compactionCount += 1;
+        }
+        if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
+        state.armImmediateInject = false;
+      }
     }
-    if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
-    state.armImmediateInject = false;
-    return { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
+    const additionalContext = [warning, text].filter(Boolean).join('\n\n');
+    return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
   }) ?? {};
 }
 

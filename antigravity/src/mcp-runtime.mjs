@@ -440,7 +440,6 @@ export function createMcpRuntime(core, {
       const nowMs = Math.max(appNow(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
       state.keep = keep;
       state.keepUpdatedAt = new Date(nowMs).toISOString();
-      state.lastStaleKeepWarnTokens = 0;
       state.pendingContinuePrompt = requestedContinue;
       state.lastRecoveryModelStepIndex = null;
       state.pendingCompact = {
@@ -710,9 +709,9 @@ export function createMcpRuntime(core, {
 
     const stale = staleKeepWarning(state, current, env);
     const lines = [
+      ...(stale ? [stale] : []),
       `压缩开关（${hostTitle} v${PLUGIN_VERSION}）｜会话：${convId}${transcript.model ? `｜模型：${transcript.model}` : ''}`,
       `- 当前上下文用量：${ctxStr}`,
-      ...(stale ? [stale] : []),
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
       `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
       `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ board=${state.board ?? '未设'}`,
@@ -771,7 +770,6 @@ export function createMcpRuntime(core, {
       if (writesKeep) {
         state.keep = args.keep;
         state.keepUpdatedAt = new Date().toISOString();
-        state.lastStaleKeepWarnTokens = 0;
       }
       if (changed || writesKeep) saveSessionState(convId, state, env, host);
       const writesState = typeof args.goal === 'string' || writesKeep || typeof args.role === 'string' ||
@@ -799,7 +797,6 @@ export function createMcpRuntime(core, {
     const now = new Date().toISOString();
     state.keep = keep;
     state.keepUpdatedAt = now;
-    state.lastStaleKeepWarnTokens = 0;
     if (handoverCleanup) {
       state.pendingHandoverOptions = handoverCleanup;
     }

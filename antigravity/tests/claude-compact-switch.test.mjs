@@ -16,6 +16,7 @@ import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
 const keep = '  原样\r\n下一步 🧪\n ';
 const goal = ' 原始目标\n逐字保留 ';
+const highContextNotice = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -144,6 +145,16 @@ test('Claude-only reuses the installed App runtime and safely retires an earlier
 
 test('Claude MCP uses its own session and restores the exact goal and keep once, per native boundary', async t => {
   const box = sandbox(t);
+  const roleDir = path.join(box.base, 'work-workflow', 'team', 'planner-lead');
+  const rolePath = path.join(roleDir, '角色.md');
+  const stagePath = path.join(roleDir, 'end.md');
+  const board = path.join(box.base, '索引.md');
+  fs.mkdirSync(roleDir, { recursive: true });
+  fs.writeFileSync(rolePath, '领队卡');
+  fs.writeFileSync(stagePath, '收尾原话');
+  fs.writeFileSync(board, '# 当前处于交付-end阶段');
+  box.env.COMPACT_SWITCH_SKILL_DIR = path.join(box.base, 'work-workflow');
+  box.env.COMPACT_SWITCH_ROLE_PATTERN = 'team/{role}/角色.md';
   const a = session(box);
   const b = session(box);
   const runtime = createMcpRuntime(core, {
@@ -151,7 +162,7 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
       ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1',
     },
   });
-  await runtime.handleToolCall('compact_switch_compact', { keep, goal, mode: 'inject_now' },
+  await runtime.handleToolCall('compact_switch_compact', { keep, goal, role: 'planner-lead', board, mode: 'inject_now' },
     { params: { _meta: { 'antigravity.google/conversation_id': b.id } } });
   assert.equal(a.load().keep, keep);
   assert.equal(b.load().keep, undefined);
@@ -161,6 +172,11 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   const first = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
   assert.ok(first.additionalContext.includes(goal));
   assert.ok(first.additionalContext.includes(keep));
+  assert.ok(first.additionalContext.endsWith([
+    `――― 角色卡 planner-lead（${rolePath}）―――\n领队卡`,
+    `――― 阶段单关 planner-lead/end（${stagePath}）―――\n收尾原话`,
+    `――― 看板顶（${board}）―――\n# 当前处于交付-end阶段`,
+  ].join('\n\n')));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
 
@@ -170,6 +186,22 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   writeJson(path.join(box.home, '.claude', 'sessions', '101.json'), { cwd: box.cwd, pid: 101, sessionId: b.id });
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.cwd, env, pid: 101 }), b.id);
   assert.equal(core.resolveClaudeCallerSession({ cwd: box.base, env, pid: 101 }), undefined);
+});
+
+test('Claude UserPromptSubmit warns above 120k and clears the warning on a native compact boundary', t => {
+  const { hook, append } = session(sandbox(t));
+  const usage = input_tokens => append({ type: 'assistant', message: { usage: { input_tokens } } });
+  const submit = (prompt = '继续') => hook('UserPromptSubmit', { prompt });
+  usage(120000);
+  assert.deepEqual(submit(), {});
+  usage(120001);
+  assert.deepEqual(submit(), { hookSpecificOutput: {
+    hookEventName: 'UserPromptSubmit', additionalContext: highContextNotice,
+  } });
+  assert.deepEqual(submit('/compact'), {});
+  append({ type: 'system', subtype: 'compact_boundary' });
+  assert.equal(submit().hookSpecificOutput.additionalContext, `${core.GOAL_MARK}\nseed`);
+  assert.deepEqual(submit(), {});
 });
 
 test('installed Claude MCP replies to empty compact with saved progress and refuses a closed session', async t => {
