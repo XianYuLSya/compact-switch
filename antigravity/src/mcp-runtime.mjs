@@ -313,9 +313,9 @@ export function createMcpRuntime(core, {
     loadSessionState,
     normalizeHandoverCleanupOptions,
     performProactiveHandover,
+    readRoleRecoveryFiles,
     resolveClaudeCallerSession,
     resolveFutureAideTurnSession,
-    resolveRoleFiles,
     resolveSessionRole,
     safeReadTextFile,
     saveSessionState,
@@ -547,7 +547,8 @@ export function createMcpRuntime(core, {
     if (!directory) return false;
     try {
       const role = resolveSessionRole(state, env);
-      const card = role && safeReadTextFile(resolveRoleFiles(role, env).rolePath);
+      const roleCard = role ? readRoleRecoveryFiles(role, env, { fallbackToEntry: false })
+        .filter(read => read.ok).map(read => read.text).join('\n\n') : '';
       writeJsonAtomically(path.join(directory, 'compact-switch-request.json'), {
         version: 1,
         host,
@@ -560,7 +561,7 @@ export function createMcpRuntime(core, {
         slashCommand: pending.slashCommand,
         continuePrompt: args.continuePrompt || null,
         keepChars,
-        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard: card?.ok ? card.text : '' },
+        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard },
         requestedAt: new Date().toISOString(),
       });
       return true;
@@ -771,7 +772,9 @@ export function createMcpRuntime(core, {
         state.lastStaleKeepWarnTokens = 0;
       }
       if (changed || writesKeep) saveSessionState(convId, state, env, host);
-      if (args.restore !== true && (typeof args.goal === 'string' || writesKeep)) {
+      const writesState = typeof args.goal === 'string' || writesKeep || typeof args.role === 'string' ||
+        typeof args.board === 'string' || typeof args.paused === 'boolean';
+      if (writesState && args.restore !== true && args.diagnose !== true) {
         return { content: [{ type: 'text', text: saved }] };
       }
       const resident = buildResidentPayload(state, env, {

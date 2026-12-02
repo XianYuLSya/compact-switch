@@ -32,8 +32,9 @@ import {
   saveSessionState,
 } from '../src/core.mjs';
 import * as core from '../src/core.mjs';
-import { buildAppCompactManifest, COMPACT_CARD_RESULT_META, createMcpRuntime } from '../src/mcp-runtime.mjs';
+import { appCompactAccess, buildAppCompactManifest, COMPACT_CARD_RESULT_META, createMcpRuntime } from '../src/mcp-runtime.mjs';
 import {
+  installAntigravityAppPlugin,
   installAntigravityCompactSwitch,
   refreshAntigravityMcpServer,
   upsertCodexConfigToml,
@@ -609,6 +610,91 @@ test('board limit defaults to 1500 and stale keep warnings honor token and time 
   assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
   write(6, 250000);
   assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
+});
+
+test('maps managed caller role names with prefixes, aliases, suffixes and numbering', () => {
+  const names = {
+    boss: ['boss', 'Boss', 'BOSS'],
+    'planner-lead': ['领队', '领队1', '领队 / 主策', '分域领队1', '总装领队 / 主策-交付2', '主策', '主策-五期优化'],
+    reviewer: ['审查员', '审查官', '审查官-高危', '审查员-方案', '审查员-高危2', '审查官-发版3', '督察1', '审查员 / 督察_1'],
+    builder: ['执行师', '后端执行师7', '后端执行师-销单1', '前端执行师', '前端主创', '前端设计师1', '前端执行师 / 主创'],
+    scout: ['调查员', '调查员1', '调查员-摸底'],
+    'Custom_Role-2': ['Custom_Role-2'],
+  };
+  for (const [expected, callers] of Object.entries(names)) {
+    for (const caller of callers) {
+      assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: caller }), expected, caller);
+    }
+  }
+});
+
+test('resident and managed recovery prepend a custom entry and skip the default index when the role card exists', async t => {
+  const home = testDirectory(t, 'cs-role-entry-');
+  const skillDir = path.join(home, 'workflow');
+  const config = path.join(home, '.agents', 'compact-switch', 'config.json');
+  const entry = path.join(skillDir, '全岗通用.md');
+  const card = path.join(skillDir, 'team', 'builder', '角色.md');
+  const entryText = '  全岗通用原文\r\n第二行  ';
+  const cardText = '  角色卡原文\r\n第二行  ';
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.mkdirSync(path.dirname(card), { recursive: true });
+  fs.writeFileSync(entry, entryText);
+  fs.writeFileSync(card, cardText);
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '纯索引');
+  const cases = [
+    ['全岗通用.md', [['入口', entry, entryText], ['角色卡 builder', card, cardText]]],
+    ['SKILL.md', [['角色卡 builder', card, cardText]]],
+    ['team/builder/角色.md', [['角色卡 builder', card, cardText]]],
+  ];
+  for (const [index, [entryFile, expected]] of cases.entries()) {
+    const turn = path.join(home, `turn-${index}`);
+    fs.mkdirSync(turn);
+    fs.writeFileSync(config, JSON.stringify({ skillDir, entryFile, roleFilePattern: 'team/{role}/角色.md' }));
+    const env = {
+      HOME: home, USERPROFILE: home, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
+      FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-builder', FUTUREAIDE_CALLER_ROLE: '后端执行师-销单1',
+    };
+    const resident = buildResidentPayload({}, env);
+    assert.deepEqual(resident.parts.map(({ label, path, ok }) => [label, path, ok]),
+      expected.map(([label, file]) => [label, file, true]), entryFile);
+    assert.equal(resident.text, expected.map(([label, file, body]) => `――― ${label}（${file}）―――\n${body}`).join('\n\n'), entryFile);
+
+    const runtime = createMcpRuntime(core, { env, cwd: home, argv: [] });
+    const reply = await runtime.handleToolCall('compact_switch_compact', { keep: '下一步' });
+    assert.equal(reply.structuredContent.managedRequestWritten, true, entryFile);
+    const request = JSON.parse(fs.readFileSync(path.join(turn, 'compact-switch-request.json'), 'utf8'));
+    assert.equal(request.recovery.roleCard, expected.map(([, , body]) => body).join('\n\n'), entryFile);
+  }
+});
+
+test('role, board and paused status writes return only the save acknowledgement', async t => {
+  const home = testDirectory(t, 'cs-status-binding-');
+  const board = path.join(home, 'board.md');
+  const card = path.join(home, 'boss.md');
+  fs.writeFileSync(board, '看板原文');
+  fs.writeFileSync(card, '角色卡原文');
+  const env = {
+    HOME: home, USERPROFILE: home, COMPACT_SWITCH_SKILL_DIR: home, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md',
+  };
+  const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'antigravity'] });
+  const status = args => runtime.handleToolCall('compact_switch_status', args);
+  for (const args of [{ role: 'boss', board }, { role: 'boss' }, { board }, { paused: true }]) {
+    assert.deepEqual(await status(args), { content: [{ type: 'text', text: '已保存' }] });
+  }
+  const recovery = await status({ role: 'boss', restore: true });
+  assert.match(recovery.content[0].text, /角色卡原文[\s\S]*看板原文/);
+  const diagnosis = await status({ goal: '排障目标', keep: '排障快照', paused: true, diagnose: true });
+  assert.match(diagnosis.content[0].text, /守护状态：已暂停/);
+  assert.match(diagnosis.content[0].text, /锁定总目标：排障目标/);
+});
+
+test('app installation records its source repository and remains accessible', t => {
+  const home = testDirectory(t, 'cs-app-repo-meta-');
+  const { targetRoot, manifestPath, nodeExec } = installAntigravityAppPlugin({ homeDir: home });
+  const meta = JSON.parse(fs.readFileSync(path.join(targetRoot, 'repo-meta.json'), 'utf8'));
+  assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, sourceRoot: path.resolve(ROOT, '..') });
+  const access = appCompactAccess(core, { HOME: home, USERPROFILE: home }, targetRoot, nodeExec);
+  assert.equal(access.manifestPath, manifestPath);
 });
 
 test('FutureAide resolves only its own turn and writes a compact request without starting the CLI daemon', async t => {

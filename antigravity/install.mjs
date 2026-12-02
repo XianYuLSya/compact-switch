@@ -239,6 +239,11 @@ export function installAntigravityAppPlugin({
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.copyFileSync(from, to);
   }
+  writeJsonAtomically(path.join(targetRoot, 'repo-meta.json'), {
+    name: 'compact-switch',
+    version: PLUGIN_VERSION,
+    sourceRoot: path.resolve(SRC_ROOT, '..'),
+  });
 
   // Write hooks.json using explicit nodeExec so Windows cmd /c works regardless of GUI PATH
   const hookCmd = `"${nodeExec}" hooks/hook-runner.mjs`;

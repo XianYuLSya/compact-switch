@@ -137,11 +137,11 @@ export function resolveDefaultCallerRole(env = process.env) {
   const raw = String(env.COMPACT_SWITCH_ROLE || '').trim();
   if (raw && /^[A-Za-z0-9_-]+$/.test(raw)) return raw;
   const role = String(env.FUTUREAIDE_CALLER_ROLE || '').trim();
-  if (/^(领队(?:\s*\/\s*主策)?|主策)$/.test(role)) return 'planner-lead';
-  if (/^(审查员|审查官)\d*$/.test(role)) return 'reviewer';
-  if (/^(?:后端|前端)?执行师\d*$/.test(role)) return 'builder';
-  if (/^调查员\d*$/.test(role)) return 'scout';
-  if (role === 'Boss') return 'boss';
+  if (/^boss$/i.test(role)) return 'boss';
+  if (/^(?:(?:分域|总装)?领队(?:\s*\/\s*主策)?|主策)(?:[-_][^\s]+)?\d*$/.test(role)) return 'planner-lead';
+  if (/^(?:审查[员官]|督察)(?:(?:\s*\/\s*[^\s]+)|(?:[-_][^\s]+))*\d*$/.test(role)) return 'reviewer';
+  if (/^(?:前端|后端)?(?:执行师|主创|设计师)(?:(?:\s*\/\s*[^\s]+)|(?:[-_][^\s]+))*\d*$/.test(role)) return 'builder';
+  if (/^调查员(?:[-_][^\s]+)?\d*$/.test(role)) return 'scout';
   if (/^[A-Za-z0-9_-]+$/.test(role)) return role;
   return undefined;
 }
@@ -2636,6 +2636,31 @@ export function resolveSessionRole(state, env = process.env) {
   return state.role || (isFutureAideManagedCli(env) ? resolveDefaultCallerRole(env) : undefined);
 }
 
+export function readRoleRecoveryFiles(role, env = process.env, { fallbackToEntry = true } = {}) {
+  const { configured, note, rolePath, roleError, entryPath, entryError } = resolveRoleFiles(role, env);
+  const roleLabel = `角色卡 ${role}`;
+  if (!configured) return [{ label: roleLabel, ok: false, error: note || '未配置角色目录' }];
+
+  const roleCard = [roleLabel, rolePath, roleError];
+  const entry = ['入口', entryPath, entryError];
+  const separateEntry = entryPath && path.basename(entryPath).toLowerCase() !== 'skill.md' &&
+    (!rolePath || path.relative(entryPath, rolePath) !== '');
+  const files = separateEntry ? [entry, roleCard] : [roleCard];
+  if (!separateEntry && fallbackToEntry) files.push(entry);
+
+  const reads = [];
+  for (const [label, file, error] of files) {
+    if (error) {
+      reads.push({ label, ok: false, error });
+    } else if (file) {
+      const read = safeReadTextFile(file);
+      reads.push({ label, path: file, ...read });
+      if (!separateEntry && read.ok) break;
+    }
+  }
+  return reads;
+}
+
 export function buildResidentPayload(state, env = process.env, {
   includeContinuePrompt = true,
   restore = false,
@@ -2665,29 +2690,9 @@ export function buildResidentPayload(state, env = process.env, {
 
   const role = resolveSessionRole(state, env);
   if (role) {
-    const resolved = resolveRoleFiles(role, env);
-    if (!resolved.configured) {
-      parts.push({ label: `角色卡 ${role}`, chars: 0, ok: false, note: resolved.note || '未配置角色目录' });
-    } else {
-      for (const [label, file, error] of [
-        [`角色卡 ${role}`, resolved.rolePath, resolved.roleError],
-        ['入口', resolved.entryPath, resolved.entryError],
-      ]) {
-        if (error) {
-          parts.push({ label, chars: 0, ok: false, note: error });
-          continue;
-        }
-        if (!file) continue;
-        const read = safeReadTextFile(file);
-        if (!read.ok) {
-          parts.push({ label, path: file, chars: 0, ok: false, note: read.error });
-          continue;
-        }
-        const body = read.text;
-        blocks.push(`――― ${label}（${file}）―――\n${body}`);
-        parts.push({ label, path: file, chars: [...body].length, ok: true });
-        break;
-      }
+    for (const { label, path: file, ok, text, error } of readRoleRecoveryFiles(role, env)) {
+      if (ok) blocks.push(`――― ${label}（${file}）―――\n${text}`);
+      parts.push({ label, ...(file ? { path: file } : {}), chars: ok ? [...text].length : 0, ok, ...(!ok && { note: error }) });
     }
   }
 
