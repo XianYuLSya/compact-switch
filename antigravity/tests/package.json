@@ -1,0 +1,8 @@
+{
+  "name": "compact-switch-tests",
+  "private": true,
+  "devDependencies": {
+    "@babel/parser": "^7.0.0",
+    "@babel/traverse": "^7.0.0"
+  }
+}

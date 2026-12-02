@@ -142,7 +142,7 @@ async function runInExitingWorker(f, count, advance = 0) {
   `;
   const result = await promisify(execFile)(process.execPath,
     ['--input-type=module', '-e', script, f.job.ticket, String(f.timing.nowMs() + advance)],
-    { env: { ...process.env, ...f.env }, timeout: 5000 });
+    { env: { ...process.env, ...f.env }, timeout: 5000, windowsHide: true });
   return JSON.parse(result.stdout);
 }
 

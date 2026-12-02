@@ -209,7 +209,7 @@ test('status and restore work in a read-only process and an interleaved status u
     CS_ARGS: JSON.stringify({ conversationId: id, ticket: pending.ticket, transcriptPath }),
   };
   const exec = (source, options = []) => execFileSync(process.execPath,
-    [...options, '--input-type=module', '-e', source], { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000 }).trim();
+    [...options, '--input-type=module', '-e', source], { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
   const readOnly = exec(`
     const core = await import(process.env.CS_CORE);
     const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
@@ -1994,6 +1994,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
           ANTIGRAVITY_CONVERSATION_ID: envConvId,
         },
         encoding: 'utf8',
+        windowsHide: true,
       }
     );
     const cliParsed = JSON.parse(cliStdout);
@@ -2017,6 +2018,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
             ANTIGRAVITY_CONVERSATION_ID: envConvId,
           },
           encoding: 'utf8',
+          windowsHide: true,
         }
       );
       const parsedOut = JSON.parse(stdout);

@@ -113,7 +113,7 @@ function interposeWindowsSwaps(t, file, ...revisions) {
     if (options?.env?.CS_REPLACE_TARGET === file && revisions.length) {
       fs.writeFileSync(file, revisions.shift());
     }
-    return spawnSync(command, args, options);
+    return spawnSync(command, args, { ...options, windowsHide: true });
   });
   syncBuiltinESMExports();
   t.after(() => {
