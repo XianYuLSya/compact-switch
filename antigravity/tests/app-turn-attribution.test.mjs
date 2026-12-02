@@ -257,13 +257,15 @@ test('pure resume Stops use native boundaries across repeated text and inserted 
   const second = user(8, '继续', { turnId: 'second-turn' });
   f.write(first, failed, summary(7), second);
 
-  f.stop({});
   f.stop({ inputStepIndex: 8, turnId: 'first-turn' });
   assert.equal(f.read().resumeStops, undefined);
+  f.stop({});
+  const activeStop = { stepIndex: 8, turnId: 'second-turn', attemptNo: 2, outcome: 'failed' };
+  assert.deepEqual(f.read().resumeStops, [activeStop]);
   f.stop({ inputStepIndex: 5 });
-  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'failed' }]);
+  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'failed' }, activeStop]);
   f.stop({ inputStepIndex: 5, terminationReason: 'USER_CANCELED' });
-  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'cancelled' }]);
+  assert.deepEqual(f.read().resumeStops, [{ stepIndex: 5, turnId: 'first-turn', attemptNo: 1, outcome: 'cancelled' }, activeStop]);
   f.start();
   await assertWaiting(f);
   f.write(first, failed, summary(7), second, planner(9, { turnId: 'second-turn' }));

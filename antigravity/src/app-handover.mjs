@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import {
   appCompactNativeActive as nativeActive,
-  appCompactResumeText,
   appCompactStopOutcome,
   appRpcDelivery,
+  appSourceDeliveryEvidence,
   bindAppHandoverTarget,
-  buildAppHandoverPrompt,
   getAppCompactConversation,
   hasAppNativePrefixThrough,
   isSafeConversationId,
@@ -15,6 +14,7 @@ import {
   postAppConversationService,
   readAppCompactTranscript,
   readAppCompactTurn,
+  readAppHandoverInputs,
   recordLegacyAppHandoverTarget,
   runAppCompactJobEffect,
   scannedLegacyAppHandoverTargetId,
@@ -96,24 +96,11 @@ function reliablyEmpty(transcript) {
   return transcript.steps.length === 0 && (transcript.missing === true || denseFromZero(transcript));
 }
 
-function targetTurns(job, transcript, legacy) {
-  const byText = new Map();
-  if (legacy) byText.set(buildAppHandoverPrompt({ job }).trim(), { count: 0, watermark: -1 });
-  else {
-    for (const attempt of job.targetAttempt?.attempts ?? []) {
-      byText.set(buildAppHandoverPrompt({ job, attemptNo: attempt.count }).trim(), attempt);
-    }
-  }
+function targetTurns(job, transcript, { allowLaterInputs = false } = {}) {
+  const { receipts, otherInput } = readAppHandoverInputs(job, transcript);
   const turns = [];
-  let otherInput;
-  const inputs = transcript.steps.filter(step => step.isTurnInput);
-  for (const input of inputs) {
-    const attempt = byText.get(input.text);
-    if (!attempt || input.stepIndex <= attempt.watermark ||
-        turns.some(turn => turn.attempt.count === attempt.count)) {
-      otherInput = input;
-      break;
-    }
+  for (const { input, attempt } of receipts) {
+    if (!allowLaterInputs && otherInput && input.stepIndex > otherInput.stepIndex) break;
     const turn = readAppCompactTurn(transcript, input);
     const planner = turn.steps.filter(step => isPlanner(step) && ['DONE', 'RUNNING'].includes(step.status));
     const model = effectiveModel(job.createIntent?.sourceModel);
@@ -150,7 +137,7 @@ function targetState(job, target, transcript, legacy) {
     return { result: waiting('target_model_mismatch') };
   }
   if (!transcript.complete && transcript.missing !== true) return { result: waiting('target_transcript_unavailable') };
-  const { turns, otherInput } = targetTurns(job, transcript, legacy);
+  const { turns, otherInput } = targetTurns(job, transcript);
   if (turns.some(turn => turn.cancelled)) return { result: superseded('target_cancelled') };
   const verified = turns.find(turn => turn.verified && !turn.cancelled);
   if (verified) return { verified, otherInput };
@@ -170,12 +157,13 @@ function sourceState(job, conversation, transcript) {
   if (!transcript.complete || transcript.lastStepIndex < job.armedAtStepIndex) return waiting('source_transcript_unavailable');
   const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex);
   let compacts = 0;
-  const legacyResume = job.resumeAttempt && appCompactResumeText({ opRef: job.opRef, purpose: job.resumeAttempt.purpose });
+  const resumes = new Set(appSourceDeliveryEvidence(job, transcript).turns
+    .filter(({ purpose }) => purpose === 'resume').map(({ input }) => input.stepIndex));
   for (const step of steps.filter(step => step.isTurnInput)) {
     if (step.text === '/compact' && step.stepIndex > job.compactAttempt?.firstWatermark &&
         compacts < job.compactAttempt.count) {
       compacts++;
-    } else if (step.text !== legacyResume || step.text === undefined) {
+    } else if (!resumes.has(step.stepIndex)) {
       return superseded('source_user_input');
     }
   }
@@ -504,6 +492,7 @@ async function sendTarget(key, job, source, target) {
   const now = key.timing.nowMs();
   const attempt = {
     count: (prior?.count ?? 0) + 1,
+    plain: true,
     sentAtMs: now,
     watermark: target.transcript.lastStepIndex,
     outcome: 'unknown',
@@ -693,7 +682,7 @@ export async function readAppCompactTargetResolution({
     const transcript = readTranscript({ conversationId: id, env });
     if (nativeActive(transcript)) return unresolved('target_not_idle');
     if (!denseFromZero(transcript) && !reliablyEmpty(transcript)) return unresolved('target_steps_unconfirmed');
-    const { turns } = targetTurns(job, transcript, legacy);
+    const { turns } = targetTurns(job, transcript, { allowLaterInputs: !legacy });
     const unsettled = (job.targetAttempt?.attempts ?? []).filter(attempt =>
       !['not_sent', 'rejected'].includes(attempt.outcome) || turns.some(turn => turn.attempt.count === attempt.count));
     const settled = turn => turn.terminal || turn.cancelled || turn.failed;

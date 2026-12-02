@@ -75,7 +75,7 @@ function observeSource(job, transcript, env) {
   });
   const checkpoint = [...steps].reverse().find(step => step.type === 'CHECKPOINT' &&
     step.status === 'DONE' && step.source === 'SYSTEM' && compactInputs.some(input => input.stepIndex < step.stepIndex));
-  const inherited = core.readAppInheritedSourceDeliveries({ job, transcript, env });
+  const inherited = core.readAppInheritedDeliveries({ job, transcript, env });
   const delivery = core.appSourceDeliveryEvidence(job, transcript);
   const nativeCancelled = step => step.type !== 'CHECKPOINT' && (cancelled.test(step.type) || cancelled.test(step.status));
   const turns = delivery.turns.filter(({ input }) =>
@@ -97,7 +97,7 @@ function observeSource(job, transcript, env) {
   for (const input of inputs) {
     if (recognized.has(input.stepIndex) || delivery.unverified.has(input.stepIndex) ||
       inherited.unverified.has(input.stepIndex)) continue;
-    if (!inheritedInput(job, input, inherited.steps)) {
+    if (!inherited.steps.has(input.stepIndex)) {
       otherInput ??= input;
       continue;
     }
@@ -127,14 +127,6 @@ function observeSource(job, transcript, env) {
   const resume = turns.find(turn => turn.started);
   return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns,
     missingPriorPlain: inherited.missingPlain };
-}
-
-function inheritedInput(job, input, inheritedSteps) {
-  if (inheritedSteps.has(input.stepIndex)) return true;
-  if (!input.text || !job.routingDependencies?.length) return false;
-  const header = core.parseAppHandoverHeader(input.text);
-  return header && job.routingDependencies.some(({ conversationId, opRef }) =>
-    header.sourceConversationId === conversationId && header.opRef === opRef);
 }
 
 function sourceInterruption(observed) {

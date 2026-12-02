@@ -67,6 +67,8 @@ const terminal = step_index => ({ step_index, type: 'PLANNER_RESPONSE', source: 
 const checkpoint = (step_index, status = 'DONE') => ({ step_index, type: 'CHECKPOINT', source: 'SYSTEM', status });
 const nativePrompt = text =>
   `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfixture context\n</ADDITIONAL_METADATA>`;
+const legacyHandoverPrompt = (job, attemptNo) => core.buildAppHandoverPrompt({ job }).replace('\n',
+  ` source=${job.conversationId} ref=${job.opRef}${attemptNo === undefined ? '' : ` attempt=${attemptNo}`}\n`);
 
 test('a pure App resume does not become the initial user goal', t => {
   const env = fixture(t);
@@ -487,12 +489,13 @@ test('native transcript preserves literal request and metadata tags in ordinary 
 test('only recognized first-line handovers extract a marked goal', t => {
   const env = fixture(t);
   const job = issue(env);
-  const prompt = core.buildAppHandoverPrompt({ job });
+  const prompt = legacyHandoverPrompt(job);
   assert.deepEqual(core.parseAppHandoverHeader(`<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`), {
     sourceConversationId: 'source', opRef: job.opRef,
   });
   assert.equal(core.extractCleanUserRequest(nativePrompt(prompt)), job.state.goal);
   assert.equal(core.extractCleanUserRequest(prompt), job.state.goal);
+  assert.equal(core.extractCleanUserRequest(core.buildAppHandoverPrompt({ job })), job.state.goal);
   assert.equal(core.parseAppHandoverHeader(`quote\n${prompt}`), undefined);
   assert.equal(core.parseAppHandoverHeader(prompt.replace('source=source', 'source=..')), undefined);
   assert.equal(core.parseAppHandoverHeader(prompt.replace(job.opRef, job.opRef + ' trailing')), undefined);
@@ -511,7 +514,7 @@ test('first target hook binds before the create reply, suppresses first delivery
   const sourceStatePath = core.saveSessionState('source', state, env);
   const sourceState = fs.readFileSync(sourceStatePath, 'utf8');
   const job = prepareHandover(env);
-  const prompt = core.buildAppHandoverPrompt({ job });
+  const prompt = legacyHandoverPrompt(job);
   const content = nativePrompt(prompt);
   const conversationId = 'target';
   const transcriptPath = writeTranscript(env, conversationId, []);
@@ -555,7 +558,7 @@ test('selected target hook suppresses the delivered body and waits for a contigu
     targetAttempt: { count: 1, watermark: -1 },
   }) });
   assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: 'selected' }).status, 'ok');
-  const prompt = core.buildAppHandoverPrompt({ job, attemptNo: 1 });
+  const prompt = legacyHandoverPrompt(job, 1);
   const hook = (conversationId, rows) => core.evaluateHookPayload({
     conversationId, transcriptPath: writeTranscript(env, conversationId, rows), lastUserInput: nativePrompt(prompt),
     hookEventName: 'PreInvocation', contextSummary: '<CONTEXT_SUMMARY>Fixture summary</CONTEXT_SUMMARY>',
@@ -587,7 +590,7 @@ test('forged, non-first and superseded automatic prompts cannot bind or enter le
     ...fixture(t), ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1', ANTIGRAVITY_CSRF_TOKEN: 'fixture-only',
   };
   const job = legacyJob(env, issue(env, { state: { keep: keep + '\n【压缩开关 · 主动换新接力会话】（接棒自原会话 `source`）' } }));
-  const prompt = core.buildAppHandoverPrompt({ job });
+  const prompt = legacyHandoverPrompt(job);
   assert.equal(core.extractHandoverSourceId(prompt), undefined);
   const candidates = [
     ['no-intent', prompt, []],
@@ -619,7 +622,7 @@ for (const stage of ['ready', 'model_unavailable']) {
   test(`handover intent at ${stage} cannot bind a first target`, t => {
     const env = fixture(t);
     const job = prepareHandover(env, legacyJob(env), stage);
-    const prompt = core.buildAppHandoverPrompt({ job });
+    const prompt = legacyHandoverPrompt(job);
     const conversationId = 'copied-prompt';
     const transcriptPath = writeTranscript(env, conversationId, [explicit(0, prompt)]);
 
@@ -690,14 +693,15 @@ test('each dispatched attempt must settle before the same task can leave its cur
       assert.equal(core.selectAppCompactExecution({ ...key, executionConversationId: destination }).status, 'ok');
       const send = inbound ? core.sendAppHandoverPrompt : core.sendAppCompactResume;
       const firstIndex = inbound ? 0 : 5;
-      const journal = [];
       for (const count of [1, 2]) {
-        journal.push({ count, attemptNo: count, watermark: firstIndex - 1, outcome: 'unknown',
-          ...(!inbound && { plain: true }) });
-        core.updateAppCompactJob({ ...key, update: () => ({ [field]: { ...journal.at(-1), attempts: journal } }) });
+        const record = { count, attemptNo: count, watermark: firstIndex - 1, outcome: 'unknown' };
+        core.updateAppCompactJob({ ...key, update: current => ({
+          [field]: { ...record, attempts: [...(current[field]?.attempts ?? []), record] },
+        }) });
         await assert.rejects(send({ ...key, targetId: destination, attemptNo: count }), { statusCode: 429 });
       }
       assert.deepEqual(deliveries.map(entry => entry.cascadeId), [destination, destination]);
+      assert.ok(core.readAppCompactJob(key)[field].attempts.every(attempt => attempt.plain === true));
       if (!inbound) assert.deepEqual(deliveries.map(entry => entry.items), [[{ text: '继续' }], [{ text: '继续' }]]);
       const firstInput = explicit(firstIndex, deliveries[0].items[0].text);
       const tools = { ...terminal(firstIndex + 1), model: 'fixture-model', tool_calls: [{}] };
@@ -816,7 +820,7 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   assert.equal(requests[3].url, '/product.v1.ConversationService/GetConversation');
 
   const handover = prepareHandover(env, newer);
-  const content = nativePrompt(core.buildAppHandoverPrompt({ job: handover }));
+  const content = nativePrompt(legacyHandoverPrompt(handover));
   const transcriptPath = writeTranscript(env, 'target', [explicit(0, content)]);
   assert.deepEqual(core.evaluateHookPayload({ conversationId: 'target', transcriptPath, lastUserInput: content }, env), {});
   const target = core.loadSessionState('target', env);
@@ -840,5 +844,5 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'ok');
   assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'attempt_already_dispatched');
   assert.equal(requests.length, 7);
-  assert.deepEqual(requests[6].body, { cascadeId: targetId, items: [{ text: core.buildAppHandoverPrompt({ job: narrow, attemptNo: 1 }) }] });
+  assert.deepEqual(requests[6].body, { cascadeId: targetId, items: [{ text: core.buildAppHandoverPrompt({ job: narrow }) }] });
 });

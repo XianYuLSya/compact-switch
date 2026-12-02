@@ -787,6 +787,43 @@ test('an installed Stop hook records scoped cancellation or failure for a source
   });
 });
 
+test('an identifier-free Stop settles the second source resume after a rejected first input', async t => {
+  for (const terminationReason of ['USER_CANCELED', 'ERROR']) await t.test(terminationReason, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    const sent = [];
+    const cancelled = terminationReason === 'USER_CANCELED';
+    f.start({
+      getConversation: async () => ({ id: owned, state: { runState: idle } }),
+      sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+      sendResume: async ({ attemptNo }) => {
+        const stepIndex = f.user(owned, '继续', attemptNo === 1 ? 'REJECTED' : 'DONE');
+        sent.push({ attemptNo, stepIndex });
+        if (attemptNo === 2) {
+          const transcriptPath = core.readAppCompactTranscript({ conversationId: owned, env: f.env }).path;
+          execFileSync(process.execPath, [path.join(f.installed.targetRoot, 'hooks', 'hook-runner.mjs'), '--event', 'Stop'], {
+            input: JSON.stringify({ conversationId: owned, transcriptPath, fullyIdle: true, terminationReason, lastUserInput: '继续' }),
+            env: { SystemRoot: process.env.SystemRoot, ...f.env }, cwd: f.homeDir, timeout: 4000, windowsHide: true,
+          });
+        }
+        if (attemptNo === 3) f.model(owned);
+        return { status: 'ok' };
+      },
+      resumeInNewConversation: assert.fail,
+    });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    f.model(owned);
+    await until(() => f.job().finishedAtMs !== undefined);
+    assert.equal(f.job().phase, cancelled ? 'cancelled' : 'completed');
+    assert.equal(f.job().reason, cancelled ? 'turn_aborted' : 'resumed_in_place');
+    assert.deepEqual(f.job().resumeStops, [{
+      stepIndex: sent[1].stepIndex, attemptNo: 2, outcome: cancelled ? 'cancelled' : 'failed',
+    }]);
+    if (cancelled) await sleep(timing.retryMs[1] + timing.quietMs);
+    assert.deepEqual(sent.map(({ attemptNo }) => attemptNo), cancelled ? [1, 2] : [1, 2, 3]);
+  });
+});
+
 const refuseConnection = async () => {
   throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
 };
@@ -1009,6 +1046,7 @@ test('integrated fallback creates an empty successor and sends task text only af
   assert.equal(creates.length, 1);
   assert.equal(creates[0].projectId, projectId);
   assert.equal(creates[0].model, 'flash_lite');
+  assert.doesNotMatch(taskWrites[0], /\b(?:source|ref|attempt)=/);
   assert.equal(taskWrites[0].split(keep).length - 1, 1);
   assert.equal(taskWrites[0].split(continuePrompt).length - 1, 1);
   assert.ok(taskWrites[0].includes(goal));
@@ -1509,7 +1547,10 @@ test('an earlier success retains the location of every later unconfirmed deliver
       f.model(owned);
       const attemptKind = fromPredecessor ? 'targetAttempt' : 'resumeAttempt';
       await until(() => originalPrompts.length === 2 && f.job()[attemptKind]?.attempts[1]?.outcome === 'unknown');
-      if (fromPredecessor) assert.notEqual(originalPrompts[0], originalPrompts[1]);
+      if (fromPredecessor) {
+        assert.equal(originalPrompts[0], originalPrompts[1]);
+        assert.doesNotMatch(originalPrompts[0], /\b(?:source|ref|attempt)=/);
+      }
       else assert.deepEqual(originalPrompts, ['继续', '继续']);
 
       begin(destination, originalPrompts[0], true);

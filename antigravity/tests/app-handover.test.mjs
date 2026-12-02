@@ -121,7 +121,8 @@ async function fixture(t, { claim = true, selector = model, sourceModel = model 
   return {
     addTarget, conversations, env, handlers, job, key, readJob, reply, run, tick, timing,
     source, sourceRows, state, visits, write, writes, methods,
-    prompt: attemptNo => core.buildAppHandoverPrompt({ job, attemptNo }),
+    prompt: () => core.buildAppHandoverPrompt({ job }),
+    legacyPrompt: () => core.buildAppHandoverPrompt({ job }).replace('\n', ` source=${job.conversationId} ref=${job.opRef}\n`),
   };
 }
 
@@ -174,6 +175,7 @@ test('an empty creation is followed by a fenced task prompt and a verified sourc
     assert.equal(f.readJob().newConversationId, undefined);
     assert.equal(f.source.annotations.title, sourceTitle);
     assert.equal(body.cascadeId, targetId);
+    assert.doesNotMatch(body.items[0].text, /\b(?:source|ref|attempt)=/);
     assert.deepEqual(body.items, [{ text: f.prompt(1) }]);
     assert.equal(body.items[0].text.split(keep).length, 2);
     assert.ok(body.items[0].text.endsWith(continuePrompt));
@@ -192,6 +194,45 @@ test('an empty creation is followed by a fenced task prompt and a verified sourc
   for (const [key, value] of Object.entries(f.state)) assert.equal(next[key], value);
   assert.equal(next.appHandover.opRef, f.job.opRef);
   assert.ok(next.appHandover.firstPromptDeliveredAtMs > 0);
+});
+
+test('the first plain target prompt uses local binding for hooks, cancellation and routing inheritance', async t => {
+  const f = await fixture(t);
+  let prompt;
+  f.handlers.SendUserCascadeMessage = (body, response) => {
+    prompt = body.items[0].text;
+    const pre = {
+      hookEventName: 'PreInvocation', lastUserInput: prompt,
+      contextSummary: '<CONTEXT_SUMMARY>Do not inject over the first handover message</CONTEXT_SUMMARY>',
+    };
+    assert.deepEqual(core.evaluateHookPayload({ ...pre, conversationId: 'unbound' }, f.env), {});
+    assert.equal(core.loadSessionState('unbound', f.env).appHandover, undefined);
+    assert.equal(core.loadSessionState('unbound', f.env).autoGoal, undefined);
+    assert.deepEqual(core.evaluateHookPayload({ ...pre, conversationId: targetId }, f.env), {});
+    const binding = core.loadSessionState(targetId, f.env);
+    assert.equal(binding.keep, keep);
+    assert.equal(binding.autoGoal, undefined);
+    assert.equal(binding.appHandover.sourceTicket, f.job.ticket);
+    assert.equal(binding.appHandover.firstPromptDeliveredAtMs, undefined);
+    f.reply(response, {});
+  };
+  await reachTarget(f);
+  const inherited = core.issueAppCompactJob({
+    conversationId: targetId, state: core.loadSessionState(targetId, f.env),
+    transcript: core.readAppCompactTranscript({ conversationId: targetId, env: f.env }), env: f.env,
+  });
+  assert.equal(inherited.executionConversationId, targetId);
+  assert.deepEqual(inherited.routingDependencies, [{ conversationId: sourceId, ticket: f.job.ticket, opRef: f.job.opRef }]);
+  const transcriptPath = f.write(targetId, [input(0, prompt)]);
+  assert.deepEqual(core.evaluateHookPayload({
+    hookEventName: 'Stop', conversationId: targetId, transcriptPath, fullyIdle: true,
+    lastUserInput: prompt, terminationReason: 'USER_CANCELED',
+  }, f.env), {});
+  assert.deepEqual(f.readJob().targetStops, [{ stepIndex: 0, outcome: 'cancelled' }]);
+  assert.deepEqual(await f.run(), { status: 'superseded', reason: 'target_cancelled' });
+  assert.deepEqual(await readAppCompactTargetResolution({ job: f.readJob(), env: f.env }),
+    { status: 'settled', reason: 'target_turn_settled', newConversationId: targetId });
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage']);
 });
 
 test('steps 0 and 2 cannot confirm the first target turn while step 1 is missing', async t => {
@@ -401,7 +442,7 @@ test('a locked target survives owner exit and a lost first prompt response', asy
   assert.equal(f.readJob().targetAttempt.count, 1);
 });
 
-test('target retries use separate body markers, bounded backoffs, and independently observed silence', async t => {
+test('target retries keep the same plain body and use bounded backoffs and independently observed silence', async t => {
   const f = await fixture(t);
   f.handlers.SendUserCascadeMessage = (_body, response) => response.destroy();
   await reachTarget(f);
@@ -419,7 +460,7 @@ test('target retries use separate body markers, bounded backoffs, and independen
     status: 'exhausted', reason: 'target_delivery_exhausted', newConversationId: targetId,
   });
   assert.deepEqual(f.writes().filter(({ method }) => method === 'SendUserCascadeMessage').map(({ body }) => body),
-    [1, 2, 3].map(attempt => ({ cascadeId: targetId, items: [{ text: f.prompt(attempt) }] })));
+    Array.from({ length: 3 }, () => ({ cascadeId: targetId, items: [{ text: f.prompt() }] })));
 });
 
 test('a low-index native status change starts a new target quiet window', async t => {
@@ -536,11 +577,11 @@ test('legacy submitted work already carried its body and can only be confirmed o
   const f = await fixture(t);
   writeLegacyJob(f, { responseId: targetId });
   f.addTarget({ projectId, title: '旧版目标', tags: [] });
-  f.write(targetId, [input(0, f.prompt()), terminal(2)]);
+  f.write(targetId, [input(0, f.legacyPrompt()), terminal(2)]);
   assert.equal((await f.run()).reason, 'target_steps_unconfirmed');
   assert.equal(f.readJob().newConversationId, undefined);
   assert.deepEqual(f.writes(), []);
-  f.write(targetId, [input(0, f.prompt()), terminal(1)]);
+  f.write(targetId, [input(0, f.legacyPrompt()), terminal(1)]);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
   assert.deepEqual(f.methods(), ['UpdateConversation']);
 });
@@ -550,10 +591,10 @@ test('an older early hook binding and source title do not prove target model own
   writeLegacyJob(f, {}, { newConversationId: targetId });
   f.source.annotations.title += '（已交接）';
   f.addTarget({ projectId, title: '旧版目标', tags: [] });
-  f.write(targetId, [input(0, f.prompt()), terminal(2)]);
+  f.write(targetId, [input(0, f.legacyPrompt()), terminal(2)]);
   assert.equal((await f.run()).reason, 'target_steps_unconfirmed');
   assert.equal(f.readJob().handoverProgress.verifiedTargetAtMs, undefined);
-  f.write(targetId, [input(0, f.prompt()), terminal(1)]);
+  f.write(targetId, [input(0, f.legacyPrompt()), terminal(1)]);
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
   assert.ok(f.readJob().handoverProgress.verifiedTargetAtMs > 0);
   assert.deepEqual(f.writes(), []);
@@ -656,7 +697,7 @@ test('a legacy response ID can settle on its attributed cancellation after it re
   writeLegacyJob(f, { responseId: targetId });
   const target = f.addTarget({ projectId, tags: [] });
   target.state.runState = 'RUN_STATE_CANCELLING';
-  f.write(targetId, [{ ...input(0, f.prompt()), status: 'CANCELLED' }]);
+  f.write(targetId, [{ ...input(0, f.legacyPrompt()), status: 'CANCELLED' }]);
   const resolve = () => readAppCompactTargetResolution({ job: f.readJob(), env: f.env });
   assert.deepEqual(await resolve(), { status: 'waiting', reason: 'target_not_idle', newConversationId: targetId });
   target.state.runState = idle;
@@ -698,7 +739,7 @@ test('a hard stage deadline spans owner takeover even during an otherwise expect
   assert.equal(f.visits.length, visits);
 });
 
-test('cross-ticket release requires each potentially delivered target marker or authoritative archival', async t => {
+test('cross-ticket release requires each potentially delivered target input or authoritative archival', async t => {
   const f = await fixture(t);
   f.handlers.SendUserCascadeMessage = (_body, response) => response.destroy();
   await reachTarget(f);
