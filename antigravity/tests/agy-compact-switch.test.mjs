@@ -72,7 +72,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
   }
   const child = spawn(process.execPath, [path.join(root, 'src', 'mcp-server.mjs'), '--host', 'antigravity'], {
     cwd: tmp, env: { HOME: tmp, USERPROFILE: tmp, COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') },
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   const exit = once(child, 'exit');
   const messages = [];
@@ -798,7 +798,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.equal(agyRequest.sessionId, 'own-agy');
   assert.deepEqual(agyRequest.recovery, { goal: '', keep: '隔离的 agy 留言', roleCard: '' });
   const cli = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
-    { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000 }));
+    { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000, windowsHide: true }));
   assert.equal(cli.conversationId, 'own-agy');
   assert.equal(cli.hasKeep, true);
 
@@ -889,7 +889,7 @@ test('managed stdio isolates recovery by member and task on a reused native sess
       { method: 'initialize', params: { capabilities: {} } },
       ...calls.map(([name, args]) => ({ method: 'tools/call', params: { name: `compact_switch_${name}`, arguments: args } })),
     ].map((msg, id) => JSON.stringify({ jsonrpc: '2.0', id, ...msg })).join('\n') + '\n';
-    const output = execFileSync(process.execPath, [entry, '--host', 'codex'], { cwd: home, env, input, encoding: 'utf8', timeout: 5000 });
+    const output = execFileSync(process.execPath, [entry, '--host', 'codex'], { cwd: home, env, input, encoding: 'utf8', timeout: 5000, windowsHide: true });
     return output.trim().split('\n').slice(1).map(line => {
       const { result } = JSON.parse(line);
       assert.ok(result && !result.isError, line);
@@ -1553,6 +1553,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
         ANTIGRAVITY_CONVERSATION_ID: convId,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
     const responses = [];
@@ -2621,6 +2622,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
         COMPACT_SWITCH_CLI_POLL_MS: '60',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     servers.push(codexMcp);
 
@@ -2805,6 +2807,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
         COMPACT_SWITCH_MANAGED_CLI: '1',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     servers.push(managedMcp);
     let managedOut = '';
