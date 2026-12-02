@@ -309,6 +309,7 @@ export function createMcpRuntime(core, {
     detectHost,
     futureAideSessionKey,
     futureAideTaskId,
+    highContextWarning,
     inspectHostTranscript,
     isFutureAideManagedCli,
     isManagedSingleTurnCli,
@@ -708,7 +709,7 @@ export function createMcpRuntime(core, {
           ? '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）'
           : '开启';
 
-    const stale = staleKeepWarning(state, current, env);
+    const stale = host === 'codex' ? '' : staleKeepWarning(state, current, env);
     const lines = [
       ...(stale ? [stale] : []),
       `压缩开关（${hostTitle} v${PLUGIN_VERSION}）｜会话：${convId}${transcript.model ? `｜模型：${transcript.model}` : ''}`,
@@ -775,18 +776,20 @@ export function createMcpRuntime(core, {
       if (changed || writesKeep) saveSessionState(convId, state, env, host);
       const writesState = typeof args.goal === 'string' || writesKeep || typeof args.role === 'string' ||
         typeof args.board === 'string' || typeof args.paused === 'boolean';
+      const warning = host === 'codex' ? highContextWarning(transcript.latestContextTokens) : '';
+      const reply = text => ({ content: [{ type: 'text', text: [warning, text].filter(Boolean).join('\n\n') }] });
       if (writesState && args.restore !== true && args.diagnose !== true) {
-        return { content: [{ type: 'text', text: saved }] };
+        return reply(saved);
       }
       const resident = buildResidentPayload(state, env, {
         restore: args.restore === true,
         transcript,
       });
-      if (args.restore === true) return { content: [{ type: 'text', text: resident.text }] };
-      if (args.diagnose !== true) return { content: [{ type: 'text', text: resident.text || unsaved }] };
+      if (args.restore === true) return reply(resident.text);
+      if (args.diagnose !== true) return reply(resident.text || unsaved);
       const status = formatStatusReport(host, convId, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
-      return { content: [{ type: 'text', text: status }] };
+      return reply(status);
     }
 
     const keep = compactKeep(args, state);

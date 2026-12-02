@@ -216,7 +216,8 @@ async function loadRoleConfig($: EngineInterface, home: string | undefined): Pro
  * 1) roles/{role}.md
  * 2) team/{role}/ROLE.md
  * 3) team/{role}/SKILL.md
- * 4) 若 team/{role}/ 下只有一个 .md 文件则自动采用该文件
+ * 4) team/{role}/角色.md
+ * 5) 若 team/{role}/ 下只有一个非阶段 .md 文件则自动采用该文件
  */
 async function probeGenericRole(
   $: EngineInterface,
@@ -227,6 +228,7 @@ async function probeGenericRole(
     joinPath(root, 'roles', `${role}.md`),
     joinPath(root, 'team', role, 'ROLE.md'),
     joinPath(root, 'team', role, 'SKILL.md'),
+    joinPath(root, 'team', role, '角色.md'),
   ]
   let firstMiss: { path: string; got: { error: string } } | undefined
   for (const candidate of candidates) {
@@ -236,7 +238,8 @@ async function probeGenericRole(
   }
   const teamRoleDir = joinPath(root, 'team', role)
   const entries = await $.fs.list(teamRoleDir).catch(() => [])
-  const mdFiles = entries.filter(entry => entry.kind === 'file' && /\.md$/i.test(entry.name))
+  const mdFiles = entries.filter(entry => entry.kind === 'file' && /\.md$/i.test(entry.name) &&
+    !/^(grill|plan|doing|end)\.md$/i.test(entry.name))
   if (mdFiles.length === 1 && mdFiles[0] !== undefined) {
     const safeSingle = resolveSafeSubpath(root, `team/${role}/${mdFiles[0].name}`)
     if ('path' in safeSingle) {
@@ -259,6 +262,7 @@ export async function buildResident(
 ): Promise<Resident> {
   const parts: ResidentPart[] = []
   const blocks: string[] = []
+  let roleRoot: string | undefined
 
   if (config.goal) {
     const goalText = config.goal
@@ -309,6 +313,7 @@ export async function buildResident(
         parts.push({ label: `角色卡 ${cleanRole}`, path: '', chars: 0, isRead: false, note })
         if (!restore) blocks.push(`――― 角色卡 ${cleanRole} ―――\n读不到：${note}`)
       } else {
+        roleRoot = root
         const entryRel = fileCfg.entryFile !== undefined ? fileCfg.entryFile.trim() : 'SKILL.md'
         if (entryRel !== '') {
           const safeEntry = resolveSafeSubpath(root, entryRel)
@@ -368,12 +373,9 @@ export async function buildResident(
       const rolePath = parts.find(part => part.isRead && part.label === `角色卡 ${role}`)?.path
       const firstLine = got.text.trimStart().split(/\r?\n/, 1)[0] ?? ''
       const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1]
-      if (rolePath && stage) {
-        const roleDir = rolePath.slice(0, Math.max(rolePath.lastIndexOf('/'), rolePath.lastIndexOf('\\')) + 1)
-        const stageName = `${stage}.md`
-        const entries = await $.fs.list(roleDir).catch(() => [])
-        if (entries.some(entry => entry.kind === 'file' && entry.name === stageName)) {
-          const stagePath = joinPath(roleDir, stageName)
+      if (rolePath && roleRoot && role && stage) {
+        const stagePath = await resolveStageFile($, roleRoot, role, stage)
+        if (stagePath) {
           const stageFile = await readFile($, stagePath)
           if ('text' in stageFile && stageFile.text.trim()) {
             const label = `阶段单关 ${role}/${stage}`
@@ -402,6 +404,18 @@ export async function buildResident(
     `都在 ToolSearch 后面，用前先用 ToolSearch 载入。`
   const text = (restore ? blocks : [head, ...blocks, foot]).join('\n\n')
   return { text, parts, total: countChars(text) }
+}
+
+async function resolveStageFile($: EngineInterface, root: string, role: string, stage: string): Promise<string | undefined> {
+  // The host's filesystem API exposes link metadata through list(). Check each
+  // component beneath the configured root before entering it, including junctions.
+  let dir = root
+  for (const [name, kind] of [['team', 'dir'], [role, 'dir'], [`${stage}.md`, 'file']]) {
+    const entries = await $.fs.list(dir).catch(() => [])
+    if (!entries.some(entry => entry.name === name && entry.kind === kind && entry.isLink === false)) return undefined
+    dir = joinPath(dir, name)
+  }
+  return dir
 }
 
 /** 各常驻项的字数一行一份，加合计。 */

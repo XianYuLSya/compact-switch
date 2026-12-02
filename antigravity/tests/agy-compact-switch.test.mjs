@@ -420,8 +420,9 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
     { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
   const assertRestored = async expectedCurrent => {
     const body = await restore();
-    assert.equal(body, `${core.KEEP_MARK}\n${keep}`);
-    assert.equal(cliRestore(), body + '\n');
+    const recovery = `${core.KEEP_MARK}\n${keep}`;
+    assert.equal(body, expectedCurrent > 120000 ? `${highContextNotice}\n\n${recovery}` : recovery);
+    assert.equal(cliRestore(), recovery + '\n');
     assertRecoveryWithoutBilling(body);
     const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
     assert.equal(transcript.latestContextTokens, expectedCurrent);
@@ -433,7 +434,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   };
   await assertRestored(173000);
   append({ type: 'event_msg', payload: { type: 'user_message', message: '/compact' } });
-  await assertRestored(0);
+  await assertRestored(173000);
   append({ type: 'compacted', payload: { message: 'A summary of completed work' } });
   await assertRestored(0);
   tokens(19000);
@@ -444,6 +445,38 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   await assertRestored(0);
   tokens(19000);
   await assertRestored(19000);
+});
+
+test('Codex status and restore keep the blocking line above 120k after keep is written', async t => {
+  const home = testDirectory(t, 'cs-codex-high-water-');
+  const id = 'codex-high-water';
+  const codex = path.join(home, '.codex');
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: codex, CODEX_THREAD_ID: id };
+  const file = path.join(codex, 'sessions', `rollout-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const append = (type, payload) => fs.appendFileSync(file, `${JSON.stringify({ type, payload })}\n`);
+  const tokens = input_tokens => append('event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens } } });
+  append('session_meta', { id, cwd: home });
+  const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
+  const status = args => runtime.handleToolCall('compact_switch_status', args);
+  const warned = text => `${highContextNotice}\n\n${text}`;
+  const keep = '  刚写下的原话\r\n下一步  ';
+  const recovery = `${core.KEEP_MARK}\n${keep}`;
+  tokens(120000);
+  assertWireReply(await status(), '未保存');
+  assertWireReply(await status({ keep: '' }), '已保存');
+  tokens(120001);
+  assertWireReply(await status(), warned('未保存'));
+  assertWireReply(await status({ keep }), warned('已保存'));
+  assertWireReply(await status(), warned(recovery));
+  assertWireReply(await status({ restore: true }), warned(recovery));
+  assert.equal((await status({ diagnose: true })).content[0].text.split('\n')[0], highContextNotice);
+  append('event_msg', { type: 'user_message', message: '/compact' });
+  assertWireReply(await status({ restore: true }), warned(recovery));
+  append('compacted', { message: 'Completed summary' });
+  assertWireReply(await status({ restore: true }), recovery);
+  tokens(120000);
+  assertWireReply(await status(), recovery);
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {
@@ -751,6 +784,36 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
     assert.deepEqual(result.parts.map(part => part.label), ['入口', `角色卡 ${role}`, '看板顶']);
     assert.ok(result.text.includes(roleBlock(role)));
   }
+});
+
+test('flat role cards mount only the team stage and reject a junction beyond the canonical role root', async t => {
+  const home = testDirectory(t, 'cs-stage-junction-');
+  const root = path.join(home, 'workflow');
+  const outside = path.join(home, 'workflow-outside');
+  const teamRole = path.join(root, 'team', 'reviewer');
+  const flatRole = path.join(root, 'roles', 'reviewer.md');
+  const board = path.join(home, 'board.md');
+  const env = { HOME: home, USERPROFILE: home, COMPACT_SWITCH_SKILL_DIR: root, CODEX_THREAD_ID: 'reviewer' };
+  for (const folder of [teamRole, path.dirname(flatRole), outside]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(flatRole, 'flat role card');
+  fs.writeFileSync(path.join(root, 'roles', 'doing.md'), 'wrong flat stage');
+  fs.writeFileSync(path.join(teamRole, 'doing.md'), 'correct team stage');
+  fs.writeFileSync(path.join(outside, 'doing.md'), 'outside stage must stay unread');
+  fs.writeFileSync(board, '# 项目-doing阶段');
+  const rt = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
+  await rt.handleToolCall('compact_switch_status', { role: 'reviewer', board });
+  const restore = async () => (await rt.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
+  assert.match(await restore(), /flat role card[\s\S]+correct team stage[\s\S]+看板顶/);
+  const inside = path.join(root, 'existing-stage');
+  fs.renameSync(teamRole, inside);
+  fs.symlinkSync(inside, teamRole, 'junction');
+  assert.match(await restore(), /correct team stage/);
+  fs.renameSync(teamRole, path.join(root, 'old-team-link'));
+  fs.symlinkSync(outside, teamRole, 'junction');
+  assert.equal(fs.realpathSync(teamRole), fs.realpathSync(outside));
+  const blocked = await restore();
+  assert.match(blocked, /flat role card[\s\S]+看板顶/);
+  assert.doesNotMatch(blocked, /阶段单关|wrong flat stage|outside stage/);
 });
 
 test('app installation records its source repository and remains accessible', t => {

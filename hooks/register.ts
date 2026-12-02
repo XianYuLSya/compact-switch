@@ -317,10 +317,6 @@ const COMPACT_SCHEMA = {
       type: 'string',
       description: '总目标，空串清除',
     },
-    handover: {
-      type: 'boolean',
-      description: '换新会话接力',
-    },
   },
 }
 
@@ -605,14 +601,21 @@ export const register: Register = on => {
     }
   }).catch(($, e, next) => next(e))
 
-  // 系统提示：暂停了什么都不加；未设任何常驻项（goal / board / role）只加一行提示；设了任一项组装对应常驻段。
+  // 系统提示：超水位的警示放在会话段之首，常驻段或通用提示追加在末尾。
   on('prompt.compose', async ($, e, next) => {
     const result = await next(e)
     try {
       const saved = await loadSaved($)
       if (saved.paused) return result
+      const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+      const sections = [...result.sections]
+      if ((usage?.context.tokens ?? 0) > HIGH_CONTEXT_TOKENS) {
+        const firstSession = sections.findIndex(section => section.scope === 'session')
+        sections.splice(firstSession < 0 ? sections.length : firstSession, 0,
+          { id: 'compact-switch:high-context', text: HIGH_CONTEXT_NOTICE, scope: 'session' })
+      }
       if (!hasResident(saved)) {
-        return { sections: [...result.sections, { id: HINT_ID, text: HINT, scope: 'session' }] }
+        return { sections: [...sections, { id: HINT_ID, text: HINT, scope: 'session' }] }
       }
       const resident = await buildResident(
         $,
@@ -620,7 +623,7 @@ export const register: Register = on => {
         await $.clock.now(),
       )
       return {
-        sections: [...result.sections, { id: SECTION_ID, text: resident.text, scope: 'session' }],
+        sections: [...sections, { id: SECTION_ID, text: resident.text, scope: 'session' }],
       }
     } catch {
       return result

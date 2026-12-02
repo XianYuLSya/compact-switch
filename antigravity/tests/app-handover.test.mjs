@@ -26,7 +26,7 @@ const running = 'RUN_STATE_RUNNING';
 const owner = core.createAppCompactOwner();
 const clock = { quietMs: 120, observationGapMs: 60, retryMs: [120, 240], phaseDeadlineMs: 1200, anomalyBudgetMs: 600 };
 
-async function fixture(t, { claim = true, selector = model, sourceModel = model } = {}) {
+async function fixture(t, { claim = true, selector = model, sourceModel = model, withStage = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'app-handover-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const env = {
@@ -44,6 +44,16 @@ async function fixture(t, { claim = true, selector = model, sourceModel = model 
   const handlers = {};
   const sourceRows = [input(4, '初始请求'), terminal(5, sourceModel)];
   const state = { keep, goal: '总目标\n\n【详细说明】', keepUpdatedAt: 'stored', role: 'reviewer', board: 'board.md' };
+  if (withStage) {
+    const root = path.join(home, 'work-workflow');
+    const roleDir = path.join(root, 'team', state.role);
+    env.COMPACT_SWITCH_SKILL_DIR = root;
+    state.board = path.join(home, 'board.md');
+    fs.mkdirSync(roleDir, { recursive: true });
+    fs.writeFileSync(path.join(roleDir, '角色.md'), '审查员角色原文');
+    fs.writeFileSync(path.join(roleDir, 'doing.md'), '  施工单关原话\r\n末行  ');
+    fs.writeFileSync(state.board, '# 项目-doing阶段\n当前看板内容');
+  }
   const job = core.issueAppCompactJob({
     conversationId: sourceId, state, transcript: { lastStepIndex: 4 }, continuePrompt, env, nowMs: now,
   });
@@ -233,6 +243,35 @@ test('the first plain target prompt uses local binding for hooks, cancellation a
   assert.deepEqual(await readAppCompactTargetResolution({ job: f.readJob(), env: f.env }),
     { status: 'settled', reason: 'target_turn_settled', newConversationId: targetId });
   assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage']);
+});
+
+test('automatic App handover delivers the role, stage and board exactly once on the first target turn', async t => {
+  const f = await fixture(t, { withStage: true });
+  const roleDir = path.join(f.env.COMPACT_SWITCH_SKILL_DIR, 'team', f.state.role);
+  const stage = path.join(roleDir, 'doing.md');
+  const workspace = [
+    `――― 角色卡 reviewer（${path.join(roleDir, '角色.md')}）―――\n审查员角色原文`,
+    `――― 阶段单关 reviewer/doing（${stage}）―――\n  施工单关原话\r\n末行  `,
+    `――― 看板顶（${f.state.board}）―――\n# 项目-doing阶段\n当前看板内容`,
+  ].join('\n\n');
+  f.handlers.SendUserCascadeMessage = (body, response) => {
+    const prompt = body.items[0].text;
+    assert.ok(prompt.includes(workspace));
+    assert.equal(prompt.split('施工单关原话').length, 2);
+    const restored = core.evaluateHookPayload({
+      hookEventName: 'PreInvocation', conversationId: targetId, lastUserInput: prompt,
+      contextSummary: '<CONTEXT_SUMMARY>Already delivered recovery</CONTEXT_SUMMARY>',
+    }, f.env);
+    assert.deepEqual(restored, {});
+    assert.equal(core.loadSessionState(targetId, f.env).board, f.state.board);
+    // Receipt attribution still matches the sent body after the live stage file changes.
+    fs.writeFileSync(stage, '修改后的阶段原话');
+    f.write(targetId, [input(0, prompt), terminal(1)]);
+    f.reply(response, {});
+  };
+  await reachTarget(f);
+  assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
+  assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
 });
 
 test('steps 0 and 2 cannot confirm the first target turn while step 1 is missing', async t => {

@@ -242,14 +242,23 @@ function expandHomePath(raw, home) {
 /**
   * Fault-tolerant single-file text reader:
   * - Verifies target is a regular file via `fs.statSync(p).isFile()`
+  * - With a root, only reads canonical paths strictly inside that directory
   * - Strips optional UTF-8 BOM (`\uFEFF`)
   * - Never throws (returns `{ ok: false, error }` on missing, directory, or permission errors)
   */
-export function safeReadTextFile(filePath) {
+export function safeReadTextFile(filePath, rootPath) {
   if (!filePath || typeof filePath !== 'string') {
     return { ok: false, error: '路径为空' };
   }
   try {
+    if (rootPath) {
+      const root = fs.realpathSync(rootPath);
+      filePath = fs.realpathSync(filePath);
+      const relative = path.relative(root, filePath);
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        return { ok: false, error: '配置路径越出角色根目录' };
+      }
+    }
     const st = fs.statSync(filePath);
     if (!st.isFile()) {
       return { ok: false, error: st.isDirectory() ? '路径是目录而非文件' : '路径不是普通文件' };
@@ -318,6 +327,7 @@ function probeGenericRolePath(skillRoot, role) {
     path.join(skillRoot, 'roles', `${role}.md`),
     path.join(skillRoot, 'team', role, 'ROLE.md'),
     path.join(skillRoot, 'team', role, 'SKILL.md'),
+    path.join(skillRoot, 'team', role, '角色.md'),
   ];
   for (const candidate of candidates) {
     if (isRegularFile(candidate)) return candidate;
@@ -327,7 +337,7 @@ function probeGenericRolePath(skillRoot, role) {
     if (fs.existsSync(teamRoleDir) && fs.statSync(teamRoleDir).isDirectory()) {
       const mdFiles = fs
         .readdirSync(teamRoleDir, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name));
+        .filter((entry) => entry.isFile() && /\.md$/i.test(entry.name) && !/^(grill|plan|doing|end)\.md$/i.test(entry.name));
       if (mdFiles.length === 1) {
         const safeSingle = resolveSafeSubpath(skillRoot, `team/${role}/${mdFiles[0].name}`);
         if (safeSingle.ok) return safeSingle.path;
@@ -344,7 +354,7 @@ function probeGenericRolePath(skillRoot, role) {
   * 1) `COMPACT_SWITCH_SKILL_DIR` (and optional `COMPACT_SWITCH_ROLE_PATTERN`)
   * 2) `~/.agents/compact-switch/config.json` (`{ skillDir, entryFile, roleFilePattern }`)
   * 3) Generic fallback probing when `skillDir` + `role` are given without `roleFilePattern`:
-  *    `roles/{role}.md` -> `team/{role}/ROLE.md` -> `team/{role}/SKILL.md` -> single `.md` inside `team/{role}/`
+  *    `roles/{role}.md` -> `team/{role}/ROLE.md` -> `team/{role}/SKILL.md` -> `team/{role}/角色.md` -> single non-stage `.md` inside `team/{role}/`
   */
 export function resolveRoleFiles(role, env = process.env) {
   const cleanRole = String(role || '').trim();
@@ -881,6 +891,11 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
       job.executionConversationId = conversationId;
       job.routingDependencies = dependencies;
     }
+    if (job.state.role && job.state.board) {
+      const workspace = buildWorkspaceRecovery(job.state, env);
+      // Freeze the first message's recovery blocks for retries and transcript attribution.
+      if (workspace.hasStage) job.handoverWorkspace = workspace.blocks.join('\n\n');
+    }
     beforeIssue?.(job);
     writeJsonAtomically(paths.job(job.ticket), job);
     // The pointer is the commit record. Watch its publication as well as job files.
@@ -1016,7 +1031,7 @@ export function updateAppCompactJob({ conversationId, ticket, owner, update, env
     if (!patch || Object.getPrototypeOf(patch) !== Object.prototype) throw new TypeError('Expected a synchronous App job patch');
     const next = { ...job, ...patch, updatedAtMs: nowMs };
     for (const key of ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'armedAtStepIndex', 'state',
-      'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy', 'handoverGoal',
+      'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy', 'handoverGoal', 'handoverWorkspace',
       'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution',
       'routingDependencies', 'verifiedLegacyTargetId']) {
       next[key] = job[key];
@@ -2524,7 +2539,7 @@ export function inspectCodexTranscript({
     preCompactContextTokens = latestContextTokens || preCompactContextTokens;
     lastCompactStepIndex = stepIndex;
     hasCompletedCompaction = completed;
-    latestContextTokens = 0;
+    if (completed) latestContextTokens = 0;
   }
 
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -2948,7 +2963,11 @@ export function resolveSessionRole(state, env = process.env) {
 }
 
 export function readRoleRecoveryFiles(role, env = process.env, { fallbackToEntry = true } = {}) {
-  const { configured, note, rolePath, roleError, entryPath, entryError } = resolveRoleFiles(role, env);
+  return readResolvedRoleRecoveryFiles(role, resolveRoleFiles(role, env), fallbackToEntry);
+}
+
+function readResolvedRoleRecoveryFiles(role, resolved, fallbackToEntry = true) {
+  const { configured, note, skillRoot, rolePath, roleError, entryPath, entryError } = resolved;
   const roleLabel = `角色卡 ${role}`;
   if (!configured) return [{ label: roleLabel, ok: false, error: note || '未配置角色目录' }];
 
@@ -2964,12 +2983,58 @@ export function readRoleRecoveryFiles(role, env = process.env, { fallbackToEntry
     if (error) {
       reads.push({ label, ok: false, error });
     } else if (file) {
-      const read = safeReadTextFile(file);
+      const read = safeReadTextFile(file, skillRoot);
       reads.push({ label, path: file, ...read });
       if (!separateEntry && read.ok) break;
     }
   }
   return reads;
+}
+
+function buildWorkspaceRecovery(state, env) {
+  const blocks = [];
+  const parts = [];
+  let hasStage = false;
+  const role = resolveSessionRole(state, env);
+  const roleFiles = role && resolveRoleFiles(role, env);
+  if (roleFiles) {
+    for (const { label, path: file, ok, text, error } of readResolvedRoleRecoveryFiles(role, roleFiles)) {
+      if (ok) blocks.push(`――― ${label}（${file}）―――\n${text}`);
+      parts.push({ label, ...(file ? { path: file } : {}), chars: ok ? [...text].length : 0, ok, ...(!ok && { note: error }) });
+    }
+  }
+
+  if (state.board) {
+    const boardRes = safeReadTextFile(state.board);
+    if (boardRes.ok) {
+      const rolePath = parts.find(part => part.ok && part.label === `角色卡 ${role}`)?.path;
+      const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
+      const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
+      if (rolePath && stage) {
+        const stagePath = path.join(roleFiles.skillRoot, 'team', role.trim(), `${stage}.md`);
+        const stageRes = safeReadTextFile(stagePath, roleFiles.skillRoot);
+        if (stageRes.ok && stageRes.text.trim()) {
+          const label = `阶段单关 ${role}/${stage}`;
+          blocks.push(`――― ${label}（${stagePath}）―――\n${stageRes.text}`);
+          parts.push({ label, path: stagePath, chars: [...stageRes.text].length, ok: true });
+          hasStage = true;
+        }
+      }
+      const limit = positiveInteger(env.COMPACT_SWITCH_BOARD_LIMIT, BOARD_LIMIT);
+      const top = boardTop(boardRes.text, limit);
+      blocks.push(`――― 看板顶（${state.board}）―――\n${top.text}`);
+      parts.push({
+        label: '看板顶',
+        path: state.board,
+        chars: top.chars,
+        ok: true,
+        ...(top.isCut ? { note: `超过 ${limit} 字已截断` } : {}),
+      });
+    } else {
+      parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: boardRes.error });
+    }
+  }
+  return { blocks, parts, hasStage };
 }
 
 export function buildResidentPayload(state, env = process.env, {
@@ -2999,43 +3064,9 @@ export function buildResidentPayload(state, env = process.env, {
     parts.push({ label: '压后续跑指令', chars: [...state.pendingContinuePrompt].length, ok: true });
   }
 
-  const role = resolveSessionRole(state, env);
-  if (role) {
-    for (const { label, path: file, ok, text, error } of readRoleRecoveryFiles(role, env)) {
-      if (ok) blocks.push(`――― ${label}（${file}）―――\n${text}`);
-      parts.push({ label, ...(file ? { path: file } : {}), chars: ok ? [...text].length : 0, ok, ...(!ok && { note: error }) });
-    }
-  }
-
-  if (state.board) {
-    const boardRes = safeReadTextFile(state.board);
-    if (boardRes.ok) {
-      const rolePath = parts.find(part => part.ok && part.label === `角色卡 ${role}`)?.path;
-      const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
-      const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
-      if (rolePath && stage) {
-        const stagePath = path.join(path.dirname(rolePath), `${stage}.md`);
-        const stageRes = safeReadTextFile(stagePath);
-        if (stageRes.ok && stageRes.text.trim()) {
-          const label = `阶段单关 ${role}/${stage}`;
-          blocks.push(`――― ${label}（${stagePath}）―――\n${stageRes.text}`);
-          parts.push({ label, path: stagePath, chars: [...stageRes.text].length, ok: true });
-        }
-      }
-      const limit = positiveInteger(env.COMPACT_SWITCH_BOARD_LIMIT, BOARD_LIMIT);
-      const top = boardTop(boardRes.text, limit);
-      blocks.push(`――― 看板顶（${state.board}）―――\n${top.text}`);
-      parts.push({
-        label: '看板顶',
-        path: state.board,
-        chars: top.chars,
-        ok: true,
-        ...(top.isCut ? { note: `超过 ${limit} 字已截断` } : {}),
-      });
-    } else {
-      parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: boardRes.error });
-    }
-  }
+  const workspace = buildWorkspaceRecovery(state, env);
+  blocks.push(...workspace.blocks);
+  parts.push(...workspace.parts);
 
   const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
   const current = recovery?.afterTokenStepIndex !== undefined &&
@@ -3097,6 +3128,7 @@ export function buildAppHandoverPrompt({ job }) {
     `${APP_HANDOVER_HEADER}\n原会话无法原地压缩，已自动换新会话接续`,
     `${GOAL_MARK}\n${goal || '（未记录）'}`,
     `${KEEP_MARK}\n${state.keep}`,
+    ...(job.handoverWorkspace ? [job.handoverWorkspace] : []),
     `【压缩前预设的压后续跑指令】\n${continuePrompt}`,
   ].join('\n\n');
 }

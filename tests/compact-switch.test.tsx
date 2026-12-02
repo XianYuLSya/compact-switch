@@ -33,6 +33,7 @@ type Queued = { args: string; finish: (text: string) => void }
 type World = {
   tools: { name: string; description: string; inputSchema: { properties: Record<string, { description: string; type: string }> } }[]
   files: Record<string, string>
+  links: Set<string>
   /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
   commands: string[]
   /** 排着队、还没跑的 /compact。 */
@@ -69,11 +70,12 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const world: World = {
     tools: [],
     files: { ...files },
+    links: new Set(),
     commands: [],
     queue: [],
     isCommandRefused: false,
     breakdowns: [],
-    contextTokens: 278144,
+    contextTokens: 120000,
     compactRuns: 0,
     compactMode: 'ok',
     isFinalClearBroken: false,
@@ -157,7 +159,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
         kind,
         size: 0,
         mtimeMs: 0,
-        isLink: false,
+        isLink: world.links.has(`${dir}/${name}`),
       })),
     }
   })
@@ -336,6 +338,7 @@ test('localTime 按宿主或指定 UTC 偏移格式化本地时间，不含固�
 
 test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时不记、不代发', async ($, on) => {
   const { world, clock } = setup(on, FILES)
+  world.contextTokens = 278144
   await start($)
 
   // 只传 keep，不设任何常驻项
@@ -378,6 +381,7 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
 
 test('Claude 只公布精简参数，status 原样保存和恢复，换新不可用时不发命令', async ($, on) => {
   const { world, clock } = setup(on, FILES)
+  world.contextTokens = 278144
   await start($)
   const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => {
     expect([...description.trim()].length <= 20).toBe(true)
@@ -387,7 +391,7 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
     return [name, Object.fromEntries(Object.entries(inputSchema.properties).map(([name, field]) => [name, field.type]))]
   }))
   expect(published).toEqual({
-    compact: { keep: 'string', goal: 'string', handover: 'boolean' },
+    compact: { keep: 'string', goal: 'string' },
     status: { goal: 'string', keep: 'string', restore: 'boolean' },
   })
 
@@ -658,7 +662,8 @@ test('高水位 status 在没有待压留言且记录满一小时时提醒刷新
 })
 
 test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) => {
-  setup(on, FILES)
+  const { world } = setup(on, FILES)
+  world.contextTokens = 120001
   await start($)
   await runCompact($, undefined)
   const text = await status($)
@@ -668,6 +673,7 @@ test('高水位手动压缩后从未写过 keep 仍提醒刷新', async ($, on) 
 
 test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
   const { clock, world } = setup(on, FILES)
+  world.contextTokens = 120001
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '本轮还在运行' })
   await clock.advance(3_599_999)
@@ -677,6 +683,22 @@ test('高水位的待压 keep 满一小时也提醒刷新', async ($, on) => {
   expect(stale).toContain('待压的要求：有')
   expect(stale.split('\n')).toContain(HIGH_CONTEXT_NOTICE)
   await runQueued($, world, clock)
+})
+
+test('prompt.compose 超过 120k 时在会话段首节警示，写入 keep 后持续到用量下降', async ($, on) => {
+  const { world } = setup(on, FILES)
+  await start($)
+  const sections = async () => (await $.prompt.compose(compose)).sections
+  expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:hint'])
+  world.contextTokens = 120001
+  expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '刚写入的进展', goal: '当前目标' }))).toBe(QUEUED)
+  const pending = await sections()
+  expect(pending[0]?.id).toBe('intro')
+  expect(pending[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
+  expect(pending[2]?.text).toContain('当前目标')
+  world.contextTokens = 120000
+  expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:resident'])
 })
 
 test('安装目录按当前用户目录或 CLAUDE_CONFIG_DIR 识别本地常驻、市场安装与按会话装，别的只说按目录加载', async () => {
@@ -883,6 +905,29 @@ test('恢复时在角色卡与看板顶之间挂载当前阶段单关，缺文�
   expect(await status($, { restore: true, role: 'reviewer', board })).not.toContain('阶段单关')
   world.files[board] = '# 普通看板\n项目-doing阶段'
   expect(await status($, { restore: true, role: 'boss', board })).not.toContain('阶段单关')
+})
+
+test('扁平角色卡只读 team 目录里的阶段文件，并跳过目录连接和文件链接', async ($, on) => {
+  const root = '/tmp/flat-roles'
+  const board = '/tmp/repo/docs/索引.md'
+  const roleDir = `${root}/team/reviewer`
+  const stage = `${roleDir}/doing.md`
+  const { world } = setup(on, {
+    [`${root}/roles/reviewer.md`]: '扁平角色原话',
+    [`${root}/roles/doing.md`]: '错误的平级文件',
+    [stage]: '正确的施工单关',
+    [board]: '# 项目-doing阶段',
+  }, { env: { COMPACT_SWITCH_SKILL_DIR: root } })
+  await start($)
+  const restore = () => status($, { role: 'reviewer', board, restore: true })
+  expect(await restore()).toMatch(/扁平角色原话[\s\S]+正确的施工单关[\s\S]+看板顶/)
+  for (const link of [`${root}/team`, roleDir, stage]) {
+    world.links.add(link)
+    const text = await restore()
+    expect(text).toMatch(/扁平角色原话[\s\S]+看板顶/)
+    expect(text).not.toMatch(/阶段单关|正确的施工单关|错误的平级文件/)
+    world.links.delete(link)
+  }
 })
 
 test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {
