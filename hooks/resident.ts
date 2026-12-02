@@ -232,18 +232,20 @@ async function probeGenericRole(
   ]
   let firstMiss: { path: string; got: { error: string } } | undefined
   for (const candidate of candidates) {
-    const got = await readFile($, candidate)
+    const got = await readRootFile($, root, candidate)
     if (!('error' in got)) return { path: candidate, got }
     if (firstMiss === undefined) firstMiss = { path: candidate, got }
   }
   const teamRoleDir = joinPath(root, 'team', role)
-  const entries = await $.fs.list(teamRoleDir).catch(() => [])
+  const entries = await checkRootPath($, root, teamRoleDir, 'dir')
+    ? []
+    : await $.fs.list(teamRoleDir).catch(() => [])
   const mdFiles = entries.filter(entry => entry.kind === 'file' && /\.md$/i.test(entry.name) &&
     !/^(grill|plan|doing|end)\.md$/i.test(entry.name))
   if (mdFiles.length === 1 && mdFiles[0] !== undefined) {
     const safeSingle = resolveSafeSubpath(root, `team/${role}/${mdFiles[0].name}`)
     if ('path' in safeSingle) {
-      const got = await readFile($, safeSingle.path)
+      const got = await readRootFile($, root, safeSingle.path)
       if (!('error' in got)) return { path: safeSingle.path, got }
     }
   }
@@ -320,7 +322,7 @@ export async function buildResident(
           if ('error' in safeEntry) {
             recordLoaded('入口', '', safeEntry)
           } else {
-            recordLoaded('入口', safeEntry.path, await readFile($, safeEntry.path))
+            recordLoaded('入口', safeEntry.path, await readRootFile($, root, safeEntry.path))
           }
         }
 
@@ -330,14 +332,14 @@ export async function buildResident(
           if ('error' in safeRole) {
             recordLoaded(roleLabel, '', safeRole)
           } else {
-            recordLoaded(roleLabel, safeRole.path, await readFile($, safeRole.path))
+            recordLoaded(roleLabel, safeRole.path, await readRootFile($, root, safeRole.path))
           }
         } else if (cfgPattern !== undefined) {
           const safePat = resolveSafeSubpath(root, cfgPattern.replaceAll('{role}', cleanRole))
           if ('error' in safePat) {
             recordLoaded(roleLabel, '', safePat)
           } else {
-            const patGot = await readFile($, safePat.path)
+            const patGot = await readRootFile($, root, safePat.path)
             if (!('error' in patGot) || envSkill === undefined) {
               recordLoaded(roleLabel, safePat.path, patGot)
             } else {
@@ -374,14 +376,12 @@ export async function buildResident(
       const firstLine = got.text.trimStart().split(/\r?\n/, 1)[0] ?? ''
       const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1]
       if (rolePath && roleRoot && role && stage) {
-        const stagePath = await resolveStageFile($, roleRoot, role, stage)
-        if (stagePath) {
-          const stageFile = await readFile($, stagePath)
-          if ('text' in stageFile && stageFile.text.trim()) {
-            const label = `阶段单关 ${role}/${stage}`
-            parts.push({ label, path: stagePath, chars: countChars(stageFile.text), isRead: true })
-            blocks.push(`――― ${label}（${stagePath}）―――\n${stageFile.text}`)
-          }
+        const stagePath = joinPath(roleRoot, 'team', role, `${stage}.md`)
+        const stageFile = await readRootFile($, roleRoot, stagePath)
+        if ('text' in stageFile && stageFile.text.trim()) {
+          const label = `阶段单关 ${role}/${stage}`
+          parts.push({ label, path: stagePath, chars: countChars(stageFile.text), isRead: true })
+          blocks.push(`――― ${label}（${stagePath}）―――\n${stageFile.text}`)
         }
       }
       const top = boardTop(got.text)
@@ -406,16 +406,27 @@ export async function buildResident(
   return { text, parts, total: countChars(text) }
 }
 
-async function resolveStageFile($: EngineInterface, root: string, role: string, stage: string): Promise<string | undefined> {
-  // The host's filesystem API exposes link metadata through list(). Check each
-  // component beneath the configured root before entering it, including junctions.
+async function checkRootPath($: EngineInterface, root: string, path: string, leafKind: 'dir' | 'file') {
+  // list() exposes link metadata for every component below the configured root.
+  const names = path.slice(joinPath(root, '').length).split(/[\\/]/)
   let dir = root
-  for (const [name, kind] of [['team', 'dir'], [role, 'dir'], [`${stage}.md`, 'file']]) {
-    const entries = await $.fs.list(dir).catch(() => [])
-    if (!entries.some(entry => entry.name === name && entry.kind === kind && entry.isLink === false)) return undefined
-    dir = joinPath(dir, name)
+  try {
+    for (const [index, name] of names.entries()) {
+      const kind = index === names.length - 1 ? leafKind : 'dir'
+      const entry = (await $.fs.list(dir)).find(entry => entry.name === name)
+      if (entry === undefined) return { error: '文件不存在' }
+      if (entry.isLink !== false) return { error: '路径不能经过链接' }
+      if (entry.kind !== kind) return { error: entry.kind === 'dir' ? '路径是目录而非文件' : '路径不是目录' }
+      dir = joinPath(dir, name)
+    }
+  } catch (err) {
+    return { error: reason(err) }
   }
-  return dir
+}
+
+async function readRootFile($: EngineInterface, root: string, path: string) {
+  const failure = await checkRootPath($, root, path, 'file')
+  return failure ?? readFile($, path)
 }
 
 /** 各常驻项的字数一行一份，加合计。 */

@@ -930,6 +930,30 @@ test('扁平角色卡只读 team 目录里的阶段文件，并跳过目录连�
   }
 })
 
+test('Claude 恢复跳过带链接的配置入口和自定义角色卡', async ($, on) => {
+  const board = '/tmp/repo/docs/索引.md'
+  const entry = `${SKILL}/SKILL.md`
+  const card = `${SKILL}/cards/reviewer.md`
+  const { world } = setup(on, {
+    [CONFIG_PATH]: JSON.stringify({ skillDir: SKILL, entryFile: 'SKILL.md', roleFilePattern: 'cards/{role}.md' }),
+    [entry]: '链接入口文字',
+    [card]: '链接角色卡文字',
+    [board]: '# 项目-doing阶段',
+  })
+  await start($)
+  const restore = () => status($, { role: 'reviewer', board, restore: true })
+  expect(await restore()).toMatch(/链接入口文字[\s\S]+链接角色卡文字/)
+  world.links.add(entry)
+  const withoutEntry = await restore()
+  expect(withoutEntry).toContain('链接角色卡文字')
+  expect(withoutEntry).not.toContain('链接入口文字')
+  world.links.delete(entry)
+  world.links.add(card)
+  const withoutCard = await restore()
+  expect(withoutCard).toMatch(/链接入口文字[\s\S]+看板顶/)
+  expect(withoutCard).not.toContain('链接角色卡文字')
+})
+
 test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {
   const custom = {
     '/tmp/custom-skill/SKILL.md': '自定义入口',

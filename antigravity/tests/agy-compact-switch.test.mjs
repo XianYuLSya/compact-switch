@@ -422,7 +422,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
     const body = await restore();
     const recovery = `${core.KEEP_MARK}\n${keep}`;
     assert.equal(body, expectedCurrent > 120000 ? `${highContextNotice}\n\n${recovery}` : recovery);
-    assert.equal(cliRestore(), recovery + '\n');
+    assert.equal(cliRestore(), body + '\n');
     assertRecoveryWithoutBilling(body);
     const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
     assert.equal(transcript.latestContextTokens, expectedCurrent);
@@ -477,6 +477,41 @@ test('Codex status and restore keep the blocking line above 120k after keep is w
   assertWireReply(await status({ restore: true }), recovery);
   tokens(120000);
   assertWireReply(await status(), recovery);
+});
+
+test('Codex CLI status and save expose high water in JSON and restore prints it first', t => {
+  const home = testDirectory(t, 'cs-cli-high-water-');
+  const id = 'cli-high-water';
+  const codex = path.join(home, '.codex');
+  const env = { ...fixtureEnv, USERPROFILE: home, HOME: home, CODEX_HOME: codex, CODEX_THREAD_ID: id };
+  const file = path.join(codex, 'sessions', `rollout-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const append = (type, payload) => fs.appendFileSync(file, `${JSON.stringify({ type, payload })}\n`);
+  const tokens = input_tokens => append('event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens } } });
+  const cli = (cmd, ...args) => execFileSync(process.execPath,
+    [path.join(ROOT, 'bin', 'compact-cli.mjs'), cmd, '--host', 'codex', ...args],
+    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  append('session_meta', { id, cwd: home });
+  tokens(120000);
+  assert.equal(JSON.parse(cli('status')).highWatermarkWarning, undefined);
+  tokens(120001);
+  const empty = JSON.parse(cli('status'));
+  assert.equal(empty.contextTokens, 120001);
+  assert.equal(empty.highWatermarkWarning, highContextNotice);
+  assert.equal(cli('restore'), `${highContextNotice}\n`);
+  const saved = JSON.parse(cli('save', '--keep', 'NEW-KEEP'));
+  assert.equal(saved.hasKeep, true);
+  assert.equal(saved.highWatermarkWarning, highContextNotice);
+  append('event_msg', { type: 'user_message', message: '/compact' });
+  assert.equal(JSON.parse(cli('status')).highWatermarkWarning, highContextNotice);
+  const recovery = `${core.KEEP_MARK}\nNEW-KEEP\n`;
+  assert.equal(cli('restore'), `${highContextNotice}\n\n${recovery}`);
+  append('compacted', { message: 'Completed summary' });
+  const compacted = JSON.parse(cli('status'));
+  assert.equal(compacted.contextTokens, 0);
+  assert.equal(compacted.peakContextTokens, 120001);
+  assert.equal(compacted.highWatermarkWarning, undefined);
+  assert.equal(cli('restore'), recovery);
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {

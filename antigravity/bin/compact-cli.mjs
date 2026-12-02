@@ -8,6 +8,7 @@ import {
   buildResidentPayload,
   detectHost,
   futureAideSessionKey,
+  highContextWarning,
   inspectHostTranscript,
   isFutureAideManagedCli,
   loadSessionState,
@@ -134,9 +135,11 @@ if (
   });
 }
 
+const warning = host === 'codex' ? highContextWarning(transcript.latestContextTokens) : '';
 if (opts.cmd === 'restore' || opts.restore) {
   const resident = buildResidentPayload(state, process.env, { restore: true, transcript });
-  if (resident.text) process.stdout.write(`${resident.text}\n`);
+  const text = [warning, resident.text].filter(Boolean).join('\n\n');
+  if (text) process.stdout.write(`${text}\n`);
 } else if (opts.cmd === 'status' || opts.cmd === 'save') {
   const resident = buildResidentPayload(state, process.env);
   process.stdout.write(
@@ -155,6 +158,7 @@ if (opts.cmd === 'restore' || opts.restore) {
         hasKeep: Boolean(state.keep),
         residentChars: resident.totalChars,
         compactionCount: state.compactionCount || 0,
+        ...(warning ? { highWatermarkWarning: warning } : {}),
       },
       null,
       2

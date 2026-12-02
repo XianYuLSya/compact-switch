@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildResident } from '../../hooks/resident.ts';
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 import { runClaudeHook } from '../hooks/claude-hook.mjs';
 import { installAntigravityAppPlugin, installClaudeCompactSwitch } from '../install.mjs';
@@ -65,6 +66,54 @@ function session(box, id = randomUUID(), { delayedInput = false } = {}) {
   if (!delayedInput) append({ type: 'user', message: { content: 'seed' } });
   return { args, id, hook, append, load, arm };
 }
+
+test('Claude resident discovery and stage lookup both reject the same real off-root junction', async t => {
+  const { base, home } = sandbox(t);
+  const root = path.join(base, 'skill');
+  const outside = path.join(base, 'outside');
+  const roleDir = path.join(root, 'team', 'reviewer');
+  const board = path.join(base, 'board.md');
+  fs.mkdirSync(path.dirname(roleDir), { recursive: true });
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, '角色.md'), 'OUTSIDE-ROLE');
+  fs.writeFileSync(path.join(outside, 'doing.md'), 'OUTSIDE-STAGE');
+  fs.symlinkSync(outside, roleDir, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.writeFileSync(board, '# 项目-doing阶段');
+  assert.equal(fs.readFileSync(path.join(roleDir, '角色.md'), 'utf8'), 'OUTSIDE-ROLE');
+  assert.equal(fs.readFileSync(path.join(roleDir, 'doing.md'), 'utf8'), 'OUTSIDE-STAGE');
+
+  const env = { COMPACT_SWITCH_SKILL_DIR: root, USERPROFILE: home };
+  const accesses = [];
+  const engine = {
+    env: { get: async name => env[name] },
+    fs: {
+      read: async file => {
+        accesses.push(file);
+        return fs.readFileSync(file, 'utf8');
+      },
+      list: async dir => {
+        accesses.push(dir);
+        return fs.readdirSync(dir, { withFileTypes: true }).map(entry => ({
+          name: entry.name,
+          kind: fs.statSync(path.join(dir, entry.name)).isDirectory() ? 'dir' : 'file',
+          isLink: entry.isSymbolicLink(),
+        }));
+      },
+    },
+  };
+  const restore = () => buildResident(engine, { role: 'reviewer', board }, 0, { restore: true });
+  const discovered = await restore();
+  assert.match(discovered.text, /看板顶/);
+  assert.doesNotMatch(discovered.text, /角色卡|OUTSIDE-ROLE/);
+
+  // A safe flat role card makes stage lookup eligible through the same junction.
+  fs.mkdirSync(path.join(root, 'roles'));
+  fs.writeFileSync(path.join(root, 'roles', 'reviewer.md'), 'SAFE-ROLE');
+  const staged = await restore();
+  assert.match(staged.text, /SAFE-ROLE[\s\S]+看板顶/);
+  assert.doesNotMatch(staged.text, /阶段单关|OUTSIDE-STAGE/);
+  assert.equal(accesses.some(file => file === roleDir || file.startsWith(roleDir + path.sep)), false);
+});
 
 test('Claude-only install preserves foreign config, unlinks skill junction, and verifies a recoverable backup', t => {
   const { base, home } = sandbox(t);
