@@ -17,7 +17,7 @@ const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
 const QUEUED = '已排队压缩，请结束本轮'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
-const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩'
+const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！'
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
@@ -41,6 +41,7 @@ type World = {
   isCommandRefused: boolean
   /** 每次读用量时要的细分。 */
   breakdowns: (string | undefined)[]
+  contextTokens: number
   /** 引擎真正压了几次（走到最底下的压缩）。 */
   compactRuns: number
   /** 下一次压缩怎么收场：ok 压成，skip 被跳过，throw 抛错。 */
@@ -72,6 +73,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     queue: [],
     isCommandRefused: false,
     breakdowns: [],
+    contextTokens: 278144,
     compactRuns: 0,
     compactMode: 'ok',
     isFinalClearBroken: false,
@@ -96,7 +98,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
       value: {
         startedAt: 0,
         context: {
-          tokens: 278144,
+          tokens: world.contextTokens,
           window: 1000000,
           percent: 28,
           breakdown: {
@@ -642,7 +644,10 @@ test('status 报会话 id、加载时的插件版本和实际加载的安装目�
 test('高水位 status 在没有待压留言且记录满一小时时提醒刷新 keep', async ($, on) => {
   const { clock, world } = setup(on, FILES)
   await start($)
-  expect((await status($)).split('\n')).toContain(HIGH_CONTEXT_NOTICE)
+  world.contextTokens = 120000
+  expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
+  world.contextTokens = 120001
+  expect((await status($)).split('\n')[0]).toBe(HIGH_CONTEXT_NOTICE)
   await $.tool.call({ tool: COMPACT, keep: '原话' })
   expect(await status($)).not.toContain(HIGH_CONTEXT_NOTICE)
   await clock.advance(500)
@@ -848,6 +853,36 @@ test('通用角色寻址：支持环境变量覆盖、config.json 自定义模�
   // team/{role}/ 下有多个 .md 文件时不盲猜
   const multiReply = await status($, { role: 'multi' })
   expect(multiReply).toContain('注意：角色卡 multi（读不到：文件不存在）')
+})
+
+test('恢复时在角色卡与看板顶之间挂载当前阶段单关，缺文件或首行未标阶段时跳过', async ($, on) => {
+  const board = '/tmp/repo/docs/索引.md'
+  const { world } = setup(on, {
+    ...FILES,
+    [`${SKILL}/team/boss/ROLE.md`]: 'Boss 角色卡',
+    [`${SKILL}/team/boss/doing.md`]: '  施工原话\r\n末行  ',
+    [`${SKILL}/team/planner-lead/ROLE.md`]: '领队角色卡',
+    [`${SKILL}/team/planner-lead/end.md`]: '收尾原话',
+  })
+  await start($)
+  for (const [role, stage, stageText] of [
+    ['boss', 'doing', '  施工原话\r\n末行  '],
+    ['planner-lead', 'end', '收尾原话'],
+  ] as const) {
+    const title = `# 当前处于项目-${stage}阶段`
+    world.files[board] = `\n \t\n${title}`
+    const text = await status($, { restore: true, role, board })
+    const rolePath = `${SKILL}/team/${role}/ROLE.md`
+    expect(text.endsWith([
+      `――― 角色卡 ${role}（${rolePath}）―――\n${world.files[rolePath]}`,
+      `――― 阶段单关 ${role}/${stage}（${SKILL}/team/${role}/${stage}.md）―――\n${stageText}`,
+      `――― 看板顶（${board}）―――\n\n \t\n${title}`,
+    ].join('\n\n'))).toBe(true)
+  }
+  world.files[board] = '# 当前处于项目-doing阶段'
+  expect(await status($, { restore: true, role: 'reviewer', board })).not.toContain('阶段单关')
+  world.files[board] = '# 普通看板\n项目-doing阶段'
+  expect(await status($, { restore: true, role: 'boss', board })).not.toContain('阶段单关')
 })
 
 test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {

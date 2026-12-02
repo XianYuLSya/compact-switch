@@ -111,7 +111,6 @@ if (opts.goal) {
 if (opts.keep) {
   state.keep = opts.keep;
   state.keepUpdatedAt = new Date().toISOString();
-  state.lastStaleKeepWarnTokens = 0;
   shouldSave = true;
 }
 if (shouldSave) {

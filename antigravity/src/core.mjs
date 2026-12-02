@@ -16,10 +16,9 @@ export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
 export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
-export const DEFAULT_WARN_TOKENS = 300000;
-export const DEFAULT_STALE_KEEP_TOKENS = 250000;
+const HIGH_CONTEXT_TOKENS = 120000;
+const HIGH_CONTEXT_NOTICE = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 export const STALE_KEEP_MAX_AGE_MS = 3600000;
-export const WARN_STEP_DELTA_TOKENS = 80000;
 export const DEFAULT_TICKET_TTL_MS = 120000;
 export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
 export const APP_COMPACT_SIDECAR_ID = 'app-auto-compact';
@@ -1336,8 +1335,6 @@ const MIGRATABLE_SESSION_KEYS = [
   'peakContextTokens',
   'lastContextTokens',
   'lastRecoveryTokenUsage',
-  'lastHighWaterWarnTokens',
-  'lastStaleKeepWarnTokens',
   'pendingContinuePrompt',
   'pendingCompact',
 ];
@@ -1410,7 +1407,6 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
       armImmediateInject: false,
       peakContextTokens: 0,
       lastContextTokens: 0,
-      lastHighWaterWarnTokens: 0,
       lastStepIndex: -1,
       lastTranscriptLines: 0,
       lastInjectedAt: undefined,
@@ -1424,7 +1420,6 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
     const loaded = {
       paused: false,
       peakContextTokens: 0,
-      lastHighWaterWarnTokens: 0,
       compactionCount: 0,
       ...parsed,
     };
@@ -1439,7 +1434,6 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
       paused: false,
       role: defaultRole,
       peakContextTokens: 0,
-      lastHighWaterWarnTokens: 0,
       compactionCount: 0,
     };
   }
@@ -2331,17 +2325,18 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-export function staleKeepWarning(state, contextTokens, env = process.env, nowMs = Date.now()) {
-  const threshold = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_TOKENS, DEFAULT_STALE_KEEP_TOKENS);
-  const maxAge = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_MAX_AGE_MS, STALE_KEEP_MAX_AGE_MS);
-  const updatedAt = Date.parse(state.keepUpdatedAt);
-  if (contextTokens < threshold || (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge)) {
-    return '';
-  }
-  return HIGH_CONTEXT_NOTICE;
+export function highContextWarning(contextTokens) {
+  return contextTokens > HIGH_CONTEXT_TOKENS ? HIGH_CONTEXT_NOTICE : '';
 }
 
-const HIGH_CONTEXT_NOTICE = '上下文高，请调 compact 压缩';
+export function staleKeepWarning(state, contextTokens, env = process.env, nowMs = Date.now()) {
+  const maxAge = positiveInteger(env.COMPACT_SWITCH_STALE_KEEP_MAX_AGE_MS, STALE_KEEP_MAX_AGE_MS);
+  const updatedAt = Date.parse(state.keepUpdatedAt);
+  if (state.keep && Number.isFinite(updatedAt) && nowMs - updatedAt < maxAge) {
+    return '';
+  }
+  return highContextWarning(contextTokens);
+}
 
 export function resolveCodexHome(env = process.env) {
   const explicit = env.CODEX_HOME?.trim();
@@ -3015,6 +3010,18 @@ export function buildResidentPayload(state, env = process.env, {
   if (state.board) {
     const boardRes = safeReadTextFile(state.board);
     if (boardRes.ok) {
+      const rolePath = parts.find(part => part.ok && part.label === `角色卡 ${role}`)?.path;
+      const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
+      const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
+      if (rolePath && stage) {
+        const stagePath = path.join(path.dirname(rolePath), `${stage}.md`);
+        const stageRes = safeReadTextFile(stagePath);
+        if (stageRes.ok && stageRes.text.trim()) {
+          const label = `阶段单关 ${role}/${stage}`;
+          blocks.push(`――― ${label}（${stagePath}）―――\n${stageRes.text}`);
+          parts.push({ label, path: stagePath, chars: [...stageRes.text].length, ok: true });
+        }
+      }
       const limit = positiveInteger(env.COMPACT_SWITCH_BOARD_LIMIT, BOARD_LIMIT);
       const top = boardTop(boardRes.text, limit);
       blocks.push(`――― 看板顶（${state.board}）―――\n${top.text}`);
@@ -3573,8 +3580,7 @@ export function consumePendingCompactTicket({
   *   3) Context token drop >= 30% AND >= 15,000 tokens from peakContextTokens
   *   4) Transcript line-count shrinkage
   *   5) Explicit `armImmediateInject` flag
-  * - Emits lightweight high-water warning (>= 300k default, +80k step cooldown) when context grows heavy.
-  * - Injects at 0 token cost on ordinary turns, and 100% resurrects immediately after compaction!
+  * - Prepends a high-water warning above 120,000 current context tokens.
   */
 export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
   const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
@@ -3780,12 +3786,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     compactionReason = 'explicit-inject-armed';
   }
 
-  let shouldWarnHighWater = false;
-  const rawWarn = env.COMPACT_SWITCH_WARN_TOKENS;
-  const warnTokens =
-    rawWarn !== undefined && String(rawWarn).trim() !== '' ? Number(rawWarn) : DEFAULT_WARN_TOKENS;
-
-  let warning = '';
+  const freshTelemetry = isFreshRecoveryStep(modelStep) && !transcript.compactionRunning;
   let resident;
   if (compactionReason) {
     const actualCompaction = compactionReason !== 'explicit-inject-armed';
@@ -3807,8 +3808,6 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     state.armImmediateInject = false;
     if (actualCompaction) {
       state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
-      state.lastHighWaterWarnTokens = 0;
-      state.lastStaleKeepWarnTokens = 0;
       state.lastRecoveryModelStepIndex = recoveryModelStep;
       delete state.awaitingSummaryCheckpoint;
       delete state.pendingContinuePrompt;
@@ -3821,30 +3820,9 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     state.lastInjectedAt = new Date(nowMs).toISOString();
     state.lastInjectedReason = compactionReason;
     dirty = true;
-  } else {
-    const freshTelemetry = isFreshRecoveryStep(modelStep) && !transcript.compactionRunning;
-    if (freshTelemetry && transcript.latestContextTokens > (state.peakContextTokens || 0)) {
-      state.peakContextTokens = transcript.latestContextTokens;
-      dirty = true;
-    }
-    if (freshTelemetry &&
-      Number.isFinite(warnTokens) &&
-      warnTokens > 0 &&
-      transcript.latestContextTokens >= warnTokens &&
-      (!state.lastHighWaterWarnTokens ||
-        transcript.latestContextTokens - state.lastHighWaterWarnTokens >= WARN_STEP_DELTA_TOKENS)
-    ) {
-      state.lastHighWaterWarnTokens = transcript.latestContextTokens;
-      shouldWarnHighWater = true;
-      dirty = true;
-    }
-    const stale = staleKeepWarning(state, transcript.latestContextTokens, env, nowMs);
-    if (freshTelemetry && stale && (!state.lastStaleKeepWarnTokens ||
-      transcript.latestContextTokens - state.lastStaleKeepWarnTokens >= WARN_STEP_DELTA_TOKENS)) {
-      state.lastStaleKeepWarnTokens = transcript.latestContextTokens;
-      warning = stale;
-      dirty = true;
-    }
+  } else if (freshTelemetry && transcript.latestContextTokens > (state.peakContextTokens || 0)) {
+    state.peakContextTokens = transcript.latestContextTokens;
+    dirty = true;
   }
 
   if (transcript.latestContextTokens !== state.lastContextTokens) {
@@ -3862,31 +3840,11 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 
   if (dirty) saveSessionState(conversationId, state, env, 'antigravity', nowMs);
 
-  if (resident?.text) {
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage: resident.text,
-          },
-        },
-      ],
-    };
-  }
-
-  if (warning || shouldWarnHighWater) {
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage: HIGH_CONTEXT_NOTICE,
-          },
-        },
-      ],
-    };
-  }
-
-  return {};
+  const warning = canRecover && (resident || freshTelemetry)
+    ? highContextWarning(resident?.currentContextTokens ?? transcript.latestContextTokens)
+    : '';
+  const text = [warning, resident?.text].filter(Boolean).join('\n\n');
+  return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
 /**
@@ -4619,7 +4577,6 @@ export async function performProactiveHandover({
         keep: state.keep,
         keepUpdatedAt: new Date().toISOString(),
         peakContextTokens: 0,
-        lastHighWaterWarnTokens: 0,
         compactionCount: 0,
         ...(conversationId ? { handoverFrom: conversationId } : {}),
         ...(normalizedCleanup.cleanupOld !== 'keep' && conversationId

@@ -44,7 +44,7 @@ import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR)$)/i.test(key)));
-const highContextNotice = '上下文高，请调 compact 压缩';
+const highContextNotice = '【高水位阻断警示】当前上下文已超 120k Token：挂长等待（>5分钟）或新派工前必先调 compact 落账压缩！';
 const queuedReply = '已排队压缩，请结束本轮';
 const unavailableReply = '暂不可用，继续工作稍后再试';
 const assertWireReply = (result, text) => {
@@ -505,7 +505,7 @@ test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summ
   const quoted = '<USER_REQUEST>请检查示例\n<CONTEXT_SUMMARY>quoted</CONTEXT_SUMMARY>\n# Resuming from a compaction\n</USER_REQUEST>';
   append({ step_index: 11, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: quoted });
   assert.equal(inspectTranscript(id, transcript_path, env).hasExplicitCompactStep, false);
-  assert.deepEqual(hook({ prompt: quoted }), {});
+  assert.equal(hook({ prompt: quoted }).injectSteps[0].systemMessage.systemMessage, highContextNotice);
 
   append({ step_index: 12, type: 'CHECKPOINT', status: 'RUNNING', input_tokens: 240000 });
   assert.deepEqual(hook({ summary: '<CONTEXT_SUMMARY>still generating</CONTEXT_SUMMARY>' }), {});
@@ -562,11 +562,10 @@ test('either summary order restores once and a new normal model step separates i
   }
 });
 
-test('board limit defaults to 1500 and stale keep warnings honor token and time boundaries and cooldown', async t => {
+test('board defaults to 1500 characters and the high-water hook warns once per invocation above 120k', async t => {
   const dir = testDirectory(t, 'cs-stale-');
   const id = 'stale-keep';
-  const env = { USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir, ANTIGRAVITY_CONVERSATION_ID: id,
-    COMPACT_SWITCH_WARN_TOKENS: '1000000' };
+  const env = { HOME: dir, USERPROFILE: dir, COMPACT_SWITCH_AGY_DIR: dir, ANTIGRAVITY_CONVERSATION_ID: id };
   const transcriptPath = core.resolveTranscriptCandidates(id, undefined, env)[0];
   fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
   const write = (step_index, input_tokens) => fs.appendFileSync(transcriptPath,
@@ -584,32 +583,35 @@ test('board limit defaults to 1500 and stale keep warnings honor token and time 
   const runtime = createMcpRuntime(core, { env, argv: [] });
   const status = async () => (await runtime.handleToolCall('compact_switch_status', { diagnose: true })).content[0].text;
   const now = Date.now();
-  const hook = () => evaluateHookPayload({ conversationId: id }, env, now);
-  write(1, 249999);
+  const hook = () => evaluateHookPayload({ conversationId: id, hookEventName: 'PreInvocation' }, env, now);
+  const warning = { injectSteps: [{ systemMessage: { systemMessage: highContextNotice } }] };
+  write(1, 119999);
   assert.deepEqual(hook(), {});
   assert.ok(!(await status()).includes(highContextNotice));
-  write(2, 250000);
-  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
-  assert.ok((await status()).split('\n').includes(highContextNotice));
+  write(2, 120000);
   assert.deepEqual(hook(), {});
-  write(3, 329999);
-  assert.deepEqual(hook(), {});
-  write(4, 330000);
-  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
+  assert.ok(!(await status()).includes(highContextNotice));
+  write(3, 120001);
+  assert.deepEqual(hook(), warning);
+  assert.equal((await status()).split('\n')[0], highContextNotice);
+  assert.deepEqual(hook(), warning);
   await runtime.handleToolCall('compact_switch_compact', { keep: 'fresh', mode: 'arm' });
-  assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
+  assert.deepEqual(hook(), warning);
   assert.ok(!(await status()).includes(highContextNotice));
   const state = loadSessionState(id, env);
   state.keepUpdatedAt = new Date(now - 3600000).toISOString();
+  state.armImmediateInject = true;
   saveSessionState(id, state, env);
-  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
-  assert.ok((await status()).split('\n').includes(highContextNotice));
+  assert.deepEqual(hook().injectSteps, [{
+    systemMessage: { systemMessage: `${highContextNotice}\n\n${core.KEEP_MARK}\nfresh` },
+  }]);
+  assert.equal((await status()).split('\n')[0], highContextNotice);
 
-  fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'CHECKPOINT', step_index: 5 }) + '\n');
-  assert.ok(hook().injectSteps);
-  assert.equal(loadSessionState(id, env).lastStaleKeepWarnTokens, 0);
-  write(6, 250000);
-  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, highContextNotice);
+  fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'CHECKPOINT', step_index: 4 }) + '\n');
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, `${core.KEEP_MARK}\nfresh`);
+  assert.deepEqual(hook(), {});
+  write(5, 120001);
+  assert.deepEqual(hook(), warning);
 });
 
 test('maps managed caller role names with prefixes, aliases, suffixes and numbering', () => {
@@ -686,6 +688,69 @@ test('role, board and paused status writes return only the save acknowledgement'
   const diagnosis = await status({ goal: '排障目标', keep: '排障快照', paused: true, diagnose: true });
   assert.match(diagnosis.content[0].text, /守护状态：已暂停/);
   assert.match(diagnosis.content[0].text, /锁定总目标：排障目标/);
+});
+
+test('Antigravity recovery and Codex restore mount the current role stage between the role and board', async t => {
+  const home = testDirectory(t, 'cs-stage-mount-');
+  const skillDir = path.join(home, 'work-workflow');
+  const config = path.join(home, '.agents', 'compact-switch', 'config.json');
+  const entry = path.join(skillDir, '全岗通用.md');
+  const board = path.join(home, '索引.md');
+  const env = { HOME: home, USERPROFILE: home };
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, JSON.stringify({ skillDir, entryFile: '全岗通用.md', roleFilePattern: 'team/{role}/角色.md' }));
+  for (const role of ['boss', 'planner-lead', 'reviewer', 'builder', 'scout']) {
+    const dir = path.join(skillDir, 'team', role);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '角色.md'), `角色 ${role}`);
+  }
+  fs.writeFileSync(entry, '入口');
+  const block = (label, file, text) => `――― ${label}（${file}）―――\n${text}`;
+  const roleBlock = role => block(`角色卡 ${role}`, path.join(skillDir, 'team', role, '角色.md'), `角色 ${role}`);
+  const fixtures = [
+    ['boss', 'doing', '# 当前处于施工-doing阶段', 'antigravity'],
+    ['planner-lead', 'end', '**当前处于交付-end阶段**', 'codex'],
+    ['boss', 'grill', '# 项目-grill', 'codex'],
+    ['planner-lead', 'plan', '# 项目-plan', 'antigravity'],
+  ];
+  for (const [role, stage, title, host] of fixtures) {
+    const stagePath = path.join(skillDir, 'team', role, `${stage}.md`);
+    const stageText = `  ${stage} 阶段原话\r\n末行  \n`;
+    fs.writeFileSync(stagePath, stageText);
+    fs.writeFileSync(board, `  \r\n\r\n${title}\r\n正文`);
+    const expected = [
+      block('入口', entry, '入口'), roleBlock(role),
+      block(`阶段单关 ${role}/${stage}`, stagePath, stageText), block('看板顶', board, `  \n\n${title}\n正文`),
+    ].join('\n\n');
+    const state = { role, board };
+    if (host === 'antigravity') {
+      saveSessionState(role, state, env, host);
+      const recovery = evaluateHookPayload({
+        conversationId: role, hookEventName: 'PreInvocation',
+        contextSummary: '<CONTEXT_SUMMARY>Compacted snapshot</CONTEXT_SUMMARY>',
+      }, env);
+      assert.equal(recovery.injectSteps[0].systemMessage.systemMessage, expected);
+    } else {
+      const runtime = createMcpRuntime(core, { env: { ...env, CODEX_THREAD_ID: role }, cwd: home, argv: ['--host', host] });
+      saveSessionState(role, state, env, host);
+      assertWireReply(await runtime.handleToolCall('compact_switch_status', { restore: true }), expected);
+    }
+  }
+
+  fs.mkdirSync(path.join(skillDir, 'team', 'builder', 'doing.md'));
+  fs.writeFileSync(path.join(skillDir, 'team', 'scout', 'doing.md'), ' \n');
+  for (const [role, boardText] of [
+    ['reviewer', '# 项目-doing阶段'],
+    ['builder', '# 项目-doing阶段'],
+    ['scout', '# 项目-doing阶段'],
+    ['boss', '# 普通看板\n# 历史项目-doing阶段'],
+    ['boss', '# 项目-doing-extra'],
+  ]) {
+    fs.writeFileSync(board, boardText);
+    const result = buildResidentPayload({ role, board }, env, { restore: true });
+    assert.deepEqual(result.parts.map(part => part.label), ['入口', `角色卡 ${role}`, '看板顶']);
+    assert.ok(result.text.includes(roleBlock(role)));
+  }
 });
 
 test('app installation records its source repository and remains accessible', t => {
@@ -1044,7 +1109,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
       },
     ]);
     const r2 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续' }, env);
-    assert.deepEqual(r2, {}, 'Growing turn before compaction must still inject nothing');
+    assert.deepEqual(r2.injectSteps, [{ systemMessage: { systemMessage: highContextNotice } }]);
 
     // Host auto-compacts! Context tokens drop from 180,000 -> 22,000!
     writeStep([
@@ -1084,7 +1149,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
   }
 });
 
-test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-triggers token-drop on turn 2, plus high-water warning obeys +80k step cooldown', () => {
+test('CHECKPOINT 514k compaction clears the high-water warning without double-triggering token-drop', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cs-chk-'));
   try {
     const convId = 'conv-checkpoint-514k';
@@ -1093,8 +1158,6 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
       USERPROFILE: tmp,
       HOME: tmp,
       COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state'),
-      COMPACT_SWITCH_WARN_TOKENS: '300000',
-      COMPACT_SWITCH_STALE_KEEP_TOKENS: '1000000',
     };
 
     const entries = [
@@ -1113,7 +1176,7 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
         model: 'gemini-4-carbon-high',
         created_at: '2026-11-30T07:10:00Z',
         input_tokens: 9000,
-        cache_read_tokens: 280000, // 289k < 300k -> silent
+        cache_read_tokens: 111000, // 120k, at the boundary
       },
     ];
     const flush = () =>
@@ -1127,7 +1190,7 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     st0.keep = '压完第一件事：直接跑双端回归测试。';
     saveSessionState(convId, st0, env);
 
-    // Context crosses 300k (310k) -> emits single high-water warning!
+    // Context crosses 120k and emits one high-water warning.
     entries.push({
       step_index: 11,
       source: 'MODEL',
@@ -1142,9 +1205,8 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     const warn1 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);
     assert.equal(warn1.injectSteps?.length, 1);
     assert.equal(warn1.injectSteps[0].systemMessage.systemMessage, highContextNotice);
-    assert.equal(loadSessionState(convId, env).lastHighWaterWarnTokens, 310000);
 
-    // Context grows to 360k (+50k < 80k cooldown) -> silent (no spam)!
+    // Context stays high and emits one warning on the next invocation.
     entries.push({
       step_index: 12,
       source: 'MODEL',
@@ -1156,24 +1218,9 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
       cache_read_tokens: 350000, // 360k
     });
     flush();
-    assert.deepEqual(evaluateHookPayload({ conversationId: convId, transcriptPath }, env), {});
-
-    // Context grows to 395k (+85k >= 80k from 310k) -> warns once more!
-    entries.push({
-      step_index: 13,
-      source: 'MODEL',
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      model: 'gemini-4-carbon-high',
-      created_at: '2026-11-30T07:22:00Z',
-      input_tokens: 15000,
-      cache_read_tokens: 380000, // 395k
-    });
-    flush();
     const warn2 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);
     assert.equal(warn2.injectSteps?.length, 1);
     assert.equal(warn2.injectSteps[0].systemMessage.systemMessage, highContextNotice);
-    assert.equal(loadSessionState(convId, env).lastHighWaterWarnTokens, 395000);
 
     // Real 514k CHECKPOINT step lands in transcript.jsonl (summarizer input = 7337 + 506714 = 514,051)
     entries.push({
@@ -1204,12 +1251,12 @@ test('CHECKPOINT 514k compaction fires cleanly on turn 1 and NEVER double-trigge
     assert.equal(recovery1.injectSteps?.length, 1);
     const recoveryText = recovery1.injectSteps[0].systemMessage.systemMessage;
     assertRecoveryWithoutBilling(recoveryText);
+    assert.ok(!recoveryText.includes(highContextNotice));
     assert.doesNotMatch(recoveryText, /实现反重力自主压缩开关/);
     assert.match(recovery1.injectSteps[0].systemMessage.systemMessage, /压完第一件事：直接跑双端回归测试/);
 
     const stAfter = loadSessionState(convId, env);
     assert.equal(stAfter.peakContextTokens, 0, 'peakContextTokens must reset to 0 on CHECKPOINT');
-    assert.equal(stAfter.lastHighWaterWarnTokens, 0, 'lastHighWaterWarnTokens must reset to 0 on compaction');
     assert.equal(stAfter.lastInjectedCompactStep, 1029);
 
     // Turn 2: Post-compaction PLANNER_RESPONSE arrives with 22,866 tokens -> MUST NOT double-trigger token-drop!
@@ -3234,7 +3281,7 @@ test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced o
         env,
         windowsHide: true,
       });
-      return Boolean(JSON.parse(raw).injectSteps);
+      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage !== highContextNotice) ?? false;
     };
     return {
       env,
@@ -3253,7 +3300,7 @@ test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced o
     f.planner(10, 180_000);
     await f.arm();
     f.row(11, 'CHECKPOINT', { status, input_tokens: 210_000 });
-    assert.equal(f.hook(), false, `Checkpoint with status=${status} must not inject`);
+    assert.equal(f.hook(), false, `Checkpoint with status=${status} must not restore resident content`);
     assert.equal(f.state().compactionCount, 0);
     assert.equal(f.state().pendingContinuePrompt, 'NEXT-STEP');
   }
@@ -3264,7 +3311,7 @@ test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced o
     f.planner(10, 180_000);
     await f.arm();
     f.row(11, 'CHECKPOINT', okStatus ? { status: okStatus } : {});
-    assert.equal(f.hook(), true, `Checkpoint with status=${label} must inject`);
+    assert.equal(f.hook(), true, `Checkpoint with status=${label} must restore resident content`);
     assert.equal(f.state().compactionCount, 1);
     assert.equal(f.state().pendingContinuePrompt, undefined);
   }
@@ -3316,7 +3363,7 @@ test('delayed smaller-index CHECKPOINT never double-injects, and any completed n
         env,
         windowsHide: true,
       });
-      return Boolean(JSON.parse(raw).injectSteps);
+      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage !== highContextNotice) ?? false;
     };
     return {
       env,
