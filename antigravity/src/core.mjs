@@ -1164,6 +1164,7 @@ function recordAppCompactStop(payload, env, nowMs) {
       if (current.executionConversationId !== conversationId || current.createIntent?.mode !== 'empty' ||
         current.createIntent.opRef !== current.opRef) return;
       const delivery = readAppHandoverInputs(current, native);
+      if (!identified && header.plainTarget && delivery.missingPlain) return;
       turns = delivery.receipts.filter(({ input, attempt }) => input.text === text &&
         (header.plainTarget || attempt.count === header.attemptNo) &&
         appTargetInputPosition(native, delivery, attempt.count)).map(({ input, attempt }) => ({
@@ -2973,7 +2974,7 @@ export function readAppHandoverInputs(job, transcript) {
     const [{ attempt }] = remaining.splice(index, 1);
     receipts.push({ input, attempt });
   }
-  return { receipts, otherInput };
+  return { receipts, otherInput, missingPlain: remaining.some(({ attempt }) => attempt.plain) };
 }
 
 function appTargetInputPosition(transcript, { receipts, otherInput }, attemptNo) {

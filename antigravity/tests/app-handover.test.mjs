@@ -463,6 +463,30 @@ test('target retries keep the same plain body and use bounded backoffs and indep
     Array.from({ length: 3 }, () => ({ cascadeId: targetId, items: [{ text: f.prompt() }] })));
 });
 
+test('a bare target Stop waits for a submitted plain retry to appear in the transcript', async t => {
+  const f = await fixture(t);
+  const prompt = f.prompt();
+  f.handlers.SendUserCascadeMessage = (_body, response) => {
+    f.reply(response, {});
+  };
+  await reachTarget(f);
+  const transcriptPath = f.write(targetId, [input(0, prompt)]);
+  assert.equal((await f.run()).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_retry_wait');
+  assert.equal((await f.tick(60)).reason, 'target_turn_pending');
+  assert.deepEqual(f.readJob().targetAttempt.attempts.map(({ watermark, outcome }) => [watermark, outcome]),
+    [[-1, 'submitted'], [0, 'submitted']]);
+
+  const stop = {
+    hookEventName: 'Stop', conversationId: targetId, transcriptPath, fullyIdle: true,
+    lastUserInput: prompt, terminationReason: 'USER_CANCELED',
+  };
+  core.evaluateHookPayload(stop, f.env);
+  assert.equal(f.readJob().targetStops, undefined);
+  core.evaluateHookPayload({ ...stop, inputStepIndex: 0 }, f.env);
+  assert.deepEqual(f.readJob().targetStops, [{ stepIndex: 0, outcome: 'cancelled' }]);
+});
+
 test('a low-index native status change starts a new target quiet window', async t => {
   const f = await fixture(t);
   const trail = { step_index: 1, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'DONE' };
