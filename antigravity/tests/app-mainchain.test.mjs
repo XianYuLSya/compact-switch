@@ -402,6 +402,223 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   assert.equal(f.job(other).finishedAtMs, undefined);
 });
 
+test('first App resume yields to native turns after the checkpoint', async t => {
+  for (const [type, source, outcome] of [
+    ['SYSTEM_MESSAGE', 'SYSTEM', 'resumed_externally'],
+    ['USER_INPUT', 'SYSTEM_SDK', 'resumed_externally'],
+    ['USER_INPUT', 'USER_EXPLICIT', 'user_intervened'],
+    ['SYSTEM_MESSAGE', 'SYSTEM', 'resumed_in_place'],
+  ]) {
+    await t.test(`${type}/${source}: ${outcome}`, async t => {
+      const f = await fixture(t);
+      let runState = idle;
+      let sends = 0;
+      let checkpoint;
+      f.seed(owned);
+      f.start({
+        getConversation: async () => ({ id: owned, state: { runState } }),
+        sendCompact: async () => {
+          f.user(owned, '/compact');
+          checkpoint = f.checkpoint(owned);
+          f.add(owned, { type, source, status: 'DONE', content: 'Native wake' });
+          if (outcome !== 'user_intervened') runState = running;
+          return { status: 'ok' };
+        },
+        sendResume: async () => {
+          sends++;
+          f.user(owned, '继续');
+          f.model(owned);
+          return { status: 'ok' };
+        },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      if (outcome !== 'user_intervened') {
+        await until(() => f.job().reason === 'waiting_for_idle');
+        f.model(owned);
+        if (outcome === 'resumed_in_place') f.add(owned, { type: 'TURN_FAILED', source: 'SYSTEM', status: 'DONE' });
+        assert.equal(f.job().resumeAttempt, undefined);
+        assert.equal(f.job().finishedAtMs, undefined);
+        runState = idle;
+      }
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().phase, outcome === 'user_intervened' ? 'cancelled' : 'completed');
+      assert.equal(f.job().reason, outcome);
+      assert.equal(sends, outcome === 'resumed_in_place' ? 1 : 0);
+      if (outcome === 'resumed_externally') {
+        assert.equal(f.job().checkpointStepIndex, checkpoint);
+        assert.equal(f.job().resumeAttempt, undefined);
+        assert.match(await f.status(owned), /已由外部消息唤醒/);
+      }
+    });
+  }
+});
+
+const waitTask = `${owned}/task-785`;
+
+function startBackgroundWait(f, { name = 'run_command', daemon = false } = {}) {
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+    { id: 'other', name: 'unrelated' },
+    { id: 'wait', name, arguments: JSON.stringify({ CommandLine: 'futureaide-wait', IsDaemon: daemon }) },
+  ] });
+  f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'wait',
+    content: `Tool is running as a background task with task id: ${waitTask}` });
+  f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'other' });
+}
+
+test('a pending futureaide-wait completes silently and its reply restores the resident content once', async t => {
+  const f = await fixture(t);
+  const board = path.join(f.homeDir, 'board.md');
+  const role = 'builder';
+  const roleText = '执行师角色原文';
+  const boardText = '# 当前执行看板\n等待下属回包';
+  Object.assign(f.env, { COMPACT_SWITCH_SKILL_DIR: f.homeDir, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md' });
+  fs.writeFileSync(path.join(f.homeDir, `${role}.md`), roleText);
+  fs.writeFileSync(board, `${boardText}\n# 历史事项`);
+  f.seed(owned);
+  startBackgroundWait(f);
+  let sends = 0;
+  f.start({
+    getConversation: async () => fixtureConversation(owned),
+    sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
+    sendResume: async () => { sends++; return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned, { role, board })).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'completed');
+  assert.equal(f.job().reason, 'awaiting_background_wakeup');
+  assert.equal(f.job().resumeAttempt, undefined);
+  assert.equal(sends, 0);
+  assert.match(await f.status(owned), /已压缩，等待后台任务唤醒/);
+  assert.equal(core.loadSessionState(owned, f.env).lastInjectedCompactStep, undefined);
+
+  const reply = `sender=${waitTask}\n下属已回包`;
+  f.add(owned, { source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: reply });
+  const { path: transcriptPath } = core.readAppCompactTranscript({ conversationId: owned, env: f.env });
+  const payload = { hookEventName: 'PreInvocation', conversationId: owned, transcriptPath,
+    systemMessage: { systemMessage: reply } };
+  const hook = core.evaluateHookPayload(payload, f.env);
+  const message = hook.injectSteps[0].systemMessage.systemMessage;
+  assert.equal(hook.injectSteps.length, 1);
+  for (const value of [goal, keep, roleText, boardText]) assert.equal(message.split(value).length - 1, 1);
+  assert.equal(core.loadSessionState(owned, f.env).lastInjectedCompactStep, f.job().checkpointStepIndex);
+  assert.deepEqual(core.evaluateHookPayload(payload, f.env), {});
+  assert.equal(sends, 0);
+});
+
+test('daemon and ended background tasks leave the ordinary resume available', async t => {
+  for (const [name, daemon, end] of [
+    ['boolean daemon flag', true],
+    ['string daemon flag', 'true'],
+    ['schedule finished', false, `Task id "${waitTask}" finished`],
+    ['sender reply', false, `sender=${waitTask}`],
+    ['killed', false, `Task "${waitTask}" killed`],
+    ['no longer running', false, `cannot kill task "${waitTask}": task is not running`],
+    ['cleaned log', false],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      startBackgroundWait(f, { daemon, name: name === 'schedule finished' ? 'schedule' : 'run_command' });
+      if (end) f.add(owned, { source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: end });
+      const log = path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'tasks', 'task-785.log');
+      if (name === 'cleaned log') {
+        fs.mkdirSync(path.dirname(log), { recursive: true });
+        fs.writeFileSync(log, 'running');
+      }
+      let sends = 0;
+      f.start({
+        getConversation: async () => fixtureConversation(owned),
+        sendCompact: async () => {
+          f.user(owned, '/compact');
+          if (name === 'cleaned log') fs.unlinkSync(log);
+          f.checkpoint(owned);
+          return { status: 'ok' };
+        },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().reason, 'resumed_in_place');
+      assert.equal(sends, 1);
+    });
+  }
+});
+
+test('subagent RPC distinguishes active, idle and archived children of the App conversation', async t => {
+  for (const [name, runState, inSummary, deferred] of [
+    ['running', running, false, true],
+    ['cancelling', 'RUN_STATE_CANCELLING', true, true],
+    ['idle', idle, true, false],
+    ['archived', running, true, false],
+    ['unavailable, in summary', undefined, true, true],
+    ['unavailable, only in metadata', undefined, false, false],
+    ['missing on host', undefined, true, false],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t);
+      const child = 'native-child';
+      const directory = path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'subagents');
+      if (name !== 'cancelling') {
+        fs.mkdirSync(directory, { recursive: true });
+        fs.writeFileSync(path.join(directory, 'child.json'), JSON.stringify({ state: 'SUBAGENT_STATE_ALIVE', conversationId: child }));
+      }
+      const childReads = [];
+      const content = inSummary ? `<CONTEXT_SUMMARY>\n${JSON.stringify([{ running: true, conversationId: child }], null, 2)}\n</CONTEXT_SUMMARY>` : undefined;
+      let sends = 0;
+      f.seed(owned);
+      f.start({
+        getConversation: async ({ conversationId }) => {
+          if (conversationId === owned) return fixtureConversation(owned);
+          childReads.push(conversationId);
+          if (!runState) throw rpc(name === 'missing on host' ? 404 : 503);
+          return { id: child, state: { runState }, annotations: { archived: name === 'archived' } };
+        },
+        sendCompact: async () => {
+          f.user(owned, '/compact');
+          f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', content });
+          return { status: 'ok' };
+        },
+        sendResume: async () => { sends++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      });
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      f.model(owned);
+      await until(() => f.job().finishedAtMs !== undefined);
+      assert.equal(f.job().phase, 'completed');
+      assert.equal(f.job().reason, deferred ? 'awaiting_background_wakeup' : 'resumed_in_place');
+      assert.deepEqual(childReads, [child]);
+      assert.equal(sends, deferred ? 0 : 1);
+    });
+  }
+});
+
+test('two rejected compact attempts preserve a source conversation with pending background work', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  startBackgroundWait(f, { name: 'schedule' });
+  let attempts = 0;
+  let handovers = 0;
+  let sends = 0;
+  f.start({
+    getConversation: async () => fixtureConversation(owned),
+    sendCompact: async () => {
+      attempts++;
+      throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
+    },
+    resumeInNewConversation: async () => { handovers++; return { status: 'exhausted' }; },
+    sendResume: async () => { sends++; return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'completed');
+  assert.equal(f.job().reason, 'awaiting_background_wakeup');
+  assert.equal(f.job().checkpointStepIndex, undefined);
+  assert.deepEqual([attempts, handovers, sends], [2, 0, 0]);
+});
+
 test('default worker cadence survives pointer wakes during and after a native send', { timeout: 15000 }, async t => {
   const f = await fixture(t);
   f.seed(owned);

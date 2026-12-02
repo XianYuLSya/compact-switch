@@ -156,6 +156,8 @@ const appReasonLabel = {
   recovery_state_changed: '本会话的恢复内容已更新',
   paused: '本会话的恢复已暂停',
   resumed_in_place: '已确认原会话起新一轮',
+  resumed_externally: '已由外部消息唤醒',
+  awaiting_background_wakeup: '已压缩，等待后台任务唤醒',
   resumed_in_new_conversation: '已确认新会话接续',
   waiting_for_receipt: '正在等待调用方确认接单回执',
   receipt_expired: '接单回执超时，工作单已关闭',

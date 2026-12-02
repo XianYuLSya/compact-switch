@@ -1788,6 +1788,114 @@ function appTranscriptPath(conversationId, env) {
   return { brain, relative, file: path.join(brain, relative) };
 }
 
+const appBackgroundTools = new Set(['run_command', 'schedule']);
+const appTaskIdPattern = '[A-Za-z0-9._-]+/task-\\d+';
+const appTaskStartPattern = new RegExp(`Tool is running as a background task with task id: (${appTaskIdPattern})\\b`);
+const appTaskEndPattern = new RegExp([
+  `\\bsender=(${appTaskIdPattern})\\b`, `Task id "(${appTaskIdPattern})" finished`,
+  `Task "(${appTaskIdPattern})" killed`, `cannot kill task "(${appTaskIdPattern})": task is not running`,
+].join('|'), 'g');
+
+function appRunningSubagents(summary) {
+  const ids = new Set();
+  for (const [object] of summary.matchAll(/\{[^{}]*"running"\s*:\s*true[^{}]*\}/g)) {
+    try {
+      const { conversationId, running } = JSON.parse(object);
+      if (running === true && isAppConversationId(conversationId)) ids.add(conversationId);
+    } catch { /* summary prose can contain braces */ }
+  }
+  return [...ids];
+}
+
+function appNativeWakeEvidence(entry, type, summary) {
+  const content = typeof entry.content === 'string' ? entry.content : '';
+  const tasksEnded = [...content.matchAll(appTaskEndPattern)].map(match => match.slice(1).find(Boolean));
+  const endings = tasksEnded.length ? { tasksEnded } : {};
+  if (type === 'PLANNER_RESPONSE' && entry.source === 'MODEL' && Array.isArray(entry.tool_calls)) {
+    return { ...endings, toolCalls: entry.tool_calls.map(call => {
+      const tool = call?.function ?? call;
+      const args = tool?.args ?? tool?.arguments ?? tool?.parameters ?? tool?.tool_args ?? tool?.input;
+      let parameters = args;
+      if (typeof args === 'string') {
+        try { parameters = JSON.parse(args); } catch { parameters = undefined; }
+      }
+      return { id: call?.id ?? call?.tool_call_id, name: tool?.name ?? tool?.tool_name,
+        daemon: parameters?.IsDaemon === true || parameters?.IsDaemon === 'true' };
+    }) };
+  }
+  const taskStarted = content.match(appTaskStartPattern)?.[1];
+  const name = entry.tool_name ?? entry.name ?? (appBackgroundTools.has(type.toLowerCase()) ? type.toLowerCase() : undefined);
+  const toolResult = type === 'TOOL_RESULT' || entry.source === 'TOOL' || appBackgroundTools.has(name) ||
+    (taskStarted && !['USER_INPUT', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'PLANNER_RESPONSE'].includes(type));
+  return {
+    ...endings,
+    ...(toolResult && { toolResult: { id: entry.tool_call_id ?? entry.toolCallId, name, taskStarted } }),
+    ...(type === 'CHECKPOINT' && summary && { runningSubagents: appRunningSubagents(summary) }),
+  };
+}
+
+export function appCompactHasBackgroundTask(transcript, observedLogs, checkpoint) {
+  const pending = new Set();
+  let calls = [];
+  const taskPrefix = `${transcript.conversationId}/task-`;
+  for (const step of transcript.steps) {
+    if (checkpoint && step.stepIndex > checkpoint.stepIndex) break;
+    if (step.toolCalls) {
+      calls = [...step.toolCalls];
+    } else if (step.toolResult) {
+      const { id, name, taskStarted } = step.toolResult;
+      const index = id && calls.some(call => call.id) ? calls.findIndex(call => call.id === id) :
+        name ? calls.findIndex(call => call.name === name) : 0;
+      const [call] = index < 0 ? [] : calls.splice(index, 1);
+      if (taskStarted?.startsWith(taskPrefix) && appBackgroundTools.has(call?.name) && !call.daemon) {
+        pending.add(taskStarted);
+      }
+    } else {
+      calls = [];
+    }
+    for (const task of step.tasksEnded ?? []) pending.delete(task);
+  }
+  let waiting = false;
+  for (const task of pending) {
+    const log = path.resolve(path.dirname(transcript.path), '..', 'tasks', `${task.slice(task.indexOf('/') + 1)}.log`);
+    // Absence alone cannot distinguish a cleaned-up log from one not yet created.
+    try {
+      if (fs.statSync(log).isFile()) observedLogs.add(task);
+    } catch (err) {
+      if (err.code === 'ENOENT' && observedLogs.has(task)) continue;
+    }
+    waiting = true;
+  }
+  return waiting;
+}
+
+export async function appCompactHasRunningSubagent({ transcript, checkpoint, env, getConversation }) {
+  const runningInSummary = new Set(checkpoint?.runningSubagents);
+  const ids = new Set(runningInSummary);
+  const directory = path.resolve(path.dirname(transcript.path), '..', 'subagents');
+  try {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      let subagent;
+      try { subagent = readAppJobJson(path.join(directory, entry.name)); } catch { continue; }
+      if (subagent?.state === 'SUBAGENT_STATE_ALIVE' && isAppConversationId(subagent.conversationId)) {
+        ids.add(subagent.conversationId);
+      }
+    }
+  } catch { /* A missing directory is normal before a subagent has been created. */ }
+  ids.delete(transcript.conversationId);
+  const running = await Promise.all([...ids].map(async conversationId => {
+    try {
+      const child = await getConversation({ conversationId, env });
+      return child?.id === conversationId && child.annotations?.archived !== true &&
+        ['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING'].includes(child.state?.runState);
+    } catch (err) {
+      return err?.statusCode !== 404 && runningInSummary.has(conversationId);
+    }
+  }));
+  return running.some(Boolean);
+}
+
 // No explicit path override or fallback into CLI/IDE transcripts. A malformed
 // tail leaves complete=false, so an empty diff is not evidence of no activity.
 // Use indexed steps and explicitInputs for automation; the loose compaction
@@ -1988,6 +2096,7 @@ function inspectAntigravityTranscript(candidates, native) {
         ...(isTurnInput && source === 'USER_EXPLICIT' ? { text: appPromptText(entry.content) } : {}),
         ...(turnId ? { turnId } : {}),
         ...(source === 'MODEL' && typeof entry.model === 'string' ? { model: entry.model } : {}),
+        ...appNativeWakeEvidence(entry, typeStr, summary),
       });
     }
 

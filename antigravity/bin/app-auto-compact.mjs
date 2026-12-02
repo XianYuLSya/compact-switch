@@ -61,6 +61,24 @@ function snapshotSignature(transcript) {
   return createHash('sha256').update(JSON.stringify(transcript.steps)).digest('hex');
 }
 
+function resumedExternally(steps, checkpoint) {
+  const completed = new Set();
+  const stopped = new Set();
+  let turn = checkpoint.stepIndex;
+  for (const step of steps) {
+    if (step.stepIndex <= checkpoint.stepIndex) continue;
+    if (step.isTurnInput || step.type === 'SYSTEM_MESSAGE') turn = step.turnId ?? step.stepIndex;
+    const key = step.turnId ?? turn;
+    const planner = step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL';
+    if (planner && modelDone.test(step.status)) completed.add(key);
+    if (cancelled.test(step.type) || cancelled.test(step.status) || failed.test(step.type) ||
+        ((planner || step.isTurnInput || step.type === 'SYSTEM_MESSAGE') && failed.test(step.status))) {
+      stopped.add(key);
+    }
+  }
+  return [...completed].some(key => !stopped.has(key));
+}
+
 function observeSource(job, transcript, env) {
   const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
     (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
@@ -73,8 +91,11 @@ function observeSource(job, transcript, env) {
     recognized.add(input.stepIndex);
     return [input];
   });
-  const checkpoint = [...steps].reverse().find(step => step.type === 'CHECKPOINT' &&
-    step.status === 'DONE' && step.source === 'SYSTEM' && compactInputs.some(input => input.stepIndex < step.stepIndex));
+  const checkpoint = steps.findLast(step => step.type === 'CHECKPOINT' && step.status === 'DONE' &&
+    step.source === 'SYSTEM' && (step.stepIndex === job.checkpointStepIndex ||
+      compactInputs.some(input => input.stepIndex < step.stepIndex)));
+  const externalWake = checkpoint && !job.resumeAttempt && !job.sourceWakeAttempt && !possibleTarget(job) &&
+    (job.phase === 'compact' || job.phase === 'resume');
   const inherited = core.readAppInheritedDeliveries({ job, transcript, env });
   const delivery = core.appSourceDeliveryEvidence(job, transcript);
   const nativeCancelled = step => step.type !== 'CHECKPOINT' && (cancelled.test(step.type) || cancelled.test(step.status));
@@ -98,6 +119,7 @@ function observeSource(job, transcript, env) {
     if (recognized.has(input.stepIndex) || delivery.unverified.has(input.stepIndex) ||
       inherited.unverified.has(input.stepIndex)) continue;
     if (!inherited.steps.has(input.stepIndex)) {
+      if (externalWake && input.stepIndex > checkpoint.stepIndex && input.source !== 'USER_EXPLICIT') continue;
       otherInput ??= input;
       continue;
     }
@@ -126,6 +148,7 @@ function observeSource(job, transcript, env) {
     turns.some(turn => turn.aborted) || steps.some(step => !priorSteps.has(step) && nativeCancelled(step));
   const resume = turns.find(turn => turn.started);
   return { checkpoint, otherInput, aborted, priorStarted, priorPending, priorSteps, resume, turns,
+    resumedExternally: externalWake && resumedExternally(steps, checkpoint),
     missingPriorPlain: inherited.missingPlain };
 }
 
@@ -288,7 +311,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (!appCompactStateMatches(state, job)) return 'recovery_state_changed';
   }
 
-  async function readSource(key, suppliedConversation) {
+  async function readSource(key, suppliedConversation, checkBackground = true) {
     const job = core.readAppCompactJob(key);
     if (!job || job.finishedAtMs !== undefined || closed) return { status: 'superseded', reason: 'recovery_state_changed' };
     const changed = stateChanged(job);
@@ -302,6 +325,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     } catch (err) {
       return { status: 'waiting', reason: unauthorized(err) ? 'permission_denied' : 'waiting_for_host' };
     }
+    if (closed) return { status: 'closed' };
     if (conversation?.id !== conversationId) return { status: 'waiting', reason: 'waiting_for_host' };
     if (conversation.annotations?.archived === true) return { status: 'superseded', reason: 'source_archived' };
     const runState = conversation.state?.runState;
@@ -316,10 +340,27 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       return { status: 'resumed', reason };
     }
     if (!coversSource(job, transcript)) return { status: 'waiting', reason: 'waiting_for_transcript' };
-    if (runState !== idle || core.appCompactNativeActive(transcript)) {
+    if (runState !== idle || (!observed.resumedExternally && core.appCompactNativeActive(transcript))) {
       return { status: 'waiting', reason: 'waiting_for_idle' };
     }
-    return { status: 'ok', job, conversation, transcript, observed, signature: snapshotSignature(transcript) };
+    const signature = snapshotSignature(transcript);
+    if (job.phase === 'resume' && observed.resumedExternally) {
+      return { status: 'resumed', reason: 'resumed_externally' };
+    }
+    if (!job.resumeAttempt && !job.sourceWakeAttempt && !possibleTarget(job) &&
+        (job.phase === 'compact' || job.phase === 'resume' || job.phase === 'handover')) {
+      const entry = jobs.get(conversationId);
+      const logs = entry.taskLogs ??= new Set();
+      const checkpoint = job.phase === 'resume' ? observed.checkpoint : undefined;
+      const backgroundTask = core.appCompactHasBackgroundTask(transcript, logs, checkpoint);
+      if (checkBackground && (checkpoint || job.phase === 'handover') && (backgroundTask ||
+          await core.appCompactHasRunningSubagent({ transcript, checkpoint, env, getConversation }))) {
+        return canWrite(key, signature)
+          ? { status: 'resumed', reason: 'awaiting_background_wakeup' }
+          : { status: 'waiting', reason: 'waiting_for_idle' };
+      }
+    }
+    return { status: 'ok', job, conversation, transcript, observed, signature };
   }
 
   function cancelSource(key, reason) {
@@ -356,7 +397,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
   }
 
   async function send(key, before, kind, signature) {
-    const fresh = await readSource(key);
+    // Subagent checks can involve RPC. Read the source again afterwards before dispatching.
+    const fresh = await readSource(key, undefined, false);
+    if (closed) return;
     if (fresh.status === 'superseded') return cancelSource(key, fresh.reason);
     if (fresh.status === 'resumed') return finish(key, 'completed', fresh.reason);
     if (fresh.status !== 'ok') return wait(key, fresh.reason, { abnormal: true });
@@ -453,7 +496,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         return;
       }
       if (result.status === 'completed') {
-        finish(key, 'completed', ['source_title_unconfirmed', 'source_title_changed'].includes(result.reason)
+        finish(key, 'completed', ['source_title_unconfirmed', 'source_title_changed', 'awaiting_background_wakeup'].includes(result.reason)
           ? result.reason : result.newConversationId ? 'resumed_in_new_conversation' : 'resumed_in_place');
         return;
       }
@@ -523,6 +566,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (claim.status !== 'ok') return;
     let job = claim.job;
     const source = await readSource(key, conversation);
+    if (closed) return;
     if (source.status === 'superseded') return cancelSource(key, source.reason);
     if (source.status === 'resumed') return finish(key, 'completed', source.reason);
     if (job.acceptedAtMs === undefined || job.acceptedInstanceId !== owner.instanceId) {
