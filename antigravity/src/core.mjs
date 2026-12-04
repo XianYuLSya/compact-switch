@@ -1827,6 +1827,17 @@ export function updateSessionTransaction(conversationId, env, host, update, nowM
   return output;
 }
 
+function publishJsonFile(tmp, file) {
+  // Windows can temporarily deny replacement while another process reads the destination.
+  for (let attempt = 0; ; attempt++) {
+    try { fs.renameSync(tmp, file); return; }
+    catch (err) {
+      if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+      sleepSync(5 * (attempt + 1));
+    }
+  }
+}
+
 function commitSessionStateLocked(conversationId, state, env, host, nowMs, mergeChanges) {
   const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1839,7 +1850,7 @@ function commitSessionStateLocked(conversationId, state, env, host, nowMs, merge
     const mergedPayload = mergeChanges(diskBase, state, baseline, conversationId, env, host);
     if (!mergedPayload) return null;
     fs.writeFileSync(tmp, JSON.stringify(mergedPayload, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, file);
+    publishJsonFile(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
     if (readLockMetadata(lockPath)?.token === token) fs.rmSync(lockPath, { force: true });
@@ -1853,7 +1864,7 @@ export function writeJsonAtomically(file, value) {
   const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, file);
+    publishJsonFile(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
   }

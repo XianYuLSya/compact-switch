@@ -1987,6 +1987,25 @@ test('a Windows reader holding the released App route directory cannot discard a
   assert.equal(fs.existsSync(dir), false);
 });
 
+test('a Windows journal reader can finish before a receipt is published atomically',
+  { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t);
+  const file = path.join(f.homeDir, 'receipt.json');
+  core.writeJsonAtomically(file, { phase: 'pending' });
+  const rename = fs.renameSync;
+  let attempts = 0;
+  t.mock.method(fs, 'renameSync', (source, dest) => {
+    if (dest === file && attempts++ === 0) {
+      assert.equal(read(file).phase, 'pending');
+      throw Object.assign(new Error('reader still holds destination'), { code: 'EPERM' });
+    }
+    return rename(source, dest);
+  });
+  core.writeJsonAtomically(file, { phase: 'cancelled' });
+  assert.equal(attempts, 2);
+  assert.equal(read(file).phase, 'cancelled');
+});
+
 test('installed App PreInvocation issues one ticket across concurrent hooks and a receipt timeout', async t => {
   const f = await fixture(t);
   const h = await fixtureHost(f);
