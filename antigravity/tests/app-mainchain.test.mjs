@@ -1967,6 +1967,26 @@ test('installed App PreInvocation retries a cold or exited Sidecar on the same t
   assert.ok(f.job('exited-sidecar').receiptConfirmedAtMs);
 });
 
+test('a Windows reader holding the released App route directory cannot discard an issued result',
+  { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t);
+  const dir = path.join(core.appCompactDirectory(f.env), '.coordination', 'issue-' + owned);
+  const rmdir = fs.rmdirSync;
+  let held = true;
+  t.mock.method(fs, 'rmdirSync', (target, ...args) => {
+    if (held && target === dir) {
+      held = false;
+      throw Object.assign(new Error('directory handle is still open'), { code: 'EPERM' });
+    }
+    return rmdir(target, ...args);
+  });
+  const issue = () => core.withSessionRoute(owned, f.env, 'antigravity', () => 'issued');
+  assert.equal(issue(), 'issued');
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal(issue(), 'issued');
+  assert.equal(fs.existsSync(dir), false);
+});
+
 test('installed App PreInvocation issues one ticket across concurrent hooks and a receipt timeout', async t => {
   const f = await fixture(t);
   const h = await fixtureHost(f);

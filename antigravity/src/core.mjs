@@ -677,6 +677,9 @@ function removeAppLock(dir, member) {
   try {
     fs.rmdirSync(dir);
   } catch (err) {
+    // A Windows contender can still have the now-empty lock directory open.
+    // Ownership ended with the member removal. Acquisition retries empty directories.
+    if (process.platform === 'win32' && err.code === 'EPERM') return;
     if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(err.code)) throw err;
   }
 }
