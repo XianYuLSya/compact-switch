@@ -7,6 +7,7 @@ import { createMcpRuntime, spawnDetachedCliAutoCompact } from '../src/mcp-runtim
 
 async function settleHardWater(candidate, payload, env) {
   const { conversationId, endpoint, turn } = candidate;
+  if (endpoint === 'antigravity') return createMcpRuntime(core, { env }).requestAutomaticAppCompact(candidate);
   const targetCwd = core.hookWorkspaceRoot(payload) || process.cwd();
   const host = 'antigravity';
   const reserved = core.updateSessionTransaction(conversationId, env, host, state => {
@@ -15,7 +16,6 @@ async function settleHardWater(candidate, payload, env) {
     return true;
   });
   if (!reserved) return;
-  if (endpoint === 'antigravity') return createMcpRuntime(core, { env }).requestAutomaticAppCompact(candidate);
   if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1' || !core.compactExecutableAvailable(core.resolveAgyExecutable(env), env)) return false;
   const pending = core.updateSessionTransaction(conversationId, env, host, state => {
     const app = core.readAppCompactJob({ conversationId, env });

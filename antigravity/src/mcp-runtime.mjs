@@ -448,23 +448,34 @@ export function createMcpRuntime(core, {
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
-    const autoAccess = automatic && appCompactAccess(core, env, pluginRoot);
-    const autoHost = automatic && readAppCompactHost(directory);
-    if (automatic) {
-      let credentials = Boolean(env.ANTIGRAVITY_CSRF_TOKEN?.trim());
-      try { core.parseLoopbackLsAddress(env.ANTIGRAVITY_LS_ADDRESS); } catch { credentials = false; }
-      if (!credentials || autoAccess.reason || !autoHost?.generation ||
-          core.appCompactOwnerIsCurrent(autoHost, Date.parse(autoHost.observedAt)) !== true) return false;
-    }
+    const automaticTurnKey = automatic && `${automatic.endpoint}:${automatic.turn}`;
+    let autoHost;
     const issue = () => core.withSessionRoute(conversationId, env, 'antigravity', () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
+      if (automatic && (state.paused || state.lastAutomaticCompactTurn === automaticTurnKey)) return;
       let active = core.readAppCompactJob({ conversationId, env });
+      if (automatic) {
+        if (active?.automaticTurn === automatic.turn &&
+            active.sourceInputStepIndex === automatic.transcript.lastExplicitInput?.stepIndex) return;
+        const address = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+        if (address) {
+          try { core.parseLoopbackLsAddress(address); } catch { return {}; }
+        }
+        const autoAccess = appCompactAccess(core, env, pluginRoot);
+        if (autoAccess.reason) return {};
+        autoHost = readAppCompactHost(directory);
+        if (!autoHost?.generation ||
+            core.appCompactOwnerIsCurrent(autoHost, Date.parse(autoHost.observedAt)) !== true) return {};
+      }
       const keep = compactKeep(args, state) ?? (automatic ? state.keep ?? '' : undefined);
       const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
-      if (automatic && (state.paused || !transcript.complete ||
-        transcript.lastExplicitInput?.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
-        !core.automaticAgyWatermark(transcript, env))) return {};
+      if (automatic) {
+        const input = transcript.lastExplicitInput;
+        if (!transcript.complete || !input || input.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
+            (input.turnId ?? `step:${input.stepIndex}`) !== automatic.turn ||
+            !core.automaticAgyWatermark(transcript, env)) return {};
+      }
       const replaced = active && core.cancelUnsentAppCompact({ conversationId, ticket: active.ticket, transcript, env, nowMs: appNow() });
       if (replaced) active = core.readAppCompactJob({ conversationId, env });
       if ((!active || active.finishedAtMs !== undefined) &&
@@ -504,6 +515,13 @@ export function createMcpRuntime(core, {
           saved = true;
         },
       });
+      if (automatic && saved) {
+        // Record the turn after publishing the ticket, before releasing the route lock.
+        core.updateSessionTransaction(conversationId, env, 'antigravity', latest => {
+          latest.lastAutomaticCompactTurn = automaticTurnKey;
+          return true;
+        }, nowMs);
+      }
       if (!saved && changed && args.goal === '') {
         const latest = loadSessionState(conversationId, env, 'antigravity');
         if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
@@ -513,7 +531,9 @@ export function createMcpRuntime(core, {
     let job;
     let keepChars;
     try {
-      ({ job, keepChars } = issue());
+      const issued = issue();
+      if (!issued) return;
+      ({ job, keepChars } = issued);
       if (!automatic && job?.issueBlockedReason === 'prior_target_unresolved' &&
           await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
         ({ job, keepChars } = issue());
@@ -529,18 +549,22 @@ export function createMcpRuntime(core, {
       const deadline = Date.now() + 1500;
       for (;;) {
         const host = readAppCompactHost(directory);
-        const dead = host?.instanceId !== autoHost.instanceId || host.generation !== autoHost.generation ||
+        const dead = host?.instanceId !== autoHost.instanceId || host.pid !== autoHost.pid ||
+          host.generation !== autoHost.generation ||
           !appCompactPidIsAlive(autoHost.pid);
         const stopped = dead || Date.now() >= deadline;
         const current = core.readAppCompactJob(key);
-        if (!current || current.finishedAtMs !== undefined) return current?.phase === 'completed';
-        if (stopped || current.acceptedAtMs !== undefined || current.receiptConfirmedAtMs !== undefined) {
+        if (!current) return false;
+        if (stopped || current.acceptedAtMs !== undefined || current.receiptConfirmedAtMs !== undefined ||
+            current.finishedAtMs !== undefined) {
           const receipt = core.settleAppCompactReceipt({ ...key, verifyOwner: true, deny: dead,
             acceptUntilMs: deadline, ownerInstanceId: autoHost.instanceId,
             reason: stopped ? 'executor_not_ready' : undefined });
           if (dead) return false;
-          if (receipt.status === 'ok' && receipt.job.receiptConfirmedAtMs !== undefined) return true;
-          if (stopped || receipt.status === 'finished') return false;
+          if ((receipt.status === 'ok' || (receipt.status === 'finished' && receipt.job.phase === 'completed')) &&
+              receipt.job.receiptConfirmedAtMs !== undefined && receipt.job.acceptedAtMs <= deadline &&
+              receipt.job.acceptedInstanceId === autoHost.instanceId) return true;
+          if (stopped || receipt.status !== 'pending') return false;
         }
         await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(40, deadline - Date.now()))));
       }

@@ -1907,13 +1907,13 @@ test('a confirmed request stays queued during lost permission while an actual re
   assert.deepEqual(writes, [{ id: owned, kind: 'compact' }, { id: owned, kind: 'resume' }]);
 });
 
-test('installed App PreInvocation admits a warm job, freezes recovery at send, and counts checkpoints itself', async t => {
-  const f = await fixture(t);
-  const h = await fixtureHost(f);
-  const trace = id => path.join(f.homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
-  const heavy = id => f.add(id, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000,
-    ...(id === owned && { turn_id: 'current' }), tool_calls: [{ name: 'work' }] });
-  const hook = (id, env = f.env) => new Promise((resolve, reject) => {
+function appHardWaterStep(f, id, turnId) {
+  f.add(id, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000,
+    turn_id: turnId, tool_calls: [{ name: 'work' }] });
+}
+
+function appPreInvocation(f, id, env = f.env) {
+  return new Promise((resolve, reject) => {
     const isolated = { SystemRoot: process.env.SystemRoot, ...env, CLAUDE_CONFIG_DIR: f.homeDir,
       APPDATA: f.homeDir, LOCALAPPDATA: f.homeDir, TEMP: f.homeDir, TMP: f.homeDir };
     const child = execFile(process.execPath, [path.join(f.installed.targetRoot, 'hooks', 'hook-runner.mjs'),
@@ -1923,17 +1923,98 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
       try { resolve(JSON.parse(output).injectSteps?.[0]?.systemMessage.systemMessage); }
       catch (cause) { reject(new Error(`Invalid ${id} hook response (${output.length} bytes)`, { cause })); }
     });
-    const artifactDirectoryPath = path.resolve(path.dirname(trace(id)), '..', '..');
+    const artifactDirectoryPath = path.join(f.homeDir, '.gemini', 'antigravity', 'brain', id);
     child.stdin.end(JSON.stringify({ conversation_id: id, session_id: '', transcript_path: '', artifactDirectoryPath }));
   });
-  for (const id of ['cold', 'no-credentials']) { f.user(id, 'seed'); heavy(id); }
-  assert.match(await hook('cold'), /当前步骤收口后立即/);
-  assert.equal(f.job('cold'), undefined);
+}
+
+test('installed App PreInvocation retries a cold or exited Sidecar on the same turn without hook credentials', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  const hookEnv = { HOME: f.homeDir, USERPROFILE: f.homeDir };
+  for (const id of ['no-credentials', 'exited-sidecar']) {
+    f.user(id, 'seed');
+    appHardWaterStep(f, id);
+    const conversation = fixtureConversation(id);
+    conversation.state.runState = running;
+    h.conversations.set(id, conversation);
+  }
+  const state = id => core.loadSessionState(id, f.env).lastAutomaticCompactTurn;
+  const noTicket = async (id, env) => {
+    assert.match(await appPreInvocation(f, id, env), /当前步骤收口后立即/);
+    assert.equal(f.job(id), undefined);
+    assert.equal(state(id), undefined);
+  };
+  await noTicket('no-credentials', hookEnv);
+  const sidecar = await launchFixtureWorker(f);
+  await noTicket('no-credentials', { ...hookEnv, ANTIGRAVITY_LS_ADDRESS: '192.0.2.1:12345' });
+  assert.match(await appPreInvocation(f, 'no-credentials', hookEnv), /本轮结束自动压缩/);
+  const first = f.job('no-credentials');
+  assert.ok(first.receiptConfirmedAtMs);
+  assert.equal(first.acceptedInstanceId, read(f.hostFile).instanceId);
+  assert.equal(state('no-credentials'), 'antigravity:step:0');
+  assert.equal(await appPreInvocation(f, 'no-credentials', hookEnv), undefined);
+  assert.equal(f.job('no-credentials').ticket, first.ticket);
+
+  const exitedHost = read(f.hostFile);
+  await sidecar.stop();
+  if (read(f.hostFile).instanceId !== exitedHost.instanceId) core.writeJsonAtomically(f.hostFile, exitedHost);
+  await noTicket('exited-sidecar', hookEnv);
+  await launchFixtureWorker(f);
+  assert.match(await appPreInvocation(f, 'exited-sidecar', { ...hookEnv, ANTIGRAVITY_LS_ADDRESS: '  ' }), /本轮结束自动压缩/);
+  assert.equal(f.job('exited-sidecar').acceptedInstanceId, read(f.hostFile).instanceId);
+  assert.notEqual(f.job('exited-sidecar').acceptedInstanceId, exitedHost.instanceId);
+  assert.ok(f.job('exited-sidecar').receiptConfirmedAtMs);
+});
+
+test('installed App PreInvocation issues one ticket across concurrent hooks and a receipt timeout', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  f.user(owned, 'seed');
+  appHardWaterStep(f, owned);
+  h.handlers.GetConversation = (_body, response) => h.reply(response, 404, {});
+  const worker = f.start({ timing: { ...timing, receiptDeadlineMs: 8000, anomalyBudgetMs: 8000 } });
+  assert.equal(worker.started, true);
+  const replies = await Promise.all([appPreInvocation(f, owned), appPreInvocation(f, owned)]);
+  assert.equal(replies.filter(reply => reply === undefined).length, 1);
+  assert.match(replies.find(Boolean), /当前步骤收口后立即/);
+  const job = f.job();
+  assert.equal(job.phase, 'cancelled');
+  assert.equal(job.reason, 'executor_not_ready');
+  assert.equal(job.receiptConfirmedAtMs, undefined);
+  assert.equal(core.loadSessionState(owned, f.env).lastAutomaticCompactTurn, 'antigravity:step:0');
+  assert.equal(await appPreInvocation(f, owned), undefined);
+  assert.equal(f.job().ticket, job.ticket);
+  const journals = fs.readdirSync(core.appCompactDirectory(f.env)).filter(name => name.startsWith(`${owned}.`) &&
+    /^[a-f0-9]{32}\.json$/.test(name.slice(owned.length + 1)));
+  assert.deepEqual(journals, [path.basename(journalFile(f))]);
+});
+
+test('installed App PreInvocation rejects a receipt from a different Sidecar instance', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  h.source.state.runState = running;
+  f.user(owned, 'seed');
+  appHardWaterStep(f, owned);
+  const worker = f.start({ timing: { ...timing, receiptDeadlineMs: 8000, anomalyBudgetMs: 8000 } });
+  assert.equal(worker.started, true);
+  core.writeJsonAtomically(f.hostFile, { ...read(f.hostFile), instanceId: 'different-instance' });
+  assert.match(await appPreInvocation(f, owned), /当前步骤收口后立即/);
+  const job = f.job();
+  assert.equal(job.acceptedInstanceId, worker.owner.instanceId);
+  assert.equal(job.phase, 'cancelled');
+  assert.equal(job.receiptConfirmedAtMs, undefined);
+  assert.equal(await appPreInvocation(f, owned), undefined);
+  assert.equal(f.job().ticket, job.ticket);
+  assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 0);
+});
+
+test('installed App PreInvocation admits a warm job, freezes recovery at send, and counts checkpoints itself', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  const hook = id => appPreInvocation(f, id);
   f.start({ timing: { ...timing, pickupDeadlineMs: 8000, receiptDeadlineMs: 8000,
     phaseDeadlineMs: 12000, anomalyBudgetMs: 8000 } });
-  assert.match(await hook('no-credentials', { ...f.env, ANTIGRAVITY_CSRF_TOKEN: '' }), /当前步骤收口后立即/);
-  assert.equal(f.job('no-credentials'), undefined);
-  assert.equal(await hook('no-credentials'), undefined);
 
   for (let i = 1; i <= 2; i++) {
     f.user(owned, '/compact');
@@ -1947,7 +2028,7 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'FAILED',
     turn_id: 'previous', created_at: earlierTime + 10 });
   f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'seed', turn_id: 'current' });
-  heavy(owned);
+  appHardWaterStep(f, owned, 'current');
   h.source.state.runState = running;
   assert.match(await hook(owned), /本轮结束自动压缩/);
   const issued = f.job();
