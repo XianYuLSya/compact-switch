@@ -941,6 +941,12 @@ test('SDK 活图绑定最近的 docs 父目录，否则绑定看板目录，只�
   const restore = (board: string) => status($, { board, restore: true })
   expect(await restore(board)).toContain('项目活图（Child.json｜')
   expect(world.fsReads).not.toContain(parentMap)
+  world.readErrors[board] = 'EACCES'
+  const unreadable = await restore(board)
+  expect(unreadable).toContain('项目活图（Child.json｜')
+  expect(unreadable).not.toContain('宿主项目图')
+  expect(world.fsReads).not.toContain(parentMap)
+  delete world.readErrors[board]
   world.links.add(root)
   expect(await restore(board)).not.toContain('项目活图')
   world.links.delete(root)
@@ -1158,9 +1164,27 @@ test('SDK 活图优先保留定案与在途任务，保留组上下文并在预�
   expect([...mapOutline(detailed)].length).toBeLessThanOrEqual(1200)
 })
 
+test('SDK 首行关口用于选择阶段图，未知色值保留目标与任务', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const board = '/tmp/repo/docs/status.md'
+  const { world } = setup(on, {
+    [board]: '# doing',
+    [root + '/doing.json']: canvas('通用图'),
+    [root + '/doing/doing·delivery.json']: JSON.stringify({ schemaVersion: '3.0', title: '交付图', edges: [],
+      nodes: [{ title: 'Ship', color: { toString: 1 } }] }),
+  })
+  await start($)
+  const restored = await status($, { goal: '交付目标', constraints: ['保留接口'], board, restore: true })
+  for (const expected of ['交付目标', '保留接口', 'doing/doing·delivery.json', 'Ship']) expect(restored).toContain(expected)
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain('Ship')
+  world.files[board] = '# doing.json'
+  expect(await status($, { restore: true })).toContain('项目活图（doing.json｜')
+})
+
 test('SDK 活图输出仅保留画布摘要，清除绝对路径和内部哈希', async ($, on) => {
-  const map = '/tmp/repo/.map/maps/Demo.json'
-  const source = canvas('示例图 文件:/opt/example/private.txt', [{
+  const signature = '8416065a9505017bf8105547'
+  const map = `/tmp/repo/.map/maps/session-${signature}.json`
+  const source = canvas(`示例图 文件:/opt/example/private.txt session-${signature} vscode://file/R:/example/review.md`, [{
     id: 'task', title: '交付样例', summary: 'C:\\Example\\secret.md 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
   }], '计划见 `D:\\Example Folder\\private.md`、\\\\ExampleShare\\folder\\secret.md 和 https://example.org/guide')
   const { world } = setup(on, { [map]: source })
@@ -1168,6 +1192,8 @@ test('SDK 活图输出仅保留画布摘要，清除绝对路径和内部哈希'
   const restore = await status($, { restore: true })
   expect(mapOutline(restore)).toContain('交付样例')
   expect(mapOutline(restore)).toContain('https://example.org/guide')
+  expect(restore).not.toContain(signature)
+  expect(restore).not.toContain('R:/example/review.md')
   expect(restore).not.toMatch(/\/opt\/|ExampleShare|Example Folder|private\.md|C:\\Example|0123456789abcdef|\/tmp\/repo/)
   expect(world.fsReads).toContain(map)
 })
@@ -1199,6 +1225,9 @@ test('SDK 自定义入口只在缺件时回落技能入口，拒绝非法路径�
   expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
   setEntry('bad\0name.md')
   expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
+  world.files[CONFIG_PATH] = JSON.stringify({ entryFile: 'old?.md', skillDir: 'R:' + SKILL })
+  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
+  expect(await restore()).not.toContain('入口（')
   setEntry('missing.md')
   world.links.add(fallback)
   expect(await restore()).not.toContain('入口（')

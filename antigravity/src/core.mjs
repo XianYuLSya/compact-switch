@@ -330,7 +330,9 @@ export function resolveSafeSubpath(skillRoot, rel) {
     return { ok: false, error: '配置路径须为相对子路径，不能使用绝对路径' };
   }
   const segs = trimmed.split(/[\\/]+/).filter(Boolean);
-  if (segs.length === 0 || segs.some((s) => s === '.' || s === '..' || /[:\0]/.test(s))) {
+  const invalidWindowsName = s => process.platform === 'win32' && (/[<>|"?*\x00-\x1f]|[. ]$/.test(s) ||
+    /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s));
+  if (segs.length === 0 || segs.some((s) => s === '.' || s === '..' || /[:\0]/.test(s) || invalidWindowsName(s))) {
     return { ok: false, error: '配置路径不能包含 .. 或非法路径段' };
   }
   const rootResolved = path.resolve(skillRoot);
@@ -3371,7 +3373,7 @@ function mapText(value) {
   return typeof value === 'string' ? value
     .replace(/(["'\x60])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '〔路径〕')
     .replace(/(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’\x60<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’\x60<>()\[\]，。；、]+/giu,
-      (_match, url) => url ?? '〔路径〕')
+      (_match, url) => url && /^https?:\/\//i.test(url) ? url : '〔路径〕')
     .replace(/\b(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/gi, '〔标识〕')
     .replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim() : '';
 }
@@ -3397,6 +3399,7 @@ function projectMapOutline({ canvas, nodes, name }) {
   if (all.length <= 24 && all.reduce((size, line) => size + line.length + 1, -1) <= 1200) {
     return { text: all.join('\n'), complete: true };
   }
+  if (rows.length && heading.length > 200) all[0] = heading.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, '') + '…';
 
   let verified = rows.filter(row => row.priority === 4).length;
   const folded = () => '已验｜另有 ' + verified + ' 项';
@@ -3423,7 +3426,7 @@ function projectMapOutline({ canvas, nodes, name }) {
 function selectProjectMap(maps, board) {
   if (!maps.length) return;
   board = board.replaceAll('\\', '/');
-  const byRecency = (a, b) => Math.trunc(b.mtimeMs) - Math.trunc(a.mtimeMs) ||
+  const byRecency = (a, b) => b.mtimeMs - a.mtimeMs ||
     (a.shortPath < b.shortPath ? -1 : a.shortPath > b.shortPath ? 1 : 0);
   const first = board.trimStart().split(/\r?\n/, 1)[0];
   const gate = /(?:^|[^a-z0-9_])(grill|plan|doing|end)(?![a-z0-9_])/iu.exec(first)?.[1]?.toLowerCase();
@@ -3437,8 +3440,10 @@ function selectProjectMap(maps, board) {
     if (!name) return false;
     const continuesName = /[\p{L}\p{N}_./·-]/u;
     for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+      const end = at + name.length;
+      const sentenceEnd = text[end] === '.' && (end + 1 === text.length || /\s/u.test(text[end + 1]));
       if ((!continuesName.test(text.charAt(at - 1)) || text.endsWith('.map/maps/', at)) &&
-          !continuesName.test(text.charAt(at + name.length))) return true;
+          (!continuesName.test(text.charAt(end)) || sentenceEnd)) return true;
     }
     return false;
   };
@@ -3481,7 +3486,7 @@ function readProjectMap(projectRoot, board, workspaceRoot) {
       for (const entry of entries) {
         if (scanned >= 32) break;
         const { name } = entry;
-        if (name.startsWith('.') || entry.isSymbolicLink() || mapText(name) !== name) continue;
+        if (name.startsWith('.') || entry.isSymbolicLink() || mapText(name) !== name.replace(/ +/g, ' ')) continue;
         if (!folder && entry.isDirectory()) {
           try { scan(name); } catch { /* Unreadable folder. */ }
           continue;
@@ -3504,7 +3509,7 @@ function readProjectMap(projectRoot, board, workspaceRoot) {
           const source = raw.subarray(0, count);
           const canvas = JSON.parse(source.toString('utf8').replace(/^\uFEFF/, ''));
           const nodes = Array.isArray(canvas?.nodes) ? canvas.nodes.filter(node =>
-            node && (mapText(node.title) || mapText(node.summary))) : [];
+            node && (mapText(node.title) || mapText(node.summary) || mapText(node.badge))) : [];
           if (!nodes.length && !mapText(canvas?.summary)) continue;
           candidates.push({ name: name.slice(0, -5), folder, shortPath, canvas, nodes, source, mtimeMs: stat.mtimeMs });
         } catch { /* Incomplete or unreadable canvas. */ }

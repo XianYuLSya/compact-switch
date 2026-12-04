@@ -147,12 +147,20 @@ test('project map stays in the bound project and ranks board pointers before sta
   assert.doesNotMatch(text, /Outer project|Hidden/);
   fs.writeFileSync(board, '画布：review.json');
   assert.match(recover(), /项目活图（Old\/review\.json｜/);
+  fs.writeFileSync(board, '# Release-doing stage\nCurrent map: review.json.');
+  assert.match(recover(), /项目活图（Old\/review\.json｜/);
+  fs.writeFileSync(board, '# Release-doing stage\nNote: review.json.bak');
+  assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜/);
   fs.writeFileSync(board, '无指针');
   const stamp = new Date(2000000000000);
   for (const name of ['Release/doing·delivery.json', 'Old/review.json', 'Release/empty.json']) {
     fs.utimesSync(path.join(project, '.map', 'maps', name), stamp, stamp);
   }
   assert.match(recover(), /项目活图（Old\/review\.json｜/);
+  // File systems with fractional millisecond precision retain the newer revision.
+  const recent = path.join(project, '.map', 'maps', 'Release', 'doing·delivery.json');
+  fs.utimesSync(recent, 2000000000.0008, 2000000000.0008);
+  if (fs.statSync(recent).mtimeMs > stamp.getTime()) assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜/);
   assert.match(recover(path.join(project, 'missing.md')), /Outer project/);
 });
 
@@ -165,7 +173,7 @@ test('a flat board selects its own non-overview map and publishes only semantic 
   fs.writeFileSync(board, 'Project status');
   const internal = createHash('sha256').update('private test value').digest('hex');
   fs.writeFileSync(path.join(maps, 'tasks.json'), JSON.stringify({
-    summary: 'Active decisions', nodes: [{ title: 'Capacity', color: 'violet',
+    summary: 'Active decisions vscode://file/R:/example/review.md https://example.org/guide', nodes: [{ title: 'Capacity', color: 'violet',
       summary: 'Document ' + board, badge: internal, id: internal, detailFile: 'outside-note' }],
   }));
   const overview = path.join(maps, '总览.json');
@@ -173,11 +181,18 @@ test('a flat board selects its own non-overview map and publishes only semantic 
   fs.utimesSync(overview, new Date(2000000000000), new Date(2000000000000));
   const resident = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root });
   assert.match(resident.text, /项目活图（tasks\.json｜[\s\S]*Active decisions[\s\S]*Capacity/);
-  for (const secret of [internal, board, 'outside-note', 'Overview']) assert.equal(resident.text.includes(secret), false);
+  for (const secret of [internal, board, 'R:/example/review.md', 'outside-note', 'Overview']) assert.equal(resident.text.includes(secret), false);
+  assert.match(resident.text, /https:\/\/example\.org\/guide/);
   const linked = path.join(root, 'linked');
   fs.symlinkSync(project, linked, 'junction');
   const aliased = buildResidentPayload({ board: path.join(linked, 'status.md') }, { HOME: root }, { workspaceRoot: root });
   assert.doesNotMatch(aliased.text, /Active decisions/);
+  const named = 'Release  notes.json';
+  fs.writeFileSync(path.join(maps, named), JSON.stringify({ summary: 'Overview '.repeat(180),
+    nodes: [{ badge: 'Approved', color: 'indigo' }] }));
+  fs.writeFileSync(board, named);
+  const excerpt = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root }).text;
+  assert.match(excerpt, /项目活图（Release  notes\.json｜版本 [a-f0-9]{8}｜节选）[\s\S]*Approved/);
 });
 
 test('project map bounds scanning, folds verified work, and rejects a linked catalog ancestor', t => {
@@ -223,7 +238,7 @@ test('missing custom entry follows the routing index only on a safe missing path
   assert.equal(read('missing').at(-1).text, 'route index');
   assert.deepEqual(read('missing', { fallbackToEntry: false }).map(item => item.label), ['角色卡 missing']);
   fs.symlinkSync(path.dirname(skill), path.join(skill, 'linked'), 'junction');
-  for (const entryFile of ['../bad.md', path.join(home, 'bad.md'), 'linked/missing.md']) {
+  for (const entryFile of ['../bad.md', path.join(home, 'bad.md'), 'linked/missing.md', ...(process.platform === 'win32' ? ['old?.md'] : [])]) {
     fs.writeFileSync(file, JSON.stringify({ entryFile }));
     assert.match(read('reader').find(item => item.label === '入口')?.error || '', /越出|绝对路径|非法路径|符号链接/);
   }

@@ -171,7 +171,10 @@ export function resolveSafeSubpath(root: string, rel: string): { path: string } 
     return { error: '配置路径须为相对子路径，不能使用绝对路径' }
   }
   const segs = trimmed.split(/[\\/]+/).filter(Boolean)
-  if (segs.length === 0 || segs.some(s => s === '.' || s === '..' || /[:\0]/.test(s))) {
+  const windows = /^(?:[A-Za-z]:|[\\/]{2})/.test(root)
+  const invalidWindowsName = (s: string) => windows && (/[<>|"?*\x00-\x1f]|[. ]$/.test(s) ||
+    /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s))
+  if (segs.length === 0 || segs.some(s => s === '.' || s === '..' || /[:\0]/.test(s) || invalidWindowsName(s))) {
     return { error: '配置路径不能包含 .. 或非法路径段' }
   }
   const joined = joinPath(root, ...segs)
@@ -422,13 +425,15 @@ function chooseCanvas(canvases: Canvas[], boardText: string): Canvas | undefined
     return best > 0 ? choices.filter((_, index) => scores[index] === best) : choices
   }
 
+  const named = (name: string) => mentions(name + '.json') ||
+    mentions(name, name.toLowerCase() === phase?.[1]?.toLowerCase() ? board.slice(heading.length) : board)
   let choices = preferred(canvases, canvas => {
     const stem = canvas.shortPath.slice(0, -5)
     const catalogPath = '.map/maps/' + stem
     if (mentions(catalogPath) || mentions('./' + catalogPath)) return 4
     if (stem.includes('/') && mentions(stem)) return 3
-    if (mentions(basename(canvas))) return 2
-    return titleCounts.get(canvas.title) === 1 && mentions(canvas.title) ? 1 : 0
+    if (named(basename(canvas))) return 2
+    return canvas.title && titleCounts.get(canvas.title) === 1 && named(canvas.title) ? 1 : 0
   })
   if (phase?.[1] && choices.length > 1) {
     const stage = phase[1].toLowerCase()
@@ -462,9 +467,9 @@ function safeMapText(value: unknown): string {
     .replace(/(["'`])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '[路径已省略]')
     .replace(
       /(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’`<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’`<>()\[\]，。；、]+/giu,
-      (_match, url: string | undefined) => url ?? '[路径已省略]',
+      (_match, url: string | undefined) => url && /^https?:\/\//i.test(url) ? url : '[路径已省略]',
     )
-    .replace(/\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi, '[编号已省略]')
+    .replace(/\b(?:[a-f0-9]{16,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi, '[编号已省略]')
     .replace(/[\s\u0000-\u001f\u007f]+/gu, ' ').trim()
 }
 
@@ -492,7 +497,7 @@ function canvasOutline(canvas: Canvas) {
   const items = canvas.nodes.map(node => {
     const title = brief(node.title, 80)
     const summary = brief(node.summary, 120)
-    const state = MAP_STATES.get(String(node.color)) ?? MAP_STATES.get('slate')!
+    const state = MAP_STATES.get(typeof node.color === 'string' ? node.color : '') ?? MAP_STATES.get('slate')!
     const group = typeof node.group === 'string' ? brief(groups.get(node.group), 32) : ''
     const badge = brief(node.badge, 24)
     const label = group ? `${group}｜${state.label}` : state.label
@@ -710,6 +715,8 @@ export async function buildResident(
   if (config.board !== undefined) {
     const got = await readWorkspaceFile($, config.board)
     if ('error' in got) {
+      // Failed reads cannot release a project binding unless the board is known to be missing or invalid.
+      if (!['文件不存在', '路径是目录而非文件', '路径不是目录'].includes(got.error)) boardPath = config.board
       parts.push({
         label: '看板顶',
         chars: 0,
