@@ -174,6 +174,10 @@ test('a flat board selects its own non-overview map and publishes only semantic 
   const resident = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root });
   assert.match(resident.text, /项目活图（tasks\.json｜[\s\S]*Active decisions[\s\S]*Capacity/);
   for (const secret of [internal, board, 'outside-note', 'Overview']) assert.equal(resident.text.includes(secret), false);
+  const linked = path.join(root, 'linked');
+  fs.symlinkSync(project, linked, 'junction');
+  const aliased = buildResidentPayload({ board: path.join(linked, 'status.md') }, { HOME: root }, { workspaceRoot: root });
+  assert.doesNotMatch(aliased.text, /Active decisions/);
 });
 
 test('project map bounds scanning, folds verified work, and rejects a linked catalog ancestor', t => {

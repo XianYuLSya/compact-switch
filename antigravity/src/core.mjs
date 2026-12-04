@@ -330,7 +330,7 @@ export function resolveSafeSubpath(skillRoot, rel) {
     return { ok: false, error: '配置路径须为相对子路径，不能使用绝对路径' };
   }
   const segs = trimmed.split(/[\\/]+/).filter(Boolean);
-  if (segs.length === 0 || segs.some((s) => s === '.' || s === '..' || s.includes(':'))) {
+  if (segs.length === 0 || segs.some((s) => s === '.' || s === '..' || /[:\0]/.test(s))) {
     return { ok: false, error: '配置路径不能包含 .. 或非法路径段' };
   }
   const rootResolved = path.resolve(skillRoot);
@@ -3347,7 +3347,8 @@ function readResolvedRoleRecoveryFiles(role, resolved, fallbackToEntry = true) {
 function projectRootForBoard(board) {
   const directory = path.dirname(path.resolve(board));
   for (let current = directory; ; current = path.dirname(current)) {
-    if (path.basename(current) === 'docs') return path.dirname(current);
+    const name = path.basename(current);
+    if ((process.platform === 'win32' ? name.toLowerCase() : name) === 'docs') return path.dirname(current);
     if (current === path.dirname(current)) return directory;
   }
 }
@@ -3360,7 +3361,7 @@ function mapText(value) {
 }
 
 const mapNodeCategories = new Map([
-  ['indigo', [0, '定案']], ['violet', [0, '定案']], ['rose', [0, '硬约束']],
+  ['indigo', [0, '定案']], ['violet', [0, '硬约束']], ['rose', [0, '硬约束']],
   ['amber', [1, '卡点']], ['blue', [2, '在途']], ['emerald', [4, '已验']],
 ]);
 
@@ -3405,6 +3406,7 @@ function projectMapOutline({ canvas, nodes, name }) {
 
 function selectProjectMap(maps, board) {
   if (!maps.length) return;
+  board = board.replaceAll('\\', '/');
   const byRecency = (a, b) => Math.trunc(b.mtimeMs) - Math.trunc(a.mtimeMs) ||
     (a.shortPath < b.shortPath ? -1 : a.shortPath > b.shortPath ? 1 : 0);
   const first = board.trimStart().split(/\r?\n/, 1)[0];
@@ -3444,13 +3446,17 @@ function selectProjectMap(maps, board) {
   return specific.length === 1 ? specific[0] : maps.sort(byRecency)[0];
 }
 
-function readProjectMap(projectRoot, board) {
+function readProjectMap(projectRoot, board, workspaceRoot) {
   if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot)) return;
   try {
     const maps = path.join(projectRoot, '.map', 'maps');
     if (!fs.lstatSync(maps, { throwIfNoEntry: false })?.isDirectory()) return;
     const directory = fs.realpathSync(maps);
-    if (path.relative(path.join(fs.realpathSync(projectRoot), '.map', 'maps'), directory)) return;
+    const relative = typeof workspaceRoot === 'string' && path.isAbsolute(workspaceRoot)
+      ? path.relative(workspaceRoot, projectRoot) : undefined;
+    const inWorkspace = relative !== undefined && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+    const expected = inWorkspace ? path.join(fs.realpathSync(workspaceRoot), relative) : projectRoot;
+    if (path.relative(path.join(expected, '.map', 'maps'), directory)) return;
     const candidates = [];
     let scanned = 0;
     function scan(folder) {
@@ -3546,7 +3552,7 @@ export function buildWorkspaceRecovery(state, env = process.env, {
   } else if (state.board) {
     parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: '看板须为普通文件，不能是目录' });
   }
-  const map = readProjectMap(board ? projectRootForBoard(board) : workspaceRoot, boardText);
+  const map = readProjectMap(board ? projectRootForBoard(board) : workspaceRoot, boardText, workspaceRoot);
   if (map) add('项目活图', map.shortPath, map.shortPath, map.text, map.version, map.complete);
   const files = parts.filter(part => part.ok).map(({ label, displayName, version, complete }) =>
     `${label}（${displayName}，版本 ${version}，${completeness(complete)}）`);
