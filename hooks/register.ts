@@ -44,7 +44,6 @@ const HINT_ID = 'compact-switch:hint'
 export const tagOf = (id: string) => `[compact-switch:${id}]`
 /** 指令第一行整行是编号标签，才算本插件的那次。 */
 const TAG_LINE = /^\[compact-switch:([^\]\s]+)\]$/
-const PRIVATE_TAG = /\[compact-switch:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\](?:\r?\n)?/gi
 /** 给写摘要的模型看的说明，接在编号那一行后面、keep 前面。 */
 export const INSTRUCTIONS_LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
@@ -674,12 +673,10 @@ export const register: Register = on => {
   // 认领后：被跳过、抛错都清掉同一编号并记下；成功后再查暂停、带版本清掉要求，
   // 两样都成才接原话。无标签的主会话压缩只有不与待发要求竞争时才补接已存原话。
   on('session.compact', async ($, e, next) => {
-    const instructions = e.instructions ?? ''
-    const modelInstructions = instructions.replace(PRIVATE_TAG, '')
-    const modelEvent = modelInstructions === instructions ? e : { ...e, instructions: modelInstructions }
-    if (e.agentId !== undefined || e.trigger === 'precompute') return next(modelEvent)
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
 
     let claimed: { version: number; held: CompactSwitchPending } | undefined
+    const instructions = e.instructions ?? ''
     const tagged = TAG_LINE.exec(instructions.split(/\r?\n/, 1)[0]?.trim() ?? '')?.[1]
     const hasTag = instructions.includes('[compact-switch:')
     const before = hasTag ? undefined : await $.state.get(PENDING).catch(() => undefined)
@@ -696,7 +693,7 @@ export const register: Register = on => {
     let result: Awaited<ReturnType<typeof next>>
     try {
       const bodyAt = instructions.indexOf('\n') + 1
-      result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : modelEvent)
+      result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : e)
     } catch (err) {
       if (claimed) {
         await recordError($, ERROR_TEXT.compactFailed).catch(() => undefined)
