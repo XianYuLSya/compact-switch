@@ -1622,6 +1622,11 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
     assert.doesNotMatch(await hook(owned) ?? '', /换窗提醒/);
   }
   assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 0);
+  const earlierTime = Date.now() - 3000;
+  f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE',
+    content: 'earlier', turn_id: 'previous', created_at: earlierTime });
+  f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'FAILED',
+    turn_id: 'previous', created_at: earlierTime + 10 });
   f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'seed', turn_id: 'current' });
   heavy(owned);
   h.source.state.runState = running;
@@ -1653,6 +1658,12 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   h.source.state.runState = idle;
   f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', turn_id: 'previous' });
   await until(() => f.job().reason === 'waiting_for_final_response');
+  assert.equal(compactWrites, 0);
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: earlierTime + 20 });
+  await sleep(timing.quietMs + 80);
+  assert.equal(compactWrites, 0);
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE' });
+  await sleep(timing.quietMs + 80);
   assert.equal(compactWrites, 0);
   f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', turn_id: 'current' });
   try { await until(() => heldResponse); } catch (error) {
@@ -1718,6 +1729,49 @@ test('App final authorization refusal thaws an unsent compact attempt for the ne
   assert.equal(snapshots[0].goal, 'new goal');
   assert.equal(snapshots[0].keep, 'new keep');
   assert.deepEqual(snapshots[0].constraints, ['new rule']);
+});
+
+test('App verified HTTP permission refusal thaws and retries with the updated snapshot', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  const accepted = [];
+  let posted = 0;
+  f.seed(owned);
+  h.source.state.runState = running;
+  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+    if (!items[0].text) {
+      posted++;
+      if (posted === 1) {
+        h.source.state.runState = running;
+        return h.reply(response, 403, { code: 'permission_denied' });
+      }
+      accepted.push(f.job().state);
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+    } else {
+      f.user(owned, items[0].text);
+      f.model(owned);
+    }
+    h.reply(response, 200, {});
+  };
+  f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 5000 } });
+  assert.equal((await f.compact(owned, { keep: 'prior keep', constraints: ['prior rule'] })).content[0].text, queued);
+  f.model(owned);
+  h.source.state.runState = idle;
+  await until(() => posted === 1 && f.job().compactAttempt === null);
+  const ticket = f.job().ticket;
+  assert.deepEqual(accepted, []);
+  assert.equal(f.job().frozenAtMs, undefined);
+  await f.runtime.handleToolCall('compact_switch_status', { goal: 'updated goal', keep: 'updated keep',
+    constraints: ['updated rule'] }, request(owned), ui);
+  h.source.state.runState = idle;
+  await until(() => f.job().phase === 'completed');
+  assert.equal(f.job().ticket, ticket);
+  assert.equal(posted, 2);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].goal, 'updated goal');
+  assert.equal(accepted[0].keep, 'updated keep');
+  assert.deepEqual(accepted[0].constraints, ['updated rule']);
 });
 
 test('RPC IDLE is insufficient while the latest native planner is still running', async t => {

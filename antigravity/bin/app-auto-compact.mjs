@@ -427,6 +427,10 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       outcome = delivery.outcome;
       if (unauthorized(err)) reason = 'permission_denied';
       if (err.statusCode === 404) reason = 'waiting_for_host';
+      if (kind === 'compactAttempt' && err.statusCode === 403 &&
+          outcome === 'rejected' && delivery.reason === 'permission_denied') {
+        blockedBeforeDispatch = true;
+      }
     }
     const delay = wait(key, reason ?? (kind === 'compactAttempt' ? 'waiting_for_checkpoint' : 'waiting_for_resume_input'), {
       abnormal: Boolean(reason),

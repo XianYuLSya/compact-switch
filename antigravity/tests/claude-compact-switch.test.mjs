@@ -367,11 +367,12 @@ test('Claude tickets require both the bound Stop and a later turn end, and a new
   const consume = force => core.consumePendingCompactTicket({ ...a.args, ticket, force });
   a.hook('Stop');
   assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
+  assert.ok(a.load().claudeLaunch.turn.stopObservation);
   assert.equal(consume(true).status, 'waiting');
   a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
   assert.equal(consume().status, 'waiting');
-  a.hook('Stop');
   a.append({ type: 'system', subtype: 'turn_duration', durationMs: 12 });
+  a.hook('SessionEnd', { reason: 'other' });
   assert.equal(consume().idleTrigger, 'claude_turn_done');
   assert.equal(consume().status, 'already_consumed');
 
@@ -422,7 +423,7 @@ test('Claude distinguishes consecutive identical prompts before and after transc
 
 test('installed Claude hooks queue after the new prompt and claim an already flushed Stop once', async t => {
   const box = sandbox(t);
-  Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '150',
+  Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '320',
     COMPACT_SWITCH_CLI_POLL_MS: '15' });
   const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
   const entry = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
@@ -457,18 +458,24 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   assert.equal(fs.existsSync(box.env.COMPACT_SWITCH_TEST_CALLS), false);
   invoke('Stop');
   assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
+  assert.equal(a.load().claudeLaunch.turn.stopObservation, undefined);
   a.append({ type: 'user', message: { content: 'this turn' } });
   a.append({ type: 'system', subtype: 'turn_duration', parentUuid: oldAssistant });
+  a.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'tool_use' } });
+  invoke('Stop', { stop_hook_active: true });
+  assert.equal(a.load().claudeLaunch.turn.stopObservation, undefined);
   invoke('Stop');
   assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
+  assert.ok(a.load().claudeLaunch.turn.stopObservation);
   assert.equal(a.load().pendingCompact.workerState, 'deferred');
   usage();
-  a.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(Date.now() - 10).toISOString() });
-  invoke('Stop', { stop_hook_active: true });
+  a.append({ type: 'system', subtype: 'turn_duration' });
   assert.equal(a.load().pendingCompact.workerState, 'deferred');
-  invoke('Stop');
-  invoke('Stop');
-  const end = Date.now() + 4500;
+  invoke('SessionEnd', { reason: 'other' });
+  assert.ok(a.load().claudeLaunch.turn.stoppedAt, 'SessionEnd must verify the pending Stop');
+  assert.notEqual(a.load().pendingCompact.workerState, 'deferred', 'SessionEnd must release the deferred worker');
+  invoke('SessionEnd', { reason: 'other' });
+  const end = Date.now() + 8000;
   while (a.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < end) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
@@ -485,11 +492,11 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   assert.deepEqual(invoke('UserPromptSubmit', { prompt: 'crossed late' }, box.env, b), {});
   assert.equal(b.load().pendingCompact, undefined);
   b.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
-  const endedAt = Date.now() - 20;
+  const endedAt = Date.now();
   b.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(endedAt).toISOString() });
   invoke('Stop', {}, box.env, b);
   assert.ok(b.load().pendingCompact.createdAtMs > endedAt);
-  const stopDeadline = Date.now() + 4500;
+  const stopDeadline = Date.now() + 8000;
   while (b.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < stopDeadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
@@ -505,7 +512,8 @@ test('Claude native compact timeout keeps the dispatched freeze without a bounda
   Object.assign(box.env, { COMPACT_SWITCH_CLAUDE_EXE: bin, FIXTURE_LAUNCHED: launched });
   const a = session(box);
   const ticket = a.arm();
-  a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+  const originalAssistant = randomUUID();
+  a.append({ type: 'assistant', uuid: originalAssistant, message: { stop_reason: 'end_turn' } });
   a.append({ type: 'system', subtype: 'turn_duration' });
   a.hook('Stop');
   const result = await runCliAutoCompact({ ...a.args, id: a.id, ticket, timeoutMs: 1200 });
@@ -517,9 +525,24 @@ test('Claude native compact timeout keeps the dispatched freeze without a bounda
   assert.equal(trace.compactBoundary, undefined);
   assert.equal(core.hasDispatchedCompact(state, trace, box.env, state.pendingCompact.expiresAtMs + 1), true);
   const runtime = createMcpRuntime(core, { argv: ['--host', 'claude'], cwd: box.cwd,
-    env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id } });
+    env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1' } });
   await runtime.handleToolCall('compact_switch_status', { keep: 'new value' });
   assert.equal(a.load().pendingCompact.snapshot.keep, keep);
+  a.hook('UserPromptSubmit', { prompt: 'a different native turn' });
+  const differentInput = randomUUID();
+  a.append({ type: 'user', uuid: differentInput, message: { content: 'a different native turn' } });
+  const interrupted = parentUuid => a.append({ type: 'user', parentUuid, isMeta: true,
+    message: { content: '[Request interrupted by user]' } });
+  interrupted(differentInput);
+  await runtime.handleToolCall('compact_switch_compact', { keep: 'next attempt' });
+  assert.equal(a.load().pendingCompact.ticket, ticket);
+  interrupted(originalAssistant);
+  assert.equal(core.hasDispatchedCompact(a.load(), core.inspectHostTranscript(a.args), box.env), false);
+  a.hook('UserPromptSubmit', { prompt: 'legal retry' });
+  a.append({ type: 'user', message: { content: 'legal retry' } });
+  await runtime.handleToolCall('compact_switch_compact', { keep: 'next attempt' });
+  assert.notEqual(a.load().pendingCompact.ticket, ticket);
+  assert.equal(a.load().pendingCompact.snapshot.keep, 'next attempt');
 });
 
 test('Claude counts native boundaries once and shows reminders only on recovery', t => {
@@ -539,6 +562,25 @@ test('Claude counts native boundaries once and shows reminders only on recovery'
     assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'next' }), {});
     assert.equal(a.load().confirmedCompactionCount, count);
   }
+});
+
+test('Claude history backfill after completed ordinary turns counts without delivering an old reminder', t => {
+  const box = sandbox(t);
+  const a = session(box);
+  for (let index = 0; index < 3; index++) {
+    a.append({ type: 'system', subtype: 'compact_boundary' });
+    a.append({ type: 'user', message: { content: `finished work ${index}` } });
+    a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+    a.append({ type: 'system', subtype: 'turn_duration' });
+  }
+  assert.deepEqual(a.hook('SessionStart', { source: 'resume' }), {});
+  assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'ordinary work' }), {});
+  assert.equal(a.load().confirmedCompactionCount, 3);
+  a.append({ type: 'system', subtype: 'compact_boundary' });
+  assert.deepEqual(a.hook('SessionStart', { source: 'resume' }), {});
+  const current = a.hook('UserPromptSubmit', { prompt: 'first prompt after compaction' });
+  assert.match(current.hookSpecificOutput.additionalContext, /【换窗提醒】本会话已累计压缩 4 次/);
+  assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'another prompt' }), {});
 });
 
 for (const native of [true, false]) {

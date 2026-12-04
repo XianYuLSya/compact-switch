@@ -650,9 +650,14 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   const trace = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
   fs.mkdirSync(path.dirname(trace), { recursive: true });
   const append = row => fs.appendFileSync(trace, `${JSON.stringify({ conversation_id: id, ...row })}\n`);
-  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'earlier work', turn_id: 'earlier' });
-  append({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'seed', turn_id: 'turn-a' });
-  append({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a',
+  const earlierTime = Date.now() - 3000;
+  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+    content: 'earlier work', turn_id: 'earlier', created_at: earlierTime });
+  append({ step_index: 1, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'FAILED',
+    turn_id: 'earlier', created_at: earlierTime + 10 });
+  append({ step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+    content: 'seed', turn_id: 'turn-a', created_at: earlierTime + 50 });
+  append({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a',
     input_tokens: 256000, tool_calls: [{}] });
   const payload = { conversation_id: id, transcript_path: trace, cwd: home };
   const hook = body => new Promise((resolve, reject) => {
@@ -675,11 +680,18 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   assert.equal(loadSessionState(id, env).pendingCompact.ticket, initial.ticket);
   assert.equal(loadSessionState(id, env).pendingCompact.snapshot.keep, 'updated before send');
   assert.equal(fs.existsSync(calls), false);
-  append({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'earlier' });
+  append({ step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'earlier' });
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(fs.existsSync(calls), false);
   assert.equal(loadSessionState(id, env).pendingCompact.consumedAt, null);
-  append({ step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
+  append({ step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: earlierTime + 20 });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(calls), false);
+  assert.equal(loadSessionState(id, env).pendingCompact.consumedAt, null);
+  append({ step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: Date.now() });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(calls), false);
+  append({ step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
   const deadline = Date.now() + 10000;
   while (loadSessionState(id, env).pendingCompact?.reportStatus !== 'cli_agy_sent' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -694,13 +706,57 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   assert.deepEqual(call.slice(0, 3), ['--conversation', id, '-p']);
   assert.equal(duplicates.length, 0);
   await runtime.handleToolCall('compact_switch_status', { goal: 'next goal', keep: 'next keep', constraints: ['next rule'] });
-  append({ step_index: 5, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
+  append({ step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
   const restored = (await hook(payload)).injectSteps[0].systemMessage.systemMessage;
   for (const value of ['original goal', 'updated before send', 'hold this']) assert.ok(restored.includes(value));
   assert.doesNotMatch(restored, /next goal|next keep|next rule/);
   assert.deepEqual(await hook(payload), {});
   const resident = (await runtime.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
   for (const value of ['next goal', 'next keep', 'next rule']) assert.ok(resident.includes(value));
+});
+
+test('CLI dispatched recovery uses frozen content for the first summary and only reminds at checkpoint', async t => {
+  const home = testDirectory(t, 'cs-cli-provisional-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
+  for (const via of ['payload', 'transcript']) {
+    const id = `summary-${via}`;
+    const trace = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.mkdirSync(path.dirname(trace), { recursive: true });
+    let index = 0;
+    const append = row => fs.appendFileSync(trace, `${JSON.stringify({ step_index: index++, status: 'DONE', ...row })}\n`);
+    const checkpoint = () => append({ type: 'CHECKPOINT', source: 'SYSTEM' });
+    const payload = { conversation_id: id, transcript_path: trace, cwd: home, hookEventName: 'PreInvocation' };
+    const hook = extra => evaluateHookPayload({ ...payload, ...extra }, env).injectSteps?.[0]?.systemMessage.systemMessage;
+    const runtime = createMcpRuntime(core, { env: { ...env, ANTIGRAVITY_CONVERSATION_ID: id }, cwd: home });
+    const status = args => runtime.handleToolCall('compact_switch_status', args);
+    checkpoint();
+    checkpoint();
+    append({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'work', turn_id: 'work' });
+    append({ type: 'PLANNER_RESPONSE', source: 'MODEL', turn_id: 'work', tool_calls: [{}] });
+    await status({ goal: 'BEFORE goal', keep: 'BEFORE keep', constraints: ['BEFORE rule'] });
+    const state = loadSessionState(id, env);
+    const { transcript } = core.resolveNativeHookTranscript(payload, id, env);
+    const pend = armPendingCompactTicket({ state, transcript, env, automatic: true, automaticTurn: 'work' });
+    saveSessionState(id, state, env);
+    append({ type: 'PLANNER_RESPONSE', source: 'MODEL', turn_id: 'work' });
+    assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: pend.ticket, transcriptPath: trace, env }).status, 'ready');
+    consumePendingCompactTicket({ conversationId: id, ticket: pend.ticket, action: 'report', reportStatus: 'cli_agy_sent', env });
+    await status({ goal: 'NEXT goal', keep: 'NEXT keep', constraints: ['NEXT rule'] });
+    const summary = '<CONTEXT_SUMMARY>original summary</CONTEXT_SUMMARY>';
+    assert.equal(hook({ lastUserInput: `<USER_REQUEST>${summary}</USER_REQUEST>` }), undefined);
+    assert.equal(hook({ contextSummary: `Quote: ${summary}` }), undefined);
+    if (via === 'transcript') append({ type: 'USER_INPUT', source: 'SYSTEM', content: summary });
+    const output = hook(via === 'payload' ? { contextSummary: summary } : {});
+    assert.match(output, /BEFORE goal[\s\S]*BEFORE rule[\s\S]*BEFORE keep/);
+    assert.doesNotMatch(output, /NEXT|换窗提醒/);
+    assert.equal(hook({ contextSummary: '<CONTEXT_SUMMARY>duplicate signal</CONTEXT_SUMMARY>' }), undefined);
+    checkpoint();
+    assert.match(hook(), /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+    assert.equal(hook(), undefined);
+    const later = (await status({ restore: true })).content[0].text;
+    assert.match(later, /NEXT goal[\s\S]*NEXT rule[\s\S]*NEXT keep/);
+    assert.equal(loadSessionState(id, env).confirmedCompactionCount, 3);
+  }
 });
 
 test('low hard water never admits work during a running checkpoint or from another turn’s readings', t => {
@@ -710,18 +766,22 @@ test('low hard water never admits work during a running checkpoint or from anoth
   fs.mkdirSync(path.dirname(config), { recursive: true });
   fs.writeFileSync(config, JSON.stringify({ contextWindowTokens: { antigravity: 200000 } }));
   for (const endpoint of ['antigravity', 'antigravity-cli']) {
-    for (const state of ['running-checkpoint', 'running-after-late-response', 'previous-turn', 'unknown-turn']) {
+    for (const state of ['running-checkpoint', 'running-after-late-response', 'starting-checkpoint',
+      'queued-checkpoint', 'previous-turn', 'unknown-turn']) {
       const id = `${endpoint}-${state}`;
       const trace = path.join(home, '.gemini', endpoint, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
       fs.mkdirSync(path.dirname(trace), { recursive: true });
       const input = { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'current', turn_id: 'now' };
       const meter = { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 175000,
-        turn_id: state.startsWith('running-') ? 'now' : 'old' };
-      const checkpoint = { type: 'CHECKPOINT', source: 'SYSTEM', status: 'RUNNING' };
+        turn_id: state === 'previous-turn' || state === 'unknown-turn' ? 'old' : 'now' };
+      const checkpoint = { type: 'CHECKPOINT', source: 'SYSTEM',
+        status: state === 'starting-checkpoint' ? 'STARTED' : state === 'queued-checkpoint' ? 'QUEUED' : 'RUNNING' };
       const late = { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'old' };
       const rows = {
         'running-checkpoint': [input, meter, checkpoint],
         'running-after-late-response': [input, meter, checkpoint, late],
+        'starting-checkpoint': [input, meter, checkpoint],
+        'queued-checkpoint': [input, meter, checkpoint],
         'previous-turn': [meter, input],
         'unknown-turn': [input, meter],
       }[state];
