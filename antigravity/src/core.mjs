@@ -3355,7 +3355,9 @@ function projectRootForBoard(board) {
 
 function mapText(value) {
   return typeof value === 'string' ? value
-    .replace(/(?:[A-Za-z]:[\\/]|\\\\|(?<![\p{L}\p{N}_:/])\/(?!\/))[^ \t\r\n，；。)\]）]+/gu, '〔路径〕')
+    .replace(/(["'\x60])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '〔路径〕')
+    .replace(/(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’\x60<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’\x60<>()\[\]，。；、]+/giu,
+      (_match, url) => url ?? '〔路径〕')
     .replace(/\b(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/gi, '〔标识〕')
     .replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim() : '';
 }
