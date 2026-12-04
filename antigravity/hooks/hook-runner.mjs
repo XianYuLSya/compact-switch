@@ -23,8 +23,8 @@ async function settleHardWater(candidate, payload, env) {
     if (state.paused || (app && app.finishedAtMs === undefined)) return;
     const transcript = core.resolveNativeHookTranscript(payload, conversationId, env)?.transcript;
     const input = transcript?.lastExplicitInput;
-    if (!input || (input.turnId ?? `step:${input.stepIndex}`) !== turn ||
-      !core.contextWatermark(transcript.latestContextTokens, host, undefined, env).hard) return;
+    if (!input || input.stepIndex !== candidate.transcript.lastExplicitInput?.stepIndex ||
+      (input.turnId ?? `step:${input.stepIndex}`) !== turn || !core.automaticAgyWatermark(transcript, env)) return;
     const existing = core.reusableCompactTicket(state, transcript, env);
     if (existing) return { ...existing, reused: true };
     if (core.hasDispatchedCompact(state, transcript, env)) return;

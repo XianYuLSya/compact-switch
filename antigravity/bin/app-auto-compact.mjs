@@ -150,6 +150,14 @@ function coversSource(job, transcript) {
       transcript.lastStepIndex - job.armedAtStepIndex;
 }
 
+function boundAutomaticTerminal(job, transcript) {
+  if (!job.automaticTurn) return true;
+  const input = transcript.lastExplicitInput;
+  return Boolean(input && (input.turnId ?? `step:${input.stepIndex}`) === job.automaticTurn &&
+    (job.sourceInputStepIndex === undefined || input.stepIndex === job.sourceInputStepIndex) &&
+    core.automaticAgyTurnStep(transcript, input, transcript.terminalStepIndex));
+}
+
 async function loadHandover(args) {
   const module = await import('../src/app-handover.mjs');
   return module.resumeInNewConversation(args);
@@ -349,7 +357,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       lifecycle(job, now) || budgetReason(sourceProgress(job, now), now) || stateChanged(job)) return false;
     const transcript = readTranscript({ conversationId: key.conversationId, env });
     return coversSource(job, transcript) && !core.appCompactNativeActive(transcript) &&
-      snapshotSignature(transcript) === signature;
+      snapshotSignature(transcript) === signature &&
+      (job.phase !== 'compact' || boundAutomaticTerminal(job, transcript));
   }
 
   function quietStatus(key, job, signature, field = 'quiet') {
@@ -421,8 +430,11 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     }
     const delay = wait(key, reason ?? (kind === 'compactAttempt' ? 'waiting_for_checkpoint' : 'waiting_for_resume_input'), {
       abnormal: Boolean(reason),
-      fields: { [kind]: blockedBeforeDispatch ? previous ?? null :
-        { ...journal, outcome, attempts: [...journal.attempts.slice(0, -1), { ...record, outcome }] } },
+      fields: blockedBeforeDispatch ? {
+        [kind]: previous ?? null,
+        ...(kind === 'compactAttempt' && !core.appCompactMayHaveDispatched(previous) &&
+          !job.createIntent && !job.resumeAttempt && !job.sourceWakeAttempt && { frozenAtMs: undefined }),
+      } : { [kind]: { ...journal, outcome, attempts: [...journal.attempts.slice(0, -1), { ...record, outcome }] } },
       pollMs: kind !== 'compactAttempt' && outcome === 'submitted' ? timing.resumeCheckMs : timing.pollMs,
     });
     return delay === undefined ? undefined : { delay, ticket: key.ticket };
@@ -574,7 +586,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     }
     if (job.phase === 'waiting') {
       const final = transcript.steps.find(step => step.stepIndex === transcript.terminalStepIndex);
-      if (!final || final.stepIndex <= job.armedAtStepIndex ||
+      if (!final || !boundAutomaticTerminal(job, transcript) || final.stepIndex <= job.armedAtStepIndex ||
         (job.armedAtStepIndex < 0 && final.timestampMs < job.createdAtMs) ||
         transcript.steps.some(step => step.stepIndex > final.stepIndex && step.type === 'PLANNER_RESPONSE' &&
           !observed.priorSteps.has(step))) {
@@ -593,6 +605,10 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (!attempt) return send(key, job, 'compactAttempt', signature);
       const rejected = ['not_sent', 'rejected'].includes(attempt.outcome) &&
         !transcript.explicitInputs.some(input => input.stepIndex > attempt.watermark && input.text === '/compact');
+      if (!rejected || core.appCompactMayHaveDispatched(attempt)) {
+        quietStatus(key, job, signature);
+        return wait(key, 'waiting_for_checkpoint');
+      }
       if (!(attempt.count >= 2 && rejected) &&
         (!quietStatus(key, job, signature) || now - attempt.sentAtMs < timing.quietMs)) {
         return wait(key, 'waiting_for_checkpoint');

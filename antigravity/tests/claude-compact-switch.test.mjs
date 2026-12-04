@@ -222,10 +222,11 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.ok(first.additionalContext.includes(goal));
   assert.ok(first.additionalContext.includes(keep));
   assert.ok(first.additionalContext.endsWith([
-    `――― 角色卡 planner-lead（${rolePath}）―――\n领队卡`,
-    `――― 阶段单关 planner-lead/end（${stagePath}）―――\n收尾原话`,
-    `――― 看板顶（${board}）―――\n# 当前处于交付-end阶段`,
+    '――― 角色卡 planner-lead―――\n领队卡',
+    '――― 阶段单关 planner-lead/end―――\n收尾原话',
+    '――― 看板顶―――\n# 当前处于交付-end阶段',
   ].join('\n\n')));
+  for (const file of [rolePath, stagePath, board]) assert.ok(!first.additionalContext.includes(file));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
 
@@ -335,6 +336,7 @@ test('installed Claude MCP replies to empty compact with saved progress and refu
   assert.equal(a.load().goal, goal);
   assert.equal(a.load().keep, keep);
   assert.equal(b.load().keep, undefined);
+  a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
   a.hook('Stop');
   a.append({ type: 'system', subtype: 'turn_duration', durationMs: 12 });
   const deadline = Date.now() + 4000;
@@ -364,9 +366,11 @@ test('Claude tickets require both the bound Stop and a later turn end, and a new
   const ticket = a.arm();
   const consume = force => core.consumePendingCompactTicket({ ...a.args, ticket, force });
   a.hook('Stop');
+  assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
   assert.equal(consume(true).status, 'waiting');
   a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
   assert.equal(consume().status, 'waiting');
+  a.hook('Stop');
   a.append({ type: 'system', subtype: 'turn_duration', durationMs: 12 });
   assert.equal(consume().idleTrigger, 'claude_turn_done');
   assert.equal(consume().status, 'already_consumed');
@@ -391,6 +395,31 @@ test('Claude print mode releases a ticket armed before its bound input reaches t
   assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).idleTrigger, 'claude_turn_done');
 });
 
+test('Claude distinguishes consecutive identical prompts before and after transcript flush', t => {
+  const box = sandbox(t);
+  const addEnd = a => {
+    a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+    a.append({ type: 'system', subtype: 'turn_duration' });
+  };
+  for (const flushed of [false, true]) {
+    const a = session(box);
+    const input = () => a.append({ type: 'user', message: { content: 'seed' } });
+    if (flushed) { addEnd(a); input(); }
+    a.hook('UserPromptSubmit', { prompt: 'seed' });
+    if (!flushed) {
+      addEnd(a);
+      a.hook('Stop');
+      assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
+      input();
+    }
+    const ticket = a.arm();
+    addEnd(a);
+    a.hook('Stop');
+    assert.ok(a.load().claudeLaunch.turn.stoppedAt);
+    assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).status, 'ready');
+  }
+});
+
 test('installed Claude hooks queue after the new prompt and claim an already flushed Stop once', async t => {
   const box = sandbox(t);
   Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '150',
@@ -403,7 +432,12 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
       transcript_path: source.args.transcriptPath, ...fields }), encoding: 'utf8', timeout: 5000, windowsHide: true,
   }));
   const usage = () => a.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
-  usage();
+  for (let n = 1; n <= 2; n++) {
+    a.append({ type: 'system', subtype: 'compact_boundary' });
+    invoke('SessionStart', { source: 'compact' });
+  }
+  const oldAssistant = randomUUID();
+  a.append({ uuid: oldAssistant, type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
   const previous = a.load().claudeLaunch.turn.id;
   const disabled = invoke('UserPromptSubmit', { prompt: 'disabled' }, { ...box.env, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1' });
   assert.match(disabled.hookSpecificOutput.additionalContext, /当前步骤收口后立即/);
@@ -421,7 +455,13 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   assert.equal(reused.content[0].text, '停止后自动压缩续跑');
   assert.equal(a.load().pendingCompact.ticket, ticket.ticket);
   assert.equal(fs.existsSync(box.env.COMPACT_SWITCH_TEST_CALLS), false);
+  invoke('Stop');
+  assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
   a.append({ type: 'user', message: { content: 'this turn' } });
+  a.append({ type: 'system', subtype: 'turn_duration', parentUuid: oldAssistant });
+  invoke('Stop');
+  assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
+  assert.equal(a.load().pendingCompact.workerState, 'deferred');
   usage();
   a.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(Date.now() - 10).toISOString() });
   invoke('Stop', { stop_hook_active: true });
@@ -437,12 +477,13 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   assert.equal(calls.length, 2);
   assert.doesNotMatch(calls[0].argv.at(-1), /restore: true/);
   assert.match(calls[1].injected, /【用户硬约束与禁做项】\n 约束 🧪 /);
+  assert.match(calls[1].injected, /【换窗提醒】本会话已累计压缩 3 次/);
   assert.equal(calls[1].repeated, undefined);
 
   const b = session(box);
+  b.append({ type: 'user', message: { content: 'crossed late' } });
   assert.deepEqual(invoke('UserPromptSubmit', { prompt: 'crossed late' }, box.env, b), {});
   assert.equal(b.load().pendingCompact, undefined);
-  b.append({ type: 'user', message: { content: 'crossed late' } });
   b.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
   const endedAt = Date.now() - 20;
   b.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(endedAt).toISOString() });
@@ -454,6 +495,31 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   }
   assert.equal(b.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
   assert.equal(fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').length, 4);
+});
+
+test('Claude native compact timeout keeps the dispatched freeze without a boundary', async t => {
+  const box = sandbox(t);
+  const bin = path.join(box.base, 'stalled-compact.mjs');
+  const launched = path.join(box.base, 'launched.txt');
+  fs.writeFileSync(bin, `import fs from 'node:fs'; fs.writeFileSync(process.env.FIXTURE_LAUNCHED, process.env.COMPACT_SWITCH_CLAUDE_STAGE); setTimeout(() => {}, 30000);`);
+  Object.assign(box.env, { COMPACT_SWITCH_CLAUDE_EXE: bin, FIXTURE_LAUNCHED: launched });
+  const a = session(box);
+  const ticket = a.arm();
+  a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+  a.append({ type: 'system', subtype: 'turn_duration' });
+  a.hook('Stop');
+  const result = await runCliAutoCompact({ ...a.args, id: a.id, ticket, timeoutMs: 1200 });
+  assert.deepEqual(result, { ok: false, reason: 'cli_timeout' });
+  assert.equal(fs.readFileSync(launched, 'utf8'), 'compact');
+  const state = a.load();
+  const trace = core.inspectHostTranscript(a.args);
+  assert.equal(state.pendingCompact.reportStatus, 'cli_claude_timeout');
+  assert.equal(trace.compactBoundary, undefined);
+  assert.equal(core.hasDispatchedCompact(state, trace, box.env, state.pendingCompact.expiresAtMs + 1), true);
+  const runtime = createMcpRuntime(core, { argv: ['--host', 'claude'], cwd: box.cwd,
+    env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id } });
+  await runtime.handleToolCall('compact_switch_status', { keep: 'new value' });
+  assert.equal(a.load().pendingCompact.snapshot.keep, keep);
 });
 
 test('Claude counts native boundaries once and shows reminders only on recovery', t => {
@@ -483,6 +549,7 @@ for (const native of [true, false]) {
     const other = session(box);
     const ticket = a.arm();
     const args = { ...a.args, id: a.id, ticket };
+    a.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
     a.append({ type: 'system', subtype: 'turn_duration', durationMs: 1 });
     assert.equal(core.consumePendingCompactTicket(a.args).status, 'already_consumed');
     assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).status, 'waiting');

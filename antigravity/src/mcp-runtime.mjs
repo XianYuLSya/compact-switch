@@ -459,7 +459,7 @@ export function createMcpRuntime(core, {
       const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
       if (automatic && (state.paused || transcript.lastExplicitInput?.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
-        !core.contextWatermark(transcript.latestContextTokens, 'antigravity', undefined, env).hard)) return {};
+        !core.automaticAgyWatermark(transcript, env))) return {};
       if ((!active || active.finishedAtMs !== undefined) &&
           (core.reusableCompactTicket(state, transcript, env) || core.hasDispatchedCompact(state, transcript, env))) return {};
       if (active && active.finishedAtMs === undefined &&
@@ -506,7 +506,8 @@ export function createMcpRuntime(core, {
     let keepChars;
     try {
       ({ job, keepChars } = issue());
-      if (!automatic && job?.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
+      if (!automatic && job?.issueBlockedReason === 'prior_target_unresolved' &&
+          await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
         ({ job, keepChars } = issue());
       }
     } catch (err) {
@@ -569,8 +570,6 @@ export function createMcpRuntime(core, {
     }[job?.phase];
     const statuses = [...new Set([job?.reason, access.reason])].filter(Boolean)
       .map(code => appReasonLabel[code] ?? '宿主结果尚未确认');
-    const target = job?.newConversationId || (job?.executionConversationId !== conversationId ? job?.executionConversationId : undefined) ||
-      (job?.routingPolicy !== 3 ? job?.verifiedLegacyTargetId || job?.createIntent?.responseId : undefined);
     const attempts = job && [
       ['压缩', job.compactAttempt?.count], ['原地续跑', job.resumeAttempt?.count],
       ['原会话唤醒', job.sourceWakeAttempt?.count ?? (job.createIntent?.wake ? 1 : 0)],
@@ -581,7 +580,6 @@ export function createMcpRuntime(core, {
     return '- App 自动压缩：' + [
       support, phase, ...statuses,
       job?.phase === 'pending' && statuses.length ? unavailable : undefined,
-      target && `接续会话 ${target}`,
       attempts?.length ? attempts.join('、') : job?.finishedAtMs !== undefined ? '投递 0 次' : undefined,
       Number.isFinite(checked) && `最后核对 ${new Date(checked).toISOString()}`,
     ].filter(Boolean).join(' · ');
@@ -665,7 +663,7 @@ export function createMcpRuntime(core, {
       }
       if (!existsAsFile) {
         throw new Error(
-          `MCP 子进程工作目录未必是项目根目录，相对路径 "${b}" 在当前目录（${cwd}）下不存在；请传入 board 的完整绝对路径。`
+          'board 相对路径下未找到文件，请传入看板文件的绝对路径。'
         );
       }
       return candidate;
@@ -673,7 +671,7 @@ export function createMcpRuntime(core, {
     const normalized = path.normalize(b);
     try {
       if (fs.statSync(normalized).isDirectory()) {
-        throw new Error(`board 须指向 Markdown 文件而非目录，收到：${normalized}`);
+        throw new Error('board 须指向 Markdown 文件。');
       }
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('board 须指向')) throw err;
@@ -694,7 +692,7 @@ export function createMcpRuntime(core, {
     if (typeof args.role === 'string' && args.role.trim()) {
       const r = args.role.trim();
       if (!/^[A-Za-z0-9_-]+$/.test(r)) {
-        throw new Error(`role 只能包含字母、数字、下划线或连字符（如 lead、reviewer），收到：${r}`);
+        throw new Error('role 只能包含字母、数字、下划线或连字符。');
       }
       nextRole = r;
     }
@@ -730,7 +728,7 @@ export function createMcpRuntime(core, {
     return changed;
   }
 
-  function formatStatusReport(host, convId, state, transcript, resident) {
+  function formatStatusReport(host, state, transcript, resident) {
     const peak = Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0);
     const current = resident.currentContextTokens;
     const ctxStr =
@@ -749,18 +747,18 @@ export function createMcpRuntime(core, {
           : '开启';
 
     const lines = [
-      `压缩开关（${hostTitle} v${PLUGIN_VERSION}）｜会话：${convId}${transcript.model ? `｜模型：${transcript.model}` : ''}`,
+      `压缩开关（${hostTitle} v${PLUGIN_VERSION}）${transcript.model ? `｜模型：${transcript.model}` : ''}`,
       `- 当前上下文用量：${ctxStr}`,
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
       `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
-      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ board=${state.board ?? '未设'}`,
+      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ 看板${state.board ? '已设' : '未设'}`,
       `- 自留原话（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
       ...(host === 'antigravity'
         ? [
-            `- 已拦截恢复压缩次数：${state.compactionCount || 0}${state.lastInjectedReason ? `（上次原因：${state.lastInjectedReason}）` : ''}`,
+            `- 已拦截恢复压缩次数：${state.compactionCount || 0}`,
           ]
         : []),
-      `- 恢复包总字数：${resident.totalChars.toLocaleString('en-US')} 字（${resident.parts.map((p) => `${p.label}:${p.chars}字${p.note ? `[${p.note}]` : ''}`).join('，') || '无'}）`,
+      `- 恢复包总字数：${resident.totalChars.toLocaleString('en-US')} 字（${resident.parts.map((p) => `${p.label}:${p.chars}字${p.ok && p.note ? `[${p.note}]` : ''}`).join('，') || '无'}）`,
     ];
     return lines.join('\n');
   }
@@ -811,11 +809,11 @@ export function createMcpRuntime(core, {
             state.keepUpdatedAt = new Date().toISOString();
           }
           if (changed || writesKeep) saveSessionState(convId, state, env, host);
-          const reminder = host === 'codex' && args.restore === true ? core.claimCodexRecovery(convId, env, transcript) : '';
-          return { state, reminder };
+          const recovery = host === 'codex' && args.restore === true ? core.claimCodexRecovery(convId, env, transcript) : {};
+          return { state, ...recovery };
       };
-      const { state, reminder } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
-      const resident = buildResidentPayload(state, env, {
+      const { state, reminder, snapshot } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
+      const resident = buildResidentPayload(core.applyRecoverySnapshot(state, snapshot), env, {
         restore: args.restore === true,
         transcript,
       });
@@ -827,7 +825,7 @@ export function createMcpRuntime(core, {
       }
       if (args.restore === true) return reply([resident.text, reminder].filter(Boolean).join('\n\n'));
       if (args.diagnose !== true) return reply(resident.text || unsaved);
-      const status = formatStatusReport(host, convId, state, transcript, resident) +
+      const status = formatStatusReport(host, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
       return reply(status);
     }

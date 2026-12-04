@@ -47,7 +47,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function runExecFile(bin, args, options) {
+function runExecFile(bin, args, options, onStarted) {
   return new Promise((resolve, reject) => {
     const isJsScript = /\.(?:mjs|cjs|js)$/i.test(bin);
     const isCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(bin);
@@ -61,7 +61,7 @@ function runExecFile(bin, args, options) {
       : isCmd
         ? ['/d', '/c', bin, ...args]
         : args;
-    execFile(
+    const child = execFile(
       actualBin,
       actualArgs,
       {
@@ -78,6 +78,7 @@ function runExecFile(bin, args, options) {
         resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
       }
     );
+    if (child.pid) onStarted?.();
   });
 }
 
@@ -108,7 +109,7 @@ async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
 
   async function invoke(sessionArgs, prompt, stage) {
     const timeout = deadline - Date.now();
-    if (timeout <= 0) throw new Error('Claude CLI deadline exceeded');
+    if (timeout <= 0) throw new Error('Claude CLI deadline exceeded before launch');
     return runExecFile(bin, [...sessionArgs, '--output-format', 'json',
       ...(stage === 'compact' ? [] : ['--disable-slash-commands']), '-p', prompt],
     { cwd, env: claudeRunEnv(env, stage, ticket), timeout });
@@ -117,7 +118,8 @@ async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
   try {
     await invoke(['--resume', id], ready.slashCommand, 'compact');
   } catch (err) {
-    if (err.killed || typeof err.code === 'string') throw new Error(`Claude compact launch failed (${err.code ?? 'timeout'})`);
+    if (err.killed) return { ok: false, reason: 'cli_timeout' };
+    if (typeof err.code === 'string') throw new Error('Claude compact could not be launched', { cause: err });
     // Some versions return a nonzero status for a rejected /compact. Check the session log.
   }
   const after = view();
@@ -165,6 +167,7 @@ export async function runCliAutoCompact({
   cwd = process.cwd(),
   transcriptPath,
   env = process.env,
+  timeoutMs = CLI_DEADLINE_MS,
 } = {}) {
   if (isManagedSingleTurnCli(env)) return { ok: false, reason: 'managed_cli' };
   if (!id || !ticket) {
@@ -177,7 +180,7 @@ export async function runCliAutoCompact({
   const maxPolls =
     rawMaxPolls !== undefined && String(rawMaxPolls).trim() !== '' ? Number(rawMaxPolls) :
       host === 'claude' ? Infinity : 60;
-  const deadline = Date.now() + CLI_DEADLINE_MS;
+  const deadline = Date.now() + Math.min(timeoutMs, CLI_DEADLINE_MS);
 
   let ready;
 
@@ -219,6 +222,15 @@ export async function runCliAutoCompact({
   }
 
   const { slashCommand, idleTrigger = 'ready' } = ready;
+  const reportDispatch = () => {
+    const executor = host === 'codex' ? 'codex' : 'agy';
+    try {
+      consumePendingCompactTicket({ host, conversationId: id, ticket, action: 'report', cwd, env,
+        reportStatus: `cli_${executor}_dispatching` });
+    } catch {
+      // The final process result can still record a receipt if the state briefly was unavailable.
+    }
+  };
   try {
     if (host === 'claude') {
       const result = await runClaudeCompact({ id, ticket, ready, cwd, env, deadline });
@@ -235,7 +247,8 @@ export async function runCliAutoCompact({
       await runExecFile(
         codexBin,
         ['queue', '--thread', id, '--message', slashCommand, '--resume'],
-        { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) }
+        { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) },
+        reportDispatch
       );
       consumePendingCompactTicket({
         host,
@@ -254,7 +267,8 @@ export async function runCliAutoCompact({
     await runExecFile(
       agyBin,
       ['--conversation', id, '-p', slashCommand],
-      { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) }
+      { cwd, env, timeout: Math.max(1, Math.min(180000, deadline - Date.now())) },
+      reportDispatch
     );
     consumePendingCompactTicket({
       host,
