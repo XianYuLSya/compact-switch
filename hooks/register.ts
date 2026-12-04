@@ -23,6 +23,7 @@ import {
   countChars,
   describeParts,
   homeDir,
+  isRoleName,
   joinPath,
   loadUserConfig,
   localTime,
@@ -57,6 +58,25 @@ const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const SAVED = '已保存'
 const PHASES: readonly CompactSwitchPhase[] = ['waiting', 'sent', 'compacting']
+const ERROR_TEXT = {
+  dispatchRefused: '代发 /compact 被拒，请确认当前会话可执行压缩后再试',
+  dispatchFailed: '代发 /compact 时出错，请重试',
+  unclaimed: '代发的 /compact 跑完了，没被认领，原话没接上',
+  unfinished: '代发的压缩跑完了，收尾没做完',
+  legacyPending: '插件重载时见到旧版本留下的要求，认不出，已清掉',
+  interrupted: '代发后插件重载，结果未确认',
+  reloadFailed: '插件加载时未能恢复待压要求，请重试',
+  compactToolFailed: 'compact 工具出错，请重试',
+  statusToolFailed: 'status 工具出错，请重试',
+  claimFailed: '压缩时未能认领要求，请核对保存内容后重试',
+  compactFailed: '代发的压缩出错，请重试',
+  skipped: '代发的压缩被跳过，请确认当前会话允许压缩后再试',
+  keepOmitted: '压了，但原话没接上（暂停了，或要求变了）',
+  finishFailed: '压完收尾出错（原话照接）',
+  confirmationFailed: '压缩结果未能完整保存',
+} as const
+type ErrorText = typeof ERROR_TEXT[keyof typeof ERROR_TEXT]
+const publicErrors = new Set<string>(Object.values(ERROR_TEXT))
 
 /**
  * 按会话存在 $.store 里的设置：插件重载、应用重启后还在。
@@ -67,8 +87,6 @@ const hasResident = (saved: Saved): boolean =>
   saved.goal !== undefined || !!saved.constraints?.length || saved.role !== undefined || saved.board !== undefined
 
 const storeKey = (sessionId: string) => `session:${sessionId}`
-const reason = (err: unknown): string =>
-  err instanceof Error ? err.message : String(err)
 const isConstraint = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
 const toolWrites = new Map<string, Promise<void>>()
 
@@ -135,8 +153,8 @@ async function remember(
   }
   if (input.role !== undefined) {
     const role = typeof input.role === 'string' ? input.role.trim() : ''
-    if (!/^[A-Za-z0-9_-]+$/.test(role)) {
-      return { problem: `role 只能包含字母、数字、下划线或连字符（如 lead、reviewer），收到的是：${String(input.role)}` }
+    if (!isRoleName(role)) {
+      return { problem: 'role 只能包含字母、数字、下划线或连字符（如 lead、reviewer）。' }
     }
     saved.role = role
     isChanged = true
@@ -197,10 +215,16 @@ function watermarkNotice(reading: Watermark): string {
     : `上下文偏高${metric}：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。`
 }
 
+function roleStatus({ role }: Saved): string {
+  if (role === undefined) return '未报'
+  const name = role.trim()
+  return isRoleName(name) ? name : '角色名不合法'
+}
+
 const settingLines = (saved: Saved) => [
   `目标：${saved.goal ?? '未设'}`,
-  `角色：${saved.role ?? '未报'}`,
-  `看板：${saved.board ?? '未设'}`,
+  `角色：${roleStatus(saved)}`,
+  `看板：${saved.board === undefined ? '未设' : '已设'}`,
 ]
 
 function missingLines(parts: { label: string; isRead: boolean; note?: string }[]): string[] {
@@ -263,7 +287,7 @@ async function pluginVersion($: EngineInterface): Promise<string> {
   }
 }
 
-async function recordError($: EngineInterface, why: string): Promise<void> {
+async function recordError($: EngineInterface, why: ErrorText): Promise<void> {
   await $.state.set(ERROR, { reason: why, at: await $.clock.now() })
 }
 
@@ -370,7 +394,7 @@ async function shouldWarn($: EngineInterface, reading: Watermark): Promise<boole
  * 代发参数里的原话取自改成 sent 所依据的那一版。
  *
  * `$.command.run` 返回时压缩已经跑完：返回后同一编号还在，就是压缩钩子没认领（停在 sent）
- * 或收尾没做完（停在 compacting），记下原因（带上命令的输出文字），带版本清掉。
+ * 或收尾没做完（停在 compacting），记下原因并带版本清掉。
  */
 async function sendCompact($: EngineInterface, id: string): Promise<void> {
   try {
@@ -382,13 +406,11 @@ async function sendCompact($: EngineInterface, id: string): Promise<void> {
     }))
     if (moved === undefined) return
     const keep = moved.held.keep
-    let output: string | undefined
     try {
       const args = keep ? `${tagOf(id)}\n${INSTRUCTIONS_LEAD}${keep}` : tagOf(id)
-      const ran = await $.command.run({ command: 'compact', args })
-      output = ran.text
-    } catch (err) {
-      await recordError($, `代发 /compact 被拒：${reason(err)}`)
+      await $.command.run({ command: 'compact', args })
+    } catch {
+      await recordError($, ERROR_TEXT.dispatchRefused)
       await clearSame($, id)
       $.ui.status('压缩开关：代发 /compact 被拒，原因见 status')
       return
@@ -397,17 +419,12 @@ async function sendCompact($: EngineInterface, id: string): Promise<void> {
     const cleared = await advance($, id, 'any', () => null)
     if (cleared === undefined) return
     const held = cleared.held
-    // 这次压缩里已经记下的具体原因（代发之后记的）保留，后面补上命令输出
+    // 保留本次压缩已记下的公开原因。
     const prior = (await $.state.get(ERROR)).value
-    const isPriorOurs = !!prior && held.sentAt !== null && prior.at >= held.sentAt
-    const why = isPriorOurs
-      ? prior.reason
-      : held.phase === 'compacting'
-        ? '代发的压缩跑完了，收尾没做完'
-        : '代发的 /compact 跑完了，没被认领，原话没接上'
-    await recordError($, output ? `${why}（命令输出：${output.trim()}）` : why)
-  } catch (err) {
-    await recordError($, `代发 /compact 时出错：${reason(err)}`).catch(() => undefined)
+    if (prior && held.sentAt !== null && prior.at >= held.sentAt && publicErrors.has(prior.reason)) return
+    await recordError($, held.phase === 'compacting' ? ERROR_TEXT.unfinished : ERROR_TEXT.unclaimed)
+  } catch {
+    await recordError($, ERROR_TEXT.dispatchFailed).catch(() => undefined)
     await clearSame($, id).catch(() => undefined)
   }
 }
@@ -427,7 +444,7 @@ async function recover($: EngineInterface): Promise<void> {
   if (value === undefined || value === null) return
   if (!isKnown(value)) {
     await $.state.set(PENDING, null, { ifVersion: version })
-    await recordError($, '插件重载时见到旧版本留下的要求，认不出，已清掉')
+    await recordError($, ERROR_TEXT.legacyPending)
     return
   }
   if (value.phase === 'waiting') {
@@ -435,7 +452,7 @@ async function recover($: EngineInterface): Promise<void> {
     return
   }
   const cleared = await $.state.set(PENDING, null, { ifVersion: version })
-  if (cleared.isSet) await recordError($, '代发后插件重载，结果未确认')
+  if (cleared.isSet) await recordError($, ERROR_TEXT.interrupted)
 }
 
 const CONSTRAINTS_SCHEMA = {
@@ -503,8 +520,8 @@ export const register: Register = on => {
     })
     try {
       await recover($)
-    } catch (err) {
-      await recordError($, `插件加载时收拾留下的要求出错：${reason(err)}`).catch(() => undefined)
+    } catch {
+      await recordError($, ERROR_TEXT.reloadFailed).catch(() => undefined)
     }
     return next(e)
   })
@@ -558,8 +575,8 @@ export const register: Register = on => {
       }
       throw new Error('压缩要求未能写入')
     })
-  }).catch(async ($, e, next) => {
-    await recordError($, `compact 工具出错：${next.error.message ?? next.error.kind}`).catch(() => undefined)
+  }).catch(async $ => {
+    await recordError($, ERROR_TEXT.compactToolFailed).catch(() => undefined)
     return { result: UNAVAILABLE }
   })
 
@@ -618,7 +635,7 @@ export const register: Register = on => {
 
     const last = (await $.state.get(LAST)).value
     if (last) {
-      const from = { manual: '/compact', auto: '系统自动', plugin: '插件' }[last.trigger] ?? last.trigger
+      const from = last.trigger === 'manual' ? '/compact' : last.trigger === 'auto' ? '系统自动' : '插件'
       const fmt = (n: number | null) => (n === null ? '未知' : n.toLocaleString('en-US'))
       lines.push(
         `上次压缩：${from}${last.isOurs ? '（本插件代发，已接上原话）' : ''}，` +
@@ -630,13 +647,14 @@ export const register: Register = on => {
     }
 
     const error = (await $.state.get(ERROR)).value
-    lines.push(error ? `上次出错：${error.reason}（${localTime(error.at)}）` : '上次出错：无')
-    lines.push(`会话 id：${await $.session.id()}`)
+    if (error) {
+      const notice = publicErrors.has(error.reason) ? error.reason : '上次操作出错，请重试'
+      lines.push(`上次出错：${notice}（${localTime(error.at)}）`)
+    } else lines.push('上次出错：无')
     lines.push(`插件版本：${await (loadedVersion ?? pluginVersion($))}`)
-    // 只报实际加载的目录和认得出的装法；卸、关的做法在 README，免得照着删掉所有会话共用的那份
     const cfgDir = await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined)
     lines.push(
-      `安装目录：${$.plugin.root}（${installKind($.plugin.root, await homeDir($), cfgDir)}；怎么卸、怎么关见插件 README）`,
+      `安装方式：${installKind($.plugin.root, await homeDir($), cfgDir)}（卸载或关闭见插件 README）`,
     )
 
     if (e.detail === true) {
@@ -646,8 +664,8 @@ export const register: Register = on => {
       if (rows.length === 0) lines.push('- 读不到')
     }
     return { result: lines.join('\n') }
-  }).catch(async ($, e, next) => {
-    await recordError($, `status 工具出错：${next.error.message ?? next.error.kind}`).catch(() => undefined)
+  }).catch(async $ => {
+    await recordError($, ERROR_TEXT.statusToolFailed).catch(() => undefined)
     return { deny: '压缩开关内部出错，原因已记进 status。' }
   })
 
@@ -667,8 +685,8 @@ export const register: Register = on => {
         if (!(await loadSaved($)).paused) {
           claimed = await advance($, tagged, 'sent', held => ({ ...held, phase: 'compacting' }))
         }
-      } catch (err) {
-        await recordError($, `压缩钩子认领要求时出错：${reason(err)}`).catch(() => undefined)
+      } catch {
+        await recordError($, ERROR_TEXT.claimFailed).catch(() => undefined)
       }
     }
 
@@ -678,7 +696,7 @@ export const register: Register = on => {
       result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : e)
     } catch (err) {
       if (claimed) {
-        await recordError($, `代发的压缩出错：${reason(err)}`).catch(() => undefined)
+        await recordError($, ERROR_TEXT.compactFailed).catch(() => undefined)
         await clearSame($, claimed.held.id).catch(() => undefined)
       }
       // 照原样把失败交回；.catch 里的 next(e) 只重放这次的结果，不会再压一次
@@ -687,7 +705,7 @@ export const register: Register = on => {
 
     if (result.skip !== undefined) {
       if (claimed) {
-        await recordError($, `代发的压缩被跳过：${result.skip}`).catch(() => undefined)
+        await recordError($, ERROR_TEXT.skipped).catch(() => undefined)
         await clearSame($, claimed.held.id).catch(() => undefined)
       }
       return result
@@ -699,16 +717,16 @@ export const register: Register = on => {
     // 只有读暂停、清要求本身抛错才走“原话照接”；写出错记录出错不改变接不接。
     let recovery: CompactSwitchRecovery | null = null
     if (claimed) {
-      let finishNote: string | undefined
+      let finishNote: ErrorText | undefined
       const frozen = snapshot({ paused: false }, claimed.held)
       try {
         const isPaused = (await loadSaved($)).paused
         const cleared = await $.state.set(PENDING, null, { ifVersion: claimed.version })
         if (cleared.isSet && !isPaused) recovery = frozen
-        else finishNote = '压了，但原话没接上（暂停了，或要求变了）'
-      } catch (err) {
+        else finishNote = ERROR_TEXT.keepOmitted
+      } catch {
         recovery = frozen
-        finishNote = `压完收尾出错：${reason(err)}（原话照接）`
+        finishNote = ERROR_TEXT.finishFailed
       }
       if (finishNote !== undefined) await recordError($, finishNote).catch(() => undefined)
     } else {
@@ -732,7 +750,7 @@ export const register: Register = on => {
       })
       await $.state.set(WATERMARK, null)
     } catch {
-      await recordError($, '压缩结果未能完整保存').catch(() => undefined)
+      await recordError($, ERROR_TEXT.confirmationFailed).catch(() => undefined)
     }
     if (!keep) return result
     return {
@@ -798,7 +816,7 @@ export const register: Register = on => {
       return {
         text:
           `压缩开关：${saved.paused ? '已暂停' : '开着'}；${usageLine(await readWatermark($))}；` +
-          `目标 ${saved.goal ? '已设' : '未设'}；角色 ${saved.role ?? '未报'}；看板 ${saved.board ?? '未设'}；待压 ${pending ? '有' : '无'}`,
+          `目标 ${saved.goal ? '已设' : '未设'}；角色 ${roleStatus(saved)}；看板 ${saved.board === undefined ? '未设' : '已设'}；待压 ${pending ? '有' : '无'}`,
       }
     }
     return { text: '用法：/compact-switch off（暂停）、on（恢复）、status（看现状）' }

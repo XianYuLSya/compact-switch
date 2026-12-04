@@ -35,6 +35,7 @@ type Queued = { args: string; finish: (text: string) => void }
 type World = {
   tools: { name: string; description: string; inputSchema: { properties: Record<string, { description: string; type: string }> } }[]
   files: Record<string, string>
+  readErrors: Record<string, string>
   links: Set<string>
   /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
   commands: string[]
@@ -42,6 +43,8 @@ type World = {
   queue: Queued[]
   /** 代发 /compact 被拒。 */
   isCommandRefused: boolean
+  compactDiagnostic?: string
+  legacyError?: string
   /** 每次读用量时要的细分。 */
   breakdowns: (string | undefined)[]
   contextTokens: number | undefined
@@ -69,12 +72,18 @@ type World = {
 }
 
 /** stored：插件存储里事先有的（旧版本存下的设置）；env：另加的环境变量。 */
-type SetupOptions = { stored?: Record<string, unknown>; env?: Record<string, string>; caseInsensitiveReads?: boolean }
+type SetupOptions = {
+  stored?: Record<string, unknown>
+  env?: Record<string, string>
+  caseInsensitiveReads?: boolean
+  sessionId?: string
+}
 
 function setup(on: On, files: Record<string, string>, options: SetupOptions = {}) {
   const world: World = {
     tools: [],
     files: { ...files },
+    readErrors: {},
     links: new Set(),
     commands: [],
     queue: [],
@@ -94,7 +103,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   mock.store(on, options.stored)
   mock.env(on, { USERPROFILE: `${HOME}/`, HOME: `${HOME}/`, ...options.env })
   const clock = mock.clock(on, { now: Date.UTC(2026, 10, 13, 10, 0) })
-  on('session.id', () => ({ value: 's1' }))
+  on('session.id', () => ({ value: options.sessionId ?? 's1' }))
   on('session.root', () => ({ value: '/tmp/repo' }))
   on('tool.register', (_, e) => {
     world.tools.push(e as unknown as World['tools'][number])
@@ -136,6 +145,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const normTestPath = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
   on('fs.read', (_, e) => {
     const want = normTestPath(e.path)
+    if (world.readErrors[want]) return { deny: world.readErrors[want] }
     const keys = Object.keys(world.files)
     const key = keys.find(k => normTestPath(k) === want) ??
       (options.caseInsensitiveReads ? keys.find(k => normTestPath(k).toLowerCase() === want.toLowerCase()) : undefined)
@@ -176,7 +186,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   // 代发的 /compact 排进队列；测试用 runQueued 让它跑，跑完才返回输出
   on('command.run', { command: 'compact' }, (_, e) => {
     world.commands.push(e.args)
-    if (world.isCommandRefused) throw new Error('not available here')
+    if (world.isCommandRefused) throw new Error(world.compactDiagnostic ?? 'not available here')
     return new Promise<{ text: string }>(resolve => {
       world.queue.push({ args: e.args, finish: text => resolve({ text }) })
     })
@@ -187,8 +197,8 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     const during = world.duringCompact
     world.duringCompact = undefined
     if (during) await during()
-    if (world.compactMode === 'skip') return { skip: 'PreCompact 钩子拦下了' }
-    if (world.compactMode === 'throw') throw new Error('压缩请求失败')
+    if (world.compactMode === 'skip') return { skip: world.compactDiagnostic ?? 'PreCompact 钩子拦下了' }
+    if (world.compactMode === 'throw') throw new Error(world.compactDiagnostic ?? '压缩请求失败')
     return {
       messages: [{ role: 'user', text: '摘要', toolUses: [] }],
       tokensBefore: 500000,
@@ -211,7 +221,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
       // 压缩钩子收尾时那次带版本的清除，由状态接口报错
       if (world.isFinalClearBroken) {
         world.isFinalClearBroken = false
-        return { deny: '状态接口出错' }
+        return { deny: world.compactDiagnostic ?? '状态接口出错' }
       }
       const before = world.beforeClear.shift()
       if (before) await before()
@@ -224,6 +234,9 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   // 读到停在 sent 的要求后、交回插件前插一脚：模拟“读和写之间”原话被换
   on('state.get', async (_, e, next) => {
     const read = await next(e)
+    if (e.key === 'error' && world.legacyError !== undefined) {
+      return { ...read, value: { ...read.value, value: { reason: world.legacyError, at: 0 } } }
+    }
     const held = (read as { value?: { value?: { phase?: string } } }).value?.value
     if (e.key === 'pending' && held?.phase === 'sent' && world.afterSentRead) {
       const after = world.afterSentRead
@@ -324,7 +337,7 @@ async function runQueued(
   $: Engine,
   world: World,
   clock: { advance: (ms: number) => Promise<void> },
-  options: { before?: () => Promise<unknown>; instructions?: (args: string) => string } = {},
+  options: { before?: () => Promise<unknown>; instructions?: (args: string) => string; output?: string } = {},
 ) {
   const job = world.queue.shift()
   if (!job) throw new Error('队列里没有代发的 /compact')
@@ -337,7 +350,7 @@ async function runQueued(
   } catch (err) {
     error = err
   }
-  job.finish(error === undefined ? 'Compacted' : 'Error during compaction')
+  job.finish(options.output ?? (error === undefined ? 'Compacted' : 'Error during compaction'))
   await clock.advance(0)
   return { result, error }
 }
@@ -368,8 +381,8 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', board: 'docs/STATUS.md' }))).toBe(QUEUED)
   const boardOnly = await status($)
   expect(boardOnly).toContain('角色：未报')
-  expect(boardOnly).toContain('看板：/tmp/repo/docs/STATUS.md')
-  expect(boardOnly).toContain('- 看板顶（/tmp/repo/docs/STATUS.md）：')
+  expect(boardOnly).toContain('看板：已设')
+  expect(boardOnly).toContain('- 看板顶：')
   expect(boardOnly).not.toContain('SKILL.md')
   expect(await status($)).toContain('待压的要求：有')
   expect(await status($)).toContain('记下了，还没代发 /compact')
@@ -378,7 +391,7 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', role: 'lead' }))).toBe(QUEUED)
   const withRole = await status($)
   expect(withRole).toContain('角色：lead')
-  expect(withRole).toContain(`${SKILL}/SKILL.md`)
+  expect(withRole).toContain('- 入口：')
   expect(withRole).toContain('7 字')
 
   // 角色卡不存在要说出来（还没代发，所以是换原话）
@@ -486,7 +499,7 @@ test('子代理调两个工具都被拒，不读写任何状态', async ($, on) 
   const mine = await status($)
   expect(mine).toContain('待压的要求：无')
   expect(mine).toContain('角色：未报')
-  expect(mine).toContain('看板：/tmp/repo/docs/STATUS.md')
+  expect(mine).toContain('看板：已设')
   await clock.advance(1000)
   expect(world.commands.length).toBe(0)
 })
@@ -666,7 +679,7 @@ test('编号被改：压了不接原话，命令返回后清掉要求、记下�
   expect(result?.messages?.map(m => m.text)).toEqual(['摘要'])
   const now = await status($)
   expect(now).toContain('待压的要求：无')
-  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上（命令输出：Compacted）')
+  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上')
 })
 
 test('收尾抛错：原话照接，命令返回后清掉 compacting', async ($, on) => {
@@ -681,8 +694,7 @@ test('收尾抛错：原话照接，命令返回后清掉 compacting', async ($,
   const now = await status($)
   expect(now).toContain('待压的要求：无')
   expect(now).toContain('本插件代发，已接上原话')
-  expect(now).toContain('上次出错：压完收尾出错：')
-  expect(now).toContain('（原话照接）（命令输出：Compacted）')
+  expect(now).toContain('上次出错：压完收尾出错（原话照接）')
 })
 
 test('暂停后写出错记录抛错：仍不接原话', async ($, on) => {
@@ -729,24 +741,127 @@ test('命令返回后收尾写冲突：重读再清，记下原因', async ($, o
   await runQueued($, world, clock, { instructions: args => args.replace(TAG, '[被别的插件改过]\n') })
   const now = await status($)
   expect(now).toContain('待压的要求：无')
-  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上（命令输出：Compacted）')
+  expect(now).toContain('上次出错：代发的 /compact 跑完了，没被认领，原话没接上')
 })
 
-test('status 报会话 id、加载时的插件版本和实际加载的安装目录；detail 只用本地估算', async ($, on) => {
+test('status 报加载时的版本和安装方式，detail 只用本地估算', async ($, on) => {
   const { world } = setup(on, FILES)
   world.manifest = JSON.stringify({ name: 'compact-switch', version: '9.9.9' })
   await start($)
   world.manifest = JSON.stringify({ name: 'compact-switch', version: '10.0.0' })
   const text = await status($, { detail: true })
-  expect(text).toContain('会话 id：s1')
+  expect(text).not.toContain('会话 id')
   expect(text).toContain('插件版本：9.9.9')
   const testDir = (import.meta as ImportMeta & { dir: string }).dir
   const pluginRoot = testDir.replace(/[\\/]tests$/, '')
-  expect(text.split('\n')).toContain(`安装目录：${pluginRoot}（按目录加载的这一份，开发或测试用；怎么卸、怎么关见插件 README）`)
+  expect(text.split('\n')).toContain('安装方式：按目录加载的这一份，开发或测试用（卸载或关闭见插件 README）')
+  expect(text).not.toContain(pluginRoot)
   expect(text).not.toContain('卸载就删这个文件夹')
   expect(text).toContain('自动压缩：开，门槛 967,000 tokens')
   expect(text).toContain('- System prompt：9,000 tokens')
   expect(world.breakdowns).not.toContain('full')
+})
+
+test('普通 status、常驻提示与恢复只显示通用标题，正文里的用户路径原样保留', async ($, on) => {
+  const sessionId = 'session-fixture-e393'
+  const board = '/tmp/repo/docs/REPORT.md'
+  const role = `${SKILL}/team/reviewer/ROLE.md`
+  const stage = `${SKILL}/team/reviewer/doing.md`
+  const boardText = '# 项目-doing阶段\n参考 /tmp/example/notes.md'
+  setup(on, { ...FILES, [board]: boardText, [stage]: '阶段原话' }, { sessionId })
+  await start($)
+  await status($, { role: 'reviewer', board: 'docs/REPORT.md' })
+  const system = async () => (await $.prompt.compose(compose)).sections.at(-1)?.text ?? ''
+  const ordinary = await status($)
+  const composed = await system()
+  const restored = await status($, { restore: true })
+  const slash = (await $.command.run(command('status'))).text
+  const testDir = (import.meta as ImportMeta & { dir: string }).dir
+  const installation = testDir.replace(/[\\/]tests$/, '')
+  for (const output of [ordinary, composed, restored, slash]) {
+    for (const value of [sessionId, installation, board, `${SKILL}/SKILL.md`, role, stage]) {
+      expect(output).not.toContain(value)
+    }
+  }
+  expect(ordinary).toContain('- 看板顶：')
+  expect(ordinary).toContain('- 角色卡 reviewer：')
+  expect(ordinary).toContain('- 阶段单关 reviewer/doing：')
+  for (const output of [composed, restored]) {
+    expect(output).toContain('――― 角色卡 reviewer ―――\n审查卡原文')
+    expect(output).toContain('――― 阶段单关 reviewer/doing ―――\n阶段原话')
+    expect(output).toContain(`――― 看板顶 ―――\n${boardText}`)
+  }
+
+  const goal = `  核对 ${board}  `
+  const constraint = `保留 ${role}`
+  const keep = `  下一步读 ${stage}\r\n然后继续  `
+  await status($, { goal, constraints: [constraint], keep })
+  expect(await status($)).toContain(`目标：${goal}`)
+  expect(await system()).toContain(`${GOAL_MARK}\n${goal}\n\n${CONSTRAINTS_MARK}\n${constraint}`)
+  expect(await status($, { restore: true })).toContain(`${GOAL_MARK}\n${goal}\n\n${CONSTRAINTS_MARK}\n${constraint}\n\n${MARK}\n${keep}`)
+})
+
+test('文件读取失败保留看板和角色提示，宿主错误详情不进入诊断或恢复', async ($, on) => {
+  const board = '/tmp/repo/docs/REPORT.md'
+  const role = `${SKILL}/team/reviewer/ROLE.md`
+  const { world } = setup(on, { ...FILES, [board]: '不会读到的看板' })
+  await start($)
+  await status($, { goal: '已有目标', role: 'reviewer', board })
+  world.readErrors[board] = `请求失败 sessionId=priv-session @ ${board}`
+  world.readErrors[role] = `EACCES: ${role}`
+  const ordinary = await status($)
+  const composed = (await $.prompt.compose(compose)).sections.at(-1)?.text ?? ''
+  const restored = await status($, { restore: true })
+  expect(ordinary).toContain('注意：看板顶（读不到：读取失败）')
+  expect(ordinary).toContain('注意：角色卡 reviewer（读不到：无读取权限）')
+  expect(composed).toContain('――― 看板顶 ―――\n读不到：读取失败')
+  expect(restored).toContain(`${GOAL_MARK}\n已有目标`)
+  for (const output of [ordinary, composed, restored]) {
+    for (const value of [board, role, 'sessionId', 'priv-session', 'EACCES']) {
+      expect(output).not.toContain(value)
+    }
+  }
+})
+
+test('失败诊断保留故障阶段，屏蔽宿主拒绝、跳过、命令输出及旧错误详情', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  const ticket = '00000000-0000-4000-8000-000000000001'
+  const hash = '1234567890abcdef'.repeat(3)
+  const path = '/tmp/repo/diagnostic.txt'
+  const diagnostic = `sessionId=priv-session pending.phase=sent ${hash} [compact-switch:${ticket}] ${path}`
+  world.compactDiagnostic = diagnostic
+  const verify = async (hint: string) => {
+    const report = await status($)
+    expect(report).toContain(`上次出错：${hint}`)
+    for (const value of ['priv-session', 'pending.phase', hash, ticket, path]) expect(report).not.toContain(value)
+  }
+  const submit = async () => {
+    expect(textOf(await $.tool.call({ tool: COMPACT, keep: '保留原话' }))).toBe(QUEUED)
+    await clock.advance(500)
+  }
+  world.isCommandRefused = true
+  await submit()
+  await verify('代发 /compact 被拒')
+  world.isCommandRefused = false
+  for (const [mode, hint] of [['skip', '代发的压缩被跳过'], ['throw', '代发的压缩出错']] as const) {
+    world.compactMode = mode
+    await submit()
+    await runQueued($, world, clock, { output: diagnostic })
+    await verify(hint)
+  }
+  world.compactMode = 'ok'
+  await submit()
+  await runQueued($, world, clock, { instructions: () => '宿主替换了指令', output: diagnostic })
+  await verify('代发的 /compact 跑完了，没被认领，原话没接上')
+  await submit()
+  world.isFinalClearBroken = true
+  const { result } = await runQueued($, world, clock, { output: diagnostic })
+  expect(result?.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n保留原话`])
+  await verify('压完收尾出错（原话照接）')
+
+  world.legacyError = diagnostic
+  await verify('上次操作出错，请重试')
 })
 
 test('status 和 restore 在 140k 上方按当前用量提醒，包括写入 keep、等待和压缩后', async ($, on) => {
@@ -1108,9 +1223,9 @@ test('恢复时在角色卡与看板顶之间挂载当前阶段单关，缺文�
     const text = await status($, { restore: true, role, board })
     const rolePath = `${SKILL}/team/${role}/ROLE.md`
     expect(text.endsWith([
-      `――― 角色卡 ${role}（${rolePath}）―――\n${world.files[rolePath]}`,
-      `――― 阶段单关 ${role}/${stage}（${SKILL}/team/${role}/${stage}.md）―――\n${stageText}`,
-      `――― 看板顶（${board}）―――\n\n \t\n${title}`,
+      `――― 角色卡 ${role} ―――\n${world.files[rolePath]}`,
+      `――― 阶段单关 ${role}/${stage} ―――\n${stageText}`,
+      `――― 看板顶 ―――\n\n \t\n${title}`,
     ].join('\n\n'))).toBe(true)
   }
   world.files[board] = '# 当前处于项目-doing阶段'
@@ -1322,7 +1437,7 @@ test('压缩被跳过：清掉要求、记下原因', async ($, on) => {
   const { result } = await runQueued($, world, clock)
   expect(result?.skip).toBe('PreCompact 钩子拦下了')
   const now = await status($)
-  expect(now).toContain('上次出错：代发的压缩被跳过：PreCompact 钩子拦下了')
+  expect(now).toContain('上次出错：代发的压缩被跳过，请确认当前会话允许压缩后再试')
   expect(now).toContain('待压的要求：无')
 })
 
@@ -1337,7 +1452,7 @@ test('压缩抛错：只压一次，清掉要求、记下原因', async ($, on) 
   expect(error).toBeDefined()
   expect(world.compactRuns).toBe(1)
   const now = await status($)
-  expect(now).toContain('上次出错：代发的压缩出错：')
+  expect(now).toContain('上次出错：代发的压缩出错，请重试')
   expect(now).toContain('待压的要求：无')
 })
 
