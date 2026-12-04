@@ -44,7 +44,9 @@ import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR)$)/i.test(key)));
-const highContextNotice = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
+const watermark = (tokens, host) => core.highContextWarning(tokens, host, undefined, {});
+const highContextNotice = watermark(180001);
+const codexSoftNotice = '上下文偏高（18.0万/未知，余 未知）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
 const queuedReply = '停止后自动压缩续跑';
 const unavailableReply = '暂不可用，继续工作稍后再试';
 const assertWireReply = (result, text) => {
@@ -54,6 +56,41 @@ const assertWireReply = (result, text) => {
 const assertRecoveryWithoutBilling = body => {
   assert.doesNotMatch(body, /\d[\d,]* tokens|keep \d+ 字|【(?:压缩恢复|常驻内容)[｜】]/i);
 };
+
+function startWriter(t, env, cwd, source) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+    env, cwd, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
+  });
+  const reader = readline.createInterface({ input: child.stdout });
+  const firstLine = once(reader, 'line', { signal: AbortSignal.timeout(5000) }).then(([line]) => line);
+  const exited = once(child, 'exit').then(([code]) => code);
+  t.after(async () => {
+    reader.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  });
+  return { child, exited, firstLine };
+}
+
+const heldStatusWriter = `
+  import fs from 'node:fs';
+  const core = await import(process.env.CS_CORE);
+  const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === process.env.CS_DEST) {
+      console.log('held');
+      const until = Date.now() + 8000;
+      while (!fs.existsSync(process.env.CS_RELEASE)) {
+        if (Date.now() >= until) throw new Error('writer barrier timed out');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    return rename(from, to);
+  };
+  const runtime = createMcpRuntime(core, { argv: ['--host', 'antigravity'] });
+  await runtime.handleToolCall('compact_switch_status', { goal: process.env.CS_GOAL });
+`;
 
 function testDirectory(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -109,10 +146,11 @@ test('running stdio server reloads core, runtime, and card changes without a res
   assert.deepEqual(published.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), [
     {
       name: 'compact_switch_status',
-      description: '保存或取回目标与后续所需信息',
+      description: '保存或取回目标、硬约束与后续所需',
       inputSchema: {
         type: 'object',
         properties: {
+          constraints: { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' },
           goal: { type: 'string', description: '总目标，空串清除' },
           keep: { type: 'string', description: '后续要用的关键信息' },
           restore: { type: 'boolean', description: '取回已保存内容' },
@@ -125,6 +163,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
       inputSchema: {
         type: 'object',
         properties: {
+          constraints: { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' },
           keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
           goal: { type: 'string', description: '总目标，空串清除' },
         },
@@ -234,6 +273,7 @@ test('status and restore work in a read-only process and an interleaved status u
     CS_CORE: new URL('../src/core.mjs', import.meta.url).href,
     CS_RUNTIME: new URL('../src/mcp-runtime.mjs', import.meta.url).href,
     CS_ARGS: JSON.stringify({ conversationId: id, ticket: pending.ticket, transcriptPath }),
+    CS_DEST: statePath, CS_RELEASE: path.join(tmp, 'release'), CS_GOAL: 'updated while consuming',
   };
   const exec = (source, options = []) => execFileSync(process.execPath,
     [...options, '--input-type=module', '-e', source], { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000, windowsHide: true }).trim();
@@ -254,26 +294,25 @@ test('status and restore work in a read-only process and an interleaved status u
   assert.equal(replies[0], `${highContextNotice}\n\n${core.KEEP_MARK}\nread-only restore`);
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, undefined);
 
-  let firstClaim;
-  const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to === statePath && !firstClaim) {
-      firstClaim = JSON.parse(exec(`
-        const { consumePendingCompactTicket } = await import(process.env.CS_CORE);
-        console.log(JSON.stringify(consumePendingCompactTicket(JSON.parse(process.env.CS_ARGS))));
-      `));
-    }
-    return rename(from, to);
-  });
-  const runtime = createMcpRuntime(core, { env, argv: [] });
-  await runtime.handleToolCall('compact_switch_status', { goal: 'updated while consuming' });
+  const writer = startWriter(t, childEnv, tmp, heldStatusWriter);
+  assert.equal(await writer.firstLine, 'held');
+  const consumer = startWriter(t, childEnv, tmp, `
+    const { consumePendingCompactTicket } = await import(process.env.CS_CORE);
+    console.log(JSON.stringify(consumePendingCompactTicket(JSON.parse(process.env.CS_ARGS))));
+  `);
+  fs.writeFileSync(childEnv.CS_RELEASE, 'release');
+  const firstClaim = JSON.parse(await consumer.firstLine);
+  assert.equal(await writer.exited, 0);
+  assert.equal(await consumer.exited, 0);
   assert.equal(firstClaim.status, 'ready');
+  assert.equal(firstClaim.snapshot.goal, 'updated while consuming');
   assert.equal(loadSessionState(id, env).goal, 'updated while consuming');
   assert.ok(loadSessionState(id, env).pendingCompact.consumedAt);
   assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: pending.ticket, transcriptPath, env }).status,
     'already_consumed');
 
   const stale = loadSessionState(id, env);
+  const runtime = createMcpRuntime(core, { env, argv: [] });
   await runtime.handleToolCall('compact_switch_compact', { keep: 'new keep', mode: 'arm' });
   stale.board = path.join(tmp, 'board.md');
   saveSessionState(id, stale, env);
@@ -456,7 +495,7 @@ test('Codex MCP and CLI restore omit billing across rollout compaction while sta
   const assertRestored = async expectedCurrent => {
     const body = await restore();
     const recovery = `${core.KEEP_MARK}\n${keep}`;
-    assert.equal(body, expectedCurrent > 180000 ? `${highContextNotice}\n\n${recovery}` : recovery);
+    assert.equal(body, [watermark(expectedCurrent, 'codex'), recovery].filter(Boolean).join('\n\n'));
     assert.equal(cliRestore(), body + '\n');
     assertRecoveryWithoutBilling(body);
     const transcript = inspectCodexTranscript({ threadId: id, cwd: home, env });
@@ -494,7 +533,7 @@ test('Codex status and restore report current usage above 180k after keep is wri
   append('session_meta', { id, cwd: home });
   const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
   const status = args => runtime.handleToolCall('compact_switch_status', args);
-  const warned = text => `${highContextNotice}\n\n${text}`;
+  const warned = text => `${codexSoftNotice}\n\n${text}`;
   const keep = '  刚写下的原话\r\n下一步  ';
   const recovery = `${core.KEEP_MARK}\n${keep}`;
   tokens(180000);
@@ -505,13 +544,107 @@ test('Codex status and restore report current usage above 180k after keep is wri
   assertWireReply(await status({ keep }), warned('已保存'));
   assertWireReply(await status(), warned(recovery));
   assertWireReply(await status({ restore: true }), warned(recovery));
-  assert.equal((await status({ diagnose: true })).content[0].text.split('\n')[0], highContextNotice);
+  assert.equal((await status({ diagnose: true })).content[0].text.split('\n')[0], codexSoftNotice);
   append('event_msg', { type: 'user_message', message: '/compact' });
   assertWireReply(await status({ restore: true }), warned(recovery));
   append('compacted', { message: 'Completed summary' });
   assertWireReply(await status({ restore: true }), recovery);
   tokens(180000);
   assertWireReply(await status(), recovery);
+});
+
+test('Codex reads both window events, and restore claims each confirmed checkpoint once', async t => {
+  const home = testDirectory(t, 'cs-codex-window-');
+  const id = 'window';
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'), CODEX_THREAD_ID: id };
+  const file = path.join(env.CODEX_HOME, 'sessions', `rollout-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const row = (type, payload) => fs.appendFileSync(file, `${JSON.stringify({ type, payload })}\n`);
+  const event = (type, payload) => row('event_msg', { type, ...payload });
+  const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
+  const status = async (args = {}) => (await runtime.handleToolCall('compact_switch_status', args)).content[0].text;
+  row('session_meta', { id, cwd: home });
+  const tokens = window => event('token_count', { info: { model_context_window: window,
+    last_token_usage: { input_tokens: 260000, cached_input_tokens: 100000 } } });
+  tokens();
+  assert.match(await status(), /^上下文超线（26\.0万\/未知，余 未知）：当前步骤收口后立即/);
+  event('task_started', { model_context_window: 512000 });
+  assert.match(await status(), /26\.0万\/51\.2万，51%，余 25\.2万/);
+  tokens(300000);
+  tokens(0);
+  assert.match(await status(), /26\.0万\/30万，87%，余 4\.0万/);
+  assert.equal(await status({ constraints: ['  禁止迁移数据 🧪 ', '  禁止迁移数据 🧪 ', '第二条'] }), '已保存');
+  await assert.rejects(status({ constraints: [' '], goal: '不能保存' }), /constraints/);
+  await status({ keep: '后续原话' });
+  assert.equal(core.loadSessionState(id, env, 'codex').goal, undefined);
+  for (const count of [1, 2, 3, 4]) {
+    event('context_compacted', {});
+    row('compacted', { message: 'same summary' });
+    const restored = await status({ restore: true });
+    assert.match(restored, /【用户硬约束与禁做项】\n  禁止迁移数据 🧪 \n第二条\n\n【压缩前/);
+    assert.equal(restored.includes(`【换窗提醒】本会话已累计压缩 ${count} 次`), count >= 3);
+    assert.doesNotMatch(await status({ restore: true }), /换窗提醒/);
+  }
+  assert.equal(core.loadSessionState(id, env, 'codex').confirmedCompactionCount, 4);
+  assert.equal(await status({ constraints: [] }), '已保存');
+  assert.doesNotMatch(await status({ restore: true }), /用户硬约束/);
+  const config = path.join(home, '.agents', 'compact-switch', 'config.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, JSON.stringify({ contextWindowTokens: { codex: 200000 }, hardContextTokens: { codex: 220000 } }));
+  assert.equal(core.contextWatermark(170000, 'codex', 300000, env).hard, false);
+  assert.equal(core.contextWatermark(170001, 'codex', 300000, env).hard, true);
+  tokens(300000);
+  assert.match(await status(), /26\.0万\/20万，130%，余 0\.0万/);
+});
+
+test('native CLI PreInvocation launches one worker and waits for its own final response', async t => {
+  const home = testDirectory(t, 'cs-native-cli-');
+  const id = 'native-cli';
+  const daemonBin = path.join(home, 'cli.mjs');
+  const calls = path.join(home, 'calls.jsonl');
+  fs.writeFileSync(daemonBin, `import fs from 'node:fs'; fs.appendFileSync(process.env.CS_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');`);
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, COMPACT_SWITCH_AGY_EXE: daemonBin,
+    CS_CALLS: calls, COMPACT_SWITCH_CLI_POLL_MS: '20', COMPACT_SWITCH_CLI_MAX_POLLS: '600' };
+  const trace = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(trace), { recursive: true });
+  const append = row => fs.appendFileSync(trace, `${JSON.stringify({ conversation_id: id, ...row })}\n`);
+  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'seed', turn_id: 'turn-a' });
+  append({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000, tool_calls: [{}] });
+  const payload = { conversation_id: id, transcript_path: trace, cwd: home };
+  const hook = body => new Promise((resolve, reject) => {
+    const proc = execFile(process.execPath, [path.join(ROOT, 'hooks', 'hook-runner.mjs'), '--event', 'PreInvocation'],
+      { env, cwd: home, timeout: 5000, windowsHide: true }, (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout)));
+    proc.stdin.end(JSON.stringify(body));
+  });
+  const mismatch = await hook({ ...payload, sessionId: 'another' });
+  assert.match(mismatch.injectSteps[0].systemMessage.systemMessage, /当前步骤收口后立即/);
+  assert.equal(loadSessionState(id, env).pendingCompact, undefined);
+  const outcomes = await Promise.all([hook(payload), hook(payload)]);
+  const accepted = outcomes.flatMap(result => result.injectSteps ?? []);
+  assert.deepEqual(accepted, [{ systemMessage: {
+    systemMessage: '上下文超线（25.6万/51.2万，50%，余 25.6万）：本轮结束自动压缩，要留的现在写 keep。',
+  } }]);
+  const initial = loadSessionState(id, env).pendingCompact;
+  assert.equal(initial.snapshot.keep, '');
+  const runtime = createMcpRuntime(core, { env: { ...env, ANTIGRAVITY_CONVERSATION_ID: id }, cwd: home });
+  await runtime.handleToolCall('compact_switch_status', { keep: 'updated before send', constraints: ['hold this'] });
+  assert.equal(loadSessionState(id, env).pendingCompact.ticket, initial.ticket);
+  assert.equal(loadSessionState(id, env).pendingCompact.snapshot.keep, 'updated before send');
+  assert.equal(fs.existsSync(calls), false);
+  append({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
+  const deadline = Date.now() + 10000;
+  while (loadSessionState(id, env).pendingCompact?.reportStatus !== 'cli_agy_sent' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const finished = loadSessionState(id, env).pendingCompact;
+  if (finished.reportStatus !== 'cli_agy_sent') {
+    consumePendingCompactTicket({ conversationId: id, env, ticket: initial.ticket, action: 'report',
+      force: true, reportStatus: 'fixture_cancelled' });
+  }
+  assert.equal(finished.reportStatus, 'cli_agy_sent', `Worker state ${finished.workerState}, terminal ${finished.idleTrigger ?? 'pending'}`);
+  const [call, ...duplicates] = fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(call.slice(0, 3), ['--conversation', id, '-p']);
+  assert.equal(duplicates.length, 0);
 });
 
 test('Codex CLI status and save expose high water in JSON and restore prints it first', t => {
@@ -532,15 +665,15 @@ test('Codex CLI status and save expose high water in JSON and restore prints it 
   tokens(180001);
   const empty = JSON.parse(cli('status'));
   assert.equal(empty.contextTokens, 180001);
-  assert.equal(empty.highWatermarkWarning, highContextNotice);
-  assert.equal(cli('restore'), `${highContextNotice}\n`);
+  assert.equal(empty.highWatermarkWarning, codexSoftNotice);
+  assert.equal(cli('restore'), `${codexSoftNotice}\n`);
   const saved = JSON.parse(cli('save', '--keep', 'NEW-KEEP'));
   assert.equal(saved.hasKeep, true);
-  assert.equal(saved.highWatermarkWarning, highContextNotice);
+  assert.equal(saved.highWatermarkWarning, codexSoftNotice);
   append('event_msg', { type: 'user_message', message: '/compact' });
-  assert.equal(JSON.parse(cli('status')).highWatermarkWarning, highContextNotice);
+  assert.equal(JSON.parse(cli('status')).highWatermarkWarning, codexSoftNotice);
   const recovery = `${core.KEEP_MARK}\nNEW-KEEP\n`;
-  assert.equal(cli('restore'), `${highContextNotice}\n\n${recovery}`);
+  assert.equal(cli('restore'), `${codexSoftNotice}\n\n${recovery}`);
   append('compacted', { message: 'Completed summary' });
   const compacted = JSON.parse(cli('status'));
   assert.equal(compacted.contextTokens, 0);
@@ -589,8 +722,10 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
   }
   const state = loadSessionState(conversationId, env);
   assert.equal(state.goal, '');
-  assert.equal(state.keep, keep);
-  assert.equal(core.readAppCompactJob({ conversationId, env }).ticket, job.ticket);
+  assert.equal(state.keep, 'coalesced request');
+  const updated = core.readAppCompactJob({ conversationId, env });
+  assert.equal(updated.ticket, job.ticket);
+  assert.equal(updated.state.keep, 'coalesced request');
 });
 
 test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summaries and RUNNING checkpoints', t => {
@@ -608,7 +743,7 @@ test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summ
   const quoted = '<USER_REQUEST>请检查示例\n<CONTEXT_SUMMARY>quoted</CONTEXT_SUMMARY>\n# Resuming from a compaction\n</USER_REQUEST>';
   append({ step_index: 11, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: quoted });
   assert.equal(inspectTranscript(id, transcript_path, env).hasExplicitCompactStep, false);
-  assert.equal(hook({ prompt: quoted }).injectSteps[0].systemMessage.systemMessage, highContextNotice);
+  assert.equal(hook({ prompt: quoted }).injectSteps[0].systemMessage.systemMessage, watermark(320000));
 
   append({ step_index: 12, type: 'CHECKPOINT', status: 'RUNNING', input_tokens: 360000 });
   assert.deepEqual(hook({ summary: '<CONTEXT_SUMMARY>still generating</CONTEXT_SUMMARY>' }), {});
@@ -689,7 +824,7 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   const hook = lastUserInput => evaluateHookPayload({
     conversationId: id, hookEventName: 'PreInvocation', lastUserInput,
   }, env, now);
-  const warning = { injectSteps: [{ systemMessage: { systemMessage: highContextNotice } }] };
+  const warning = tokens => ({ injectSteps: [{ systemMessage: { systemMessage: watermark(tokens) } }] });
   write(1, 179999);
   assert.deepEqual(hook(), {});
   assert.ok(!(await status()).includes(highContextNotice));
@@ -712,13 +847,13 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   assert.equal(hook().injectSteps[0].systemMessage.systemMessage, recovery);
   write(4, 240000);
   assert.deepEqual(hook(), {});
-  assert.equal((await status()).split('\n')[0], highContextNotice);
+  assert.equal((await status()).split('\n')[0], watermark(240000));
   const query = args => runtime.handleToolCall('compact_switch_status', args);
-  assertWireReply(await query(), [highContextNotice, recovery].join('\n\n'));
-  assertWireReply(await query({ restore: true }), [highContextNotice, recovery].join('\n\n'));
+  assertWireReply(await query(), [watermark(240000), recovery].join('\n\n'));
+  assertWireReply(await query({ restore: true }), [watermark(240000), recovery].join('\n\n'));
 
   write(5, 240001);
-  assert.deepEqual(hook(), warning);
+  assert.deepEqual(hook(), warning(240001));
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, 240001);
   write(6, 240002);
   assert.deepEqual(hook(), {});
@@ -726,7 +861,7 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   assert.deepEqual(hook(), {});
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, 0);
   write(8, 180001);
-  assert.deepEqual(hook(), warning);
+  assert.deepEqual(hook(), warning(180001));
   assert.deepEqual(hook('/compact'), {});
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, 180001);
   assert.deepEqual(hook(), {});
@@ -735,17 +870,17 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, 0);
   assert.deepEqual(hook(), {});
   write(10, 180001);
-  assert.deepEqual(hook(), warning);
+  assert.deepEqual(hook(), warning(180001));
 
   // A fall from 300,001 to 200,000 is a compaction even though usage stays high.
   write(11, 300001);
-  assert.deepEqual(hook(), warning);
+  assert.deepEqual(hook(), warning(300001));
   write(12, 200000);
   assert.equal(hook().injectSteps[0].systemMessage.systemMessage, recovery);
   assert.equal(loadSessionState(id, env).highWaterWarnedTokens, 0);
   assert.deepEqual(hook(), {});
   write(13, 200001);
-  assert.deepEqual(hook(), warning);
+  assert.deepEqual(hook(), warning(200001));
 });
 
 test('maps managed caller role names with prefixes, aliases, suffixes and numbering', () => {
@@ -1183,7 +1318,8 @@ test('Claude runtime sends managed tickets through FutureAide and leaves App met
   assert.equal(independent.structuredContent.conversationId, nativeId);
   assert.equal(independent.structuredContent.cardAction, undefined);
   assert.equal(independent._meta, undefined);
-  assert.match(independent.structuredContent.slashCommand, /compact_switch_status\(\{ restore: true \}\)/);
+  assert.match(independent.structuredContent.slashCommand, /压缩完成后会自动恢复已保存的内容/);
+  assert.doesNotMatch(independent.structuredContent.slashCommand, /restore: true/);
   assert.equal(loadSessionState('foreign-app-session', env).keep, undefined);
   const handover = await standalone.handleToolCall('compact_switch_compact', { keep: '保留但不换新', handover: true }, msg, ui);
   assert.deepEqual(handover.content, [{ type: 'text', text: unavailableReply }]);
@@ -1273,7 +1409,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
       },
     ]);
     const r2 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续' }, env);
-    assert.deepEqual(r2.injectSteps, [{ systemMessage: { systemMessage: highContextNotice } }]);
+    assert.deepEqual(r2.injectSteps, [{ systemMessage: { systemMessage: watermark(330000) } }]);
 
     // Host auto-compacts! Context tokens drop from 180,000 -> 22,000!
     writeStep([
@@ -1368,7 +1504,7 @@ test('CHECKPOINT 514k compaction clears the high-water warning without double-tr
     flush();
     const warn1 = evaluateHookPayload({ conversationId: convId, transcriptPath }, env);
     assert.equal(warn1.injectSteps?.length, 1);
-    assert.equal(warn1.injectSteps[0].systemMessage.systemMessage, highContextNotice);
+    assert.equal(warn1.injectSteps[0].systemMessage.systemMessage, watermark(320000));
 
     // A further 40k is below the repeat interval.
     entries.push({
@@ -1861,8 +1997,8 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(Object.fromEntries(modelTools.map(({ name, inputSchema }) => [
       name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
     ])), {
-      compact_switch_status: { goal: 'string', keep: 'string', restore: 'boolean' },
-      compact_switch_compact: { keep: 'string', goal: 'string' },
+      compact_switch_status: { constraints: 'array', goal: 'string', keep: 'string', restore: 'boolean' },
+      compact_switch_compact: { constraints: 'array', keep: 'string', goal: 'string' },
     });
     for (const { description, inputSchema } of modelTools) {
       for (const value of [description, ...Object.values(inputSchema.properties).map(field => field.description)]) {
@@ -3195,38 +3331,29 @@ test('overlapping cross-process writers serialize via .lock, recover stale locks
     ...env,
     CS_CORE: new URL('../src/core.mjs', import.meta.url).href,
     CS_RUNTIME: new URL('../src/mcp-runtime.mjs', import.meta.url).href,
+    CS_DEST: dst, CS_RELEASE: path.join(tmp, 'release'), CS_GOAL: 'PARENT-GOAL',
   };
 
   // 1) Interleaved writer updates `keep` while parent writer updates `goal`
-  const rename = fs.renameSync;
-  let secondWriter;
-  t.mock.method(fs, 'renameSync', (from, to) => {
-    if (to === dst && !secondWriter) {
-      secondWriter = JSON.parse(
-        execFileSync(
-          process.execPath,
-          [
-            '--input-type=module',
-            '-e',
-            `
-              const core = await import(process.env.CS_CORE);
-              const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
-              const rt = createMcpRuntime(core, { argv: ['--host', 'antigravity'] });
-              const res = await rt.handleToolCall('compact_switch_compact', { keep: 'NEW-KEEP', mode: 'arm' });
-              console.log(JSON.stringify({ accepted: res.structuredContent.keepChars }));
-            `,
-          ],
-          { env: childEnv, cwd: tmp, encoding: 'utf8', timeout: 5000, windowsHide: true }
-        ).trim()
-      );
-    }
-    return rename(from, to);
-  });
-  await runtime.handleToolCall('compact_switch_status', { goal: 'PARENT-GOAL' });
-  t.mock.restoreAll();
+  const holder = startWriter(t, childEnv, tmp, heldStatusWriter);
+  assert.equal(await holder.firstLine, 'held');
+  const contender = startWriter(t, childEnv, tmp, `
+    const core = await import(process.env.CS_CORE);
+    const { createMcpRuntime } = await import(process.env.CS_RUNTIME);
+    const rt = createMcpRuntime(core, { argv: ['--host', 'antigravity'] });
+    console.log('waiting');
+    const res = await rt.handleToolCall('compact_switch_compact', { keep: 'NEW-KEEP', mode: 'arm' });
+    if (res.structuredContent?.keepChars !== 8) process.exitCode = 1;
+  `);
+  assert.equal(await contender.firstLine, 'waiting');
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.equal(contender.child.exitCode, null);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, holder.child.pid);
+  fs.writeFileSync(childEnv.CS_RELEASE, 'release');
+  assert.equal(await holder.exited, 0);
+  assert.equal(await contender.exited, 0);
 
   const merged = loadSessionState(id, env);
-  assert.deepEqual(secondWriter, { accepted: 8 });
   assert.equal(merged.goal, 'PARENT-GOAL');
   assert.equal(merged.keep, 'NEW-KEEP');
   assert.equal(fs.existsSync(lockPath), false, 'Lock file must be released in finally');
@@ -3404,18 +3531,18 @@ test('tickets invalidate immediately on abort, failure, user message, or foreign
     const env = { ...fixtureEnv, USERPROFILE: sub, HOME: sub, COMPACT_SWITCH_AGY_DIR: sub, ANTIGRAVITY_CONVERSATION_ID: id };
     const log = core.resolveTranscriptCandidates(id, undefined, env)[0];
     const rt = createMcpRuntime(core, { env, argv: ['--host', 'antigravity'], cwd: sub });
-    const t0 = Date.now();
     const armed = await rt.handleToolCall(
       'compact_switch_compact',
       { keep: 'handover keep', mode: 'handover' },
       undefined,
       { clientSupportsMcpUi: true }
     );
+    const armedAt = loadSessionState(id, env).pendingCompact.createdAtMs;
     emit(log, {
       step_index: 1,
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
-      created_at: new Date(t0 - 60_000).toISOString(),
+      created_at: new Date(armedAt - 60_000).toISOString(),
       content: 'stale previous turn',
     });
     assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: armed.structuredContent.ticket, env }).status, 'waiting');
@@ -3423,7 +3550,7 @@ test('tickets invalidate immediately on abort, failure, user message, or foreign
       step_index: 2,
       type: 'PLANNER_RESPONSE',
       status: 'DONE',
-      created_at: new Date(t0 + 50).toISOString(),
+      created_at: new Date(armedAt + 1).toISOString(),
       content: 'current turn finished',
     });
     assert.equal(consumePendingCompactTicket({ conversationId: id, ticket: armed.structuredContent.ticket, env }).status, 'ready');
@@ -3457,7 +3584,7 @@ test('PreInvocation ignores non-succeeded checkpoints and ordinary user fenced o
         env,
         windowsHide: true,
       });
-      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage !== highContextNotice) ?? false;
+      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage.includes(core.KEEP_MARK)) ?? false;
     };
     return {
       env,
@@ -3539,7 +3666,7 @@ test('delayed smaller-index CHECKPOINT never double-injects, and any completed n
         env,
         windowsHide: true,
       });
-      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage !== highContextNotice) ?? false;
+      return JSON.parse(raw).injectSteps?.some(step => step.systemMessage.systemMessage.includes(core.KEEP_MARK)) ?? false;
     };
     return {
       env,

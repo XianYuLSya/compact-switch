@@ -370,7 +370,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (fresh.status !== 'ok') return wait(key, fresh.reason, { abnormal: true });
     if (fresh.signature !== signature || fresh.job.phase !== before.phase ||
         !canWrite(key, signature)) return wait(key, 'waiting_for_idle', { abnormal: true });
-    let job = fresh.job;
+    const frozen = core.freezeAppCompactSnapshot({ ...key, authorizeWrite: () => canWrite(key, signature) });
+    if (frozen.status !== 'ok') return wait(key, 'write_unauthorized', { abnormal: true });
+    let job = frozen.job;
     const purpose = kind === 'sourceWakeAttempt' ? 'source_model_unavailable' : 'resume';
     if (possibleTarget(job)) return wait(key, 'prior_target_unresolved', { abnormal: true });
     if (kind !== 'compactAttempt') {
@@ -537,8 +539,9 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     if (closed) return;
     if (source.status === 'superseded') return cancelSource(key, source.reason);
     if (source.status === 'resumed') return finish(key, 'completed', source.reason);
-    if (job.acceptedAtMs === undefined || job.acceptedInstanceId !== owner.instanceId) {
-      const acceptedAtMs = job.acceptedAtMs ?? nowMs();
+    if ((job.acceptedAtMs === undefined || job.acceptedInstanceId !== owner.instanceId) &&
+      (!job.automaticTurn || source.status === 'ok' || source.reason === 'waiting_for_idle' || source.reason === 'waiting_for_transcript')) {
+      const acceptedAtMs = job.acceptedInstanceId === owner.instanceId ? job.acceptedAtMs ?? nowMs() : nowMs();
       const r = patch(key, { acceptedAtMs, acceptedInstanceId: owner.instanceId, lastCheckedAtMs: nowMs() });
       if (r.status !== 'ok') return;
       job = r.job;
@@ -608,7 +611,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
         if (advance(key, phase).status === 'ok') return 0;
         return;
       }
-      if (canWrite(key, signature)) return handover(key, { ...source, job });
+      const frozen = core.freezeAppCompactSnapshot({ ...key, authorizeWrite: () => canWrite(key, signature) });
+      if (frozen.status === 'ok') return handover(key, { ...source, job: frozen.job });
       return wait(key, 'write_unauthorized', { abnormal: true });
     }
     return wait(key, 'waiting_for_host', { abnormal: true });

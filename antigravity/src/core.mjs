@@ -14,11 +14,13 @@ import { isDeepStrictEqual } from 'node:util';
 export const PLUGIN_VERSION = '1.4.0';
 export const KEEP_MARK = '【压缩前要求原样保留的话】';
 export const GOAL_MARK = '【本会话不可丢失的总目标】';
+export const CONSTRAINTS_MARK = '【用户硬约束与禁做项】';
 export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
 const HIGH_CONTEXT_TOKENS = { antigravity: 180_000, codex: 180_000, claude: 140_000 };
 const HIGH_CONTEXT_WARNING_INTERVAL = 60_000;
-const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
+const HARD_CONTEXT_TOKENS = { antigravity: 250_000, codex: 250_000, claude: 200_000 };
+const CONTEXT_WINDOWS = { antigravity: 512_000, claude: 1_000_000 };
 export const DEFAULT_TICKET_TTL_MS = 120000;
 export const DEFAULT_MAX_ARCHIVED_HANDOVERS = 3;
 export const APP_COMPACT_SIDECAR_ID = 'app-auto-compact';
@@ -308,6 +310,8 @@ export function loadUserRoleConfig(env = process.env) {
       ...(typeof parsed.skillDir === 'string' ? { skillDir: parsed.skillDir } : {}),
       ...(typeof parsed.entryFile === 'string' ? { entryFile: parsed.entryFile } : {}),
       ...(typeof parsed.roleFilePattern === 'string' ? { roleFilePattern: parsed.roleFilePattern } : {}),
+      contextWindowTokens: parsed.contextWindowTokens,
+      hardContextTokens: parsed.hardContextTokens,
     };
   } catch {
     return {};
@@ -496,7 +500,7 @@ export function appCompactManifestPath(pluginRoot) {
   return path.join(pluginRoot, 'sidecars', APP_COMPACT_SIDECAR_ID, 'sidecar.json');
 }
 
-function isAppConversationId(id) {
+export function isAppConversationId(id) {
   return isSafeConversationId(id) && !id.endsWith('.') && id !== 'default-session' && id !== 'codex-default' &&
     !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id);
 }
@@ -631,7 +635,8 @@ function withAppJobLock(paths, env, run) {
   fs.mkdirSync(paths.locks, { recursive: true });
   const candidate = fs.mkdtempSync(path.join(paths.locks, '.candidate-'));
   const member = appCompactLockMember();
-  const deadline = Date.now() + lockConfig(env).timeout;
+  const { timeout, stale } = lockConfig(env);
+  const deadline = Date.now() + timeout;
   let acquired = false;
   let checkedMember;
   try {
@@ -653,9 +658,12 @@ function withAppJobLock(paths, env, run) {
         }
         if (members?.length === 0) removeAppLock(paths.lock);
         if (members?.length === 1) {
-          const stale = staleAppCompactLockMember(path.join(paths.lock, members[0]), checkedMember !== members[0]);
-          checkedMember = members[0];
-          if (stale) {
+          const file = path.join(paths.lock, members[0]);
+          const stat = fs.statSync(file, { throwIfNoEntry: false });
+          const checkGeneration = checkedMember !== members[0] && stat && Date.now() - stat.mtimeMs >= stale &&
+            Date.now() + stale < deadline;
+          if (checkGeneration) checkedMember = members[0];
+          if (staleAppCompactLockMember(file, checkGeneration)) {
             // Remove only this generation's unique member. rmdir cannot remove
             // a replacement generation published by another contender.
             removeAppLock(paths.lock, members[0]);
@@ -695,7 +703,36 @@ export function readAppCompactJob({ conversationId, ticket, env = process.env })
   return readAppJobJson(paths.current)?.ticket === job.ticket ? job : undefined;
 }
 
-const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'keep', 'keepUpdatedAt', 'role', 'board'];
+const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'constraints', 'keep', 'keepUpdatedAt', 'role', 'board'];
+const heldRoutes = new Set();
+
+export function withSessionRoute(conversationId, env, host, run) {
+  if (host !== 'antigravity') return run();
+  sessionFilePath(conversationId, env, host); // Validate the ID before using it in the lock path.
+  const locks = path.join(appCompactDirectory(env), '.coordination');
+  const lock = path.join(locks, `issue-${conversationId}`);
+  const key = normalizePathKey(lock);
+  if (heldRoutes.has(key)) return run();
+  return withAppJobLock({ locks, lock }, env, () => {
+    heldRoutes.add(key);
+    try { return run(); } finally { heldRoutes.delete(key); }
+  });
+}
+
+function recoverySnapshot(state) {
+  return Object.fromEntries(APP_RECOVERY_FIELDS.filter(key => state[key] !== undefined).map(key => [key, state[key]]));
+}
+
+function withRefreshedAppSnapshot(job, state, env) {
+  const snapshot = { ...recoverySnapshot(state), continuePrompt: job.state.continuePrompt };
+  const workspace = snapshot.role && snapshot.board ? buildWorkspaceRecovery(snapshot, env) : undefined;
+  return { ...job, state: snapshot, handoverGoal: state.goal || '',
+    handoverWorkspace: workspace?.hasStage ? workspace.blocks.join('\n\n') : undefined };
+}
+
+export function appSnapshotFrozen(job) {
+  return job.frozenAtMs !== undefined || Boolean(job.compactAttempt || job.createIntent || job.resumeAttempt);
+}
 const APP_COMPACT_MINUTE = 60_000;
 
 export function appCompactLifecycleReason(job, nowMs, {
@@ -854,8 +891,8 @@ function priorAppTargetUnresolved(job) {
 }
 
 export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, receiptRequired = false,
-  beforeIssue, env = process.env, nowMs = Date.now(), timing = {} }) {
-  if (typeof state?.keep !== 'string' || !state.keep.trim()) throw new TypeError('App compact job requires keep');
+  beforeIssue, allowEmptyKeep = false, automaticTurn, env = process.env, nowMs = Date.now(), timing = {} }) {
+  if (typeof state?.keep !== 'string' || (!allowEmptyKeep && !state.keep.trim())) throw new TypeError('App compact job requires keep');
   const paths = appJobPaths(conversationId, env);
   const job = {
     version: 1,
@@ -868,14 +905,15 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     updatedAtMs: nowMs,
     armedAtStepIndex: transcript?.lastStepIndex ?? -1,
     handoverGoal: state.goal || '',
+    ...(automaticTurn && { automaticTurn }),
     state: {
-      ...Object.fromEntries(APP_RECOVERY_FIELDS.filter(key => state[key] !== undefined).map(key => [key, state[key]])),
+      ...recoverySnapshot(state),
       continuePrompt: continuePrompt ?? state.pendingContinuePrompt,
     },
     phase: 'pending',
     owner: null,
   };
-  return withAppJobLock(paths, env, () => {
+  return withSessionRoute(conversationId, env, 'antigravity', () => withAppJobLock(paths, env, () => {
     let previous = readAppCompactJob({ conversationId, env });
     if (previous && previous.finishedAtMs === undefined) {
       const maintained = expireAppAdmission(previous, nowMs, timing);
@@ -901,7 +939,7 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     // The pointer is the commit record. Watch its publication as well as job files.
     writeJsonAtomically(paths.current, { conversationId, ticket: job.ticket });
     return job;
-  });
+  }));
 }
 
 function sameAppJobOwner(a, b) {
@@ -916,14 +954,28 @@ function isLocalAppJobOwner(owner) {
 function withCurrentAppJob({ conversationId, ticket, env }, run) {
   if (!APP_JOB_ID_RE.test(ticket)) throw new TypeError('Invalid App compact ticket');
   const paths = appJobPaths(conversationId, env);
-  return withAppJobLock(paths, env, () => {
+  return withSessionRoute(conversationId, env, 'antigravity', () => withAppJobLock(paths, env, () => {
     const job = readAppCompactJob({ conversationId, ticket, env });
     if (!job) return { status: 'superseded' };
     return run(job, next => writeJsonAtomically(paths.job(job.ticket), next));
+  }));
+}
+
+export function freezeAppCompactSnapshot({ conversationId, ticket, owner, authorizeWrite, env = process.env }) {
+  return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
+    const status = appJobEffectStatus(job, owner);
+    if (status !== 'ok') return { status, job };
+    if (authorizeWrite() !== true) return { status: 'write_unauthorized', job };
+    if (appSnapshotFrozen(job)) return { status, job };
+    const state = readRawSessionState(conversationId, env, 'antigravity');
+    const next = { ...withRefreshedAppSnapshot(job, state, env), frozenAtMs: Date.now() };
+    save(next);
+    return { status, job: next };
   });
 }
 
 export function settleAppCompactReceipt({ conversationId, ticket, reason, deny = false, verifyOwner = false,
+  acceptUntilMs = Infinity, ownerInstanceId,
   env = process.env, nowMs, now = Date.now }) {
   const paths = appJobPaths(conversationId, env);
   return withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
@@ -933,7 +985,8 @@ export function settleAppCompactReceipt({ conversationId, ticket, reason, deny =
     const settledAtMs = nowMs ?? now();
     let next = expireAppAdmission(job, settledAtMs, {});
     if (next === job) {
-      const accepted = !deny && job.acceptedAtMs !== undefined && (!verifyOwner ||
+      const accepted = !deny && job.acceptedAtMs <= acceptUntilMs &&
+        (!ownerInstanceId || job.acceptedInstanceId === ownerInstanceId) && (!verifyOwner ||
         job.acceptedInstanceId === job.owner?.instanceId && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true);
       if (!accepted && !reason) return { status: 'pending', job };
       next = accepted ? { ...job, receiptConfirmedAtMs: settledAtMs, updatedAtMs: settledAtMs } :
@@ -1249,56 +1302,73 @@ function acquireStateFileLock(lockPath, tmpPath, env) {
   const { timeout, stale } = lockConfig(env);
   const startedAt = Date.now();
   const token = `${process.pid}:${startedAt}:${crypto.randomBytes(4).toString('hex')}`;
-  let reclaimedLiveWriter = false;
+  let checked;
+  let differentOwner;
 
   for (;;) {
     let fd;
     try {
       fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAtMs: Date.now(), token, tmpPath }) + '\n', 'utf8');
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, generation: process[processIdentityKey]?.generation,
+        createdAtMs: Date.now(), token, tmpPath }) + '\n', 'utf8');
       fs.closeSync(fd);
       fd = undefined;
-      return { token, reclaimedLiveWriter };
+      return token;
     } catch (err) {
       if (fd !== undefined) {
         try { fs.closeSync(fd); } catch { /* ignore */ }
       }
       if (err?.code !== 'EEXIST' || Date.now() - startedAt >= timeout) throw err;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs >= stale) {
-          const oldMeta = readLockMetadata(lockPath);
-          if (oldMeta?.tmpPath && fs.existsSync(oldMeta.tmpPath)) {
-            reclaimedLiveWriter = true;
-          }
-          fs.rmSync(lockPath, { force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
       sleepSync(5);
+      const stat = fs.statSync(lockPath, { throwIfNoEntry: false });
+      if (!stat || Date.now() - stat.mtimeMs < stale) continue;
+      const oldMeta = readLockMetadata(lockPath);
+      if (validAppPid(oldMeta?.pid) && appCompactPidIsAlive(oldMeta.pid)) {
+        if (!oldMeta.generation) continue;
+        if (checked !== oldMeta.token) {
+          checked = oldMeta.token;
+          differentOwner = appCompactOwnerIsCurrent(oldMeta, oldMeta.createdAtMs) === false;
+        }
+        if (!differentOwner) continue;
+      }
+      const locks = `${lockPath}.recovery`;
+      withAppJobLock({ locks: path.dirname(lockPath), lock: locks }, env, () => {
+        const latest = fs.statSync(lockPath, { throwIfNoEntry: false });
+        if (latest?.mtimeMs === stat.mtimeMs && isDeepStrictEqual(readLockMetadata(lockPath), oldMeta)) {
+          fs.rmSync(lockPath, { force: true });
+          if (oldMeta?.tmpPath?.startsWith(`${lockPath.slice(0, -5)}.${oldMeta.pid}.`) && oldMeta.tmpPath.endsWith('.tmp')) {
+            fs.rmSync(oldMeta.tmpPath, { force: true });
+          }
+        }
+      });
     }
   }
 }
 
 export function cleanupExpiredTicketReceipts(env = process.env, host = 'antigravity', nowMs = Date.now()) {
+  if (host === 'antigravity' && heldRoutes.size) return;
   const root = sessionStorageDirectory(env, host);
   let entries;
   try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
     if (entry.isFile() && entry.name.endsWith('.lock.handoff')) {
       const handoffPath = path.join(root, entry.name);
-      const raw = safeReadTextFile(handoffPath);
-      if (raw.ok) {
+      const id = entry.name.slice(0, -'.json.lock.handoff'.length);
+      if (!entry.name.endsWith('.json.lock.handoff') || !isSafeConversationId(id)) continue;
+      const expiredHandoff = () => {
+        const raw = safeReadTextFile(handoffPath);
+        if (!raw.ok) return false;
         try {
           const parsed = JSON.parse(raw.text);
-          if (typeof parsed?.expiresAtMs === 'number' && parsed.expiresAtMs <= nowMs) {
-            fs.rmSync(handoffPath, { force: true });
-          }
-        } catch {
-          try { fs.rmSync(handoffPath, { force: true }); } catch { /* ignore */ }
-        }
+          return typeof parsed?.expiresAtMs === 'number' && parsed.expiresAtMs <= nowMs;
+        } catch { return true; }
+      };
+      if (expiredHandoff()) {
+        try {
+          withSessionRoute(id, env, host, () => {
+            if (expiredHandoff()) fs.rmSync(handoffPath, { force: true });
+          });
+        } catch { /* retry cleanup on a later write */ }
       }
       continue;
     }
@@ -1306,22 +1376,22 @@ export function cleanupExpiredTicketReceipts(env = process.env, host = 'antigrav
     const receiptDir = path.join(root, entry.name);
     let receipts;
     try { receipts = fs.readdirSync(receiptDir); } catch { continue; }
-    let remaining = 0;
+    const expired = file => {
+      const expiry = safeReadTextFile(file);
+      return expiry.ok && /^\d+$/.test(expiry.text.trim()) && Number(expiry.text.trim()) <= nowMs;
+    };
     for (const receipt of receipts) {
-      if (!/^[0-9a-f]{24}\.consumed$/.test(receipt)) {
-        remaining += 1;
-        continue;
-      }
+      if (!/^[0-9a-f]{24}\.consumed$/.test(receipt)) continue;
       const receiptPath = path.join(receiptDir, receipt);
-      const expiry = safeReadTextFile(receiptPath);
-      if (expiry.ok && /^\d+$/.test(expiry.text.trim()) && Number(expiry.text.trim()) <= nowMs) {
-        try { fs.rmSync(receiptPath, { force: true }); } catch { remaining += 1; }
-      } else {
-        remaining += 1;
-      }
-    }
-    if (remaining === 0) {
-      try { fs.rmdirSync(receiptDir); } catch { /* non-empty or concurrent writer */ }
+      if (!expired(receiptPath)) continue;
+      const id = entry.name.slice(0, -'.json.tickets'.length);
+      if (!isSafeConversationId(id)) continue;
+      try {
+        withSessionRoute(id, env, host, () => {
+          if (expired(receiptPath)) fs.rmSync(receiptPath, { force: true });
+          try { fs.rmdirSync(receiptDir); } catch { /* another live receipt */ }
+        });
+      } catch { /* retry cleanup on a later write */ }
     }
   }
 }
@@ -1331,6 +1401,7 @@ function hasSessionPayload(state) {
     state &&
     (state.keep !== undefined ||
       state.goal !== undefined ||
+      state.constraints !== undefined ||
       state.role !== undefined ||
       state.board !== undefined ||
       state.pendingContinuePrompt !== undefined ||
@@ -1342,6 +1413,7 @@ function hasSessionPayload(state) {
 const MIGRATABLE_SESSION_KEYS = [
   'paused',
   'goal',
+  'constraints',
   'role',
   'board',
   'keep',
@@ -1427,6 +1499,7 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
       lastInjectedAt: undefined,
       lastInjectedReason: undefined,
       compactionCount: 0,
+      confirmedCompactionCount: 0,
       pendingCompact: undefined,
     };
   }
@@ -1436,6 +1509,7 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
       paused: false,
       peakContextTokens: 0,
       compactionCount: 0,
+      confirmedCompactionCount: 0,
       ...parsed,
     };
     if (!loaded.role && defaultRole) {
@@ -1506,7 +1580,30 @@ function mergeSessionChanges(baseState, state, baseline, conversationId, env, ho
 }
 
 export function saveSessionState(conversationId, state, env = process.env, host = 'antigravity', nowMs = Date.now()) {
-  return commitSessionState(conversationId, state, env, host, nowMs, mergeSessionChanges);
+  cleanupExpiredTicketReceipts(env, host, nowMs);
+  return withSessionRoute(conversationId, env, host, () => {
+    const baseline = loadedSessions.get(state) || {};
+    const refresh = ['goal', 'constraints', 'keep', 'keepUpdatedAt'].some(key => !isDeepStrictEqual(state[key], baseline[key]));
+    const file = commitSessionState(conversationId, state, env, host, nowMs, (base, changes, original) => {
+      const next = mergeSessionChanges(base, changes, original, conversationId, env, host);
+      if (refresh && next.pendingCompact?.ticket && !next.pendingCompact.consumedAt) {
+        next.pendingCompact.snapshot = recoverySnapshot(next);
+      }
+      return next;
+    });
+    if (refresh && host === 'antigravity' && isAppConversationId(conversationId)) {
+      const active = readAppCompactJob({ conversationId, env });
+      const latest = readRawSessionState(conversationId, env, host);
+      if (active && active.finishedAtMs === undefined && !appSnapshotFrozen(active) &&
+        latest.pendingCompact?.cardAction === 'app_auto_compact' && latest.pendingCompact.createdAtMs === active.createdAtMs &&
+        latest.pendingCompact.armedAtStepIndex === active.armedAtStepIndex) {
+        withCurrentAppJob({ conversationId, ticket: active.ticket, env }, (job, save) => {
+          save(withRefreshedAppSnapshot(job, latest, env));
+        });
+      }
+    }
+    return file;
+  });
 }
 
 function isReadOnlyStateError(error) {
@@ -1516,76 +1613,49 @@ function isReadOnlyStateError(error) {
 export function updateClaudeSessionState(id, env, update, { allowReadOnly = false } = {}) {
   if (!isClaudeSessionId(id)) return;
   let output;
-  const apply = state => {
-    output = update(state);
+  const apply = (state, writable = true) => {
+    output = update(state, { writable });
     return output === undefined ? null : state;
   };
-  let applied = false;
   try {
-    commitSessionState(id, {}, env, 'claude', Date.now(), state => {
-      applied = true;
-      return apply(state);
-    });
+    commitSessionState(id, {}, env, 'claude', Date.now(), state => apply(state));
   } catch (error) {
     if (!allowReadOnly || !isReadOnlyStateError(error)) throw error;
-    if (!applied) apply(readRawSessionState(id, env, 'claude', false));
+    apply(readRawSessionState(id, env, 'claude', false), false);
   }
   return output;
 }
 
 function commitSessionState(conversationId, state, env, host, nowMs, mergeChanges) {
+  return withSessionRoute(conversationId, env, host,
+    () => commitSessionStateLocked(conversationId, state, env, host, nowMs, mergeChanges));
+}
+
+export function updateSessionTransaction(conversationId, env, host, update, nowMs = Date.now()) {
+  let output;
+  commitSessionState(conversationId, {}, env, host, nowMs, state => {
+    output = update(state);
+    return output === undefined ? null : state;
+  });
+  return output;
+}
+
+function commitSessionStateLocked(conversationId, state, env, host, nowMs, mergeChanges) {
   const file = sessionFilePath(conversationId, env, host);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const legacySave = mergeChanges === mergeSessionChanges;
-  if (legacySave) cleanupExpiredTicketReceipts(env, host, nowMs);
   const baseline = loadedSessions.get(state) || {};
   const lockPath = `${file}.lock`;
-  const handoffPath = `${lockPath}.handoff`;
-  const { timeout } = lockConfig(env);
-
-  const commitOnce = (overrideBase = null) => {
-    const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-    const acquired = acquireStateFileLock(lockPath, tmp, env);
-    let preemptedHandoff = null;
-    try {
-      const diskBase = overrideBase || readRawSessionState(conversationId, env, host, legacySave);
-      const mergedPayload = mergeChanges(diskBase, state, baseline, conversationId, env, host);
-      if (!mergedPayload) return null;
-      if (acquired.reclaimedLiveWriter) {
-        try {
-          fs.writeFileSync(
-            handoffPath,
-            JSON.stringify({ expiresAtMs: Date.now() + Math.max(timeout, 10000), state: mergedPayload }) + '\n',
-            'utf8'
-          );
-        } catch {
-          // best effort handoff
-        }
-      }
-      try {
-        fs.writeFileSync(tmp, JSON.stringify(mergedPayload, null, 2) + '\n', 'utf8');
-        fs.renameSync(tmp, file);
-      } finally {
-        fs.rmSync(tmp, { force: true });
-      }
-    } finally {
-      const currentMeta = readLockMetadata(lockPath);
-      if (currentMeta?.token === acquired.token) {
-        try { fs.rmSync(lockPath, { force: true }); } catch { /* best effort */ }
-      } else {
-        const rawHandoff = safeReadTextFile(handoffPath);
-        if (rawHandoff.ok) {
-          try { preemptedHandoff = JSON.parse(rawHandoff.text)?.state || null; } catch { preemptedHandoff = null; }
-          try { fs.rmSync(handoffPath, { force: true }); } catch { /* best effort */ }
-        }
-      }
-    }
-    return preemptedHandoff;
-  };
-
-  const preemptedState = commitOnce(null);
-  if (preemptedState) {
-    commitOnce(preemptedState);
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  const token = acquireStateFileLock(lockPath, tmp, env);
+  try {
+    const diskBase = readRawSessionState(conversationId, env, host);
+    const mergedPayload = mergeChanges(diskBase, state, baseline, conversationId, env, host);
+    if (!mergedPayload) return null;
+    fs.writeFileSync(tmp, JSON.stringify(mergedPayload, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    if (readLockMetadata(lockPath)?.token === token) fs.rmSync(lockPath, { force: true });
   }
 
   loadedSessions.set(state, structuredClone(state));
@@ -1762,7 +1832,9 @@ export function extractCleanUserRequest(rawText) {
     if (!hasPlainAppHandoverHeader(appBody) && !parseAppHandoverHeader(appBody)) return '';
     const body = appBody.replace(/\r\n/g, '\n');
     const goalStart = body.indexOf(`\n${GOAL_MARK}\n`);
-    const keepStart = body.indexOf(`\n\n${KEEP_MARK}\n`, goalStart + 1);
+    const afterGoal = body.slice(goalStart + GOAL_MARK.length + 2);
+    const end = afterGoal.search(new RegExp(`\\n\\n(?:${CONSTRAINTS_MARK}|${KEEP_MARK})(?:\\n|$)`));
+    const keepStart = end < 0 ? -1 : goalStart + GOAL_MARK.length + 2 + end;
     const goal = goalStart < 0 || keepStart < 0 ? '' : body.slice(goalStart + GOAL_MARK.length + 2, keepStart).trim();
     return goal === '（未记录）' ? '' : [...goal].slice(0, 1500).join('');
   }
@@ -1802,6 +1874,28 @@ function textSignature(text) {
 
 export function inspectTranscript(conversationId, explicitPath, env = process.env) {
   return inspectAntigravityTranscript(resolveTranscriptCandidates(conversationId, explicitPath, env));
+}
+
+export function resolveNativeHookTranscript(payload, conversationId, env) {
+  if (!isAppConversationId(conversationId)) return;
+  const paths = [payload.transcript_path, payload.transcriptPath].filter(value => value !== undefined);
+  if (!paths.length || paths.some(file => typeof file !== 'string' || !path.isAbsolute(file) ||
+      normalizePathKey(file) !== normalizePathKey(paths[0]))) return;
+  const ids = [payload.conversationId, payload.conversation_id, payload.sessionId, payload.session_id]
+    .filter(value => value !== undefined);
+  if (ids.some(id => typeof id !== 'string' || normalizePathKey(id) !== normalizePathKey(conversationId))) return;
+  const home = resolveHomeDir(env);
+  for (const host of ['antigravity', 'antigravity-cli']) {
+    const root = path.join(home, '.gemini', host, 'brain');
+    const relative = path.join(conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    const file = path.join(root, relative);
+    if (normalizePathKey(file) !== normalizePathKey(paths[0])) continue;
+    try {
+      if (normalizePathKey(fs.realpathSync(file)) !== normalizePathKey(path.join(fs.realpathSync(home), '.gemini', host, 'brain', relative))) return;
+      const transcript = inspectAntigravityTranscript([file], { conversationId, afterStepIndex: -1 });
+      if (transcript.complete) return { endpoint: host, transcript };
+    } catch { return; }
+  }
 }
 
 function appTranscriptPath(conversationId, env) {
@@ -1978,6 +2072,7 @@ function inspectAntigravityTranscript(candidates, native) {
   let terminalCreatedAtMs = 0;
   const completedModelSteps = [];
   const compactEntries = [];
+  const confirmed = new Map();
   const tokenReadings = [];
   const lifecycleEvents = [];
   const nativeSteps = native && new Map();
@@ -2090,6 +2185,10 @@ function inspectAntigravityTranscript(candidates, native) {
     if (isExplicitCompact) {
       compactEntries.push({ stepIndex, summarySig: textSignature(summary) });
     }
+    if (entry.source === 'SYSTEM' && typeStr === 'CHECKPOINT' && Number.isSafeInteger(entry.step_index)) {
+      if (status === 'DONE') confirmed.set(stepIndex, entry.id || entry.step_id || `step:${stepIndex}`);
+      else confirmed.delete(stepIndex);
+    }
 
     const inTok = typeof entry.input_tokens === 'number' ? entry.input_tokens : 0;
     const cacheTok = typeof entry.cache_read_tokens === 'number' ? entry.cache_read_tokens : 0;
@@ -2182,6 +2281,7 @@ function inspectAntigravityTranscript(candidates, native) {
     terminalCreatedAtMs,
     lifecycleEvents,
     firstExplicitInput,
+    confirmedCheckpoints: [...confirmed].sort(([a], [b]) => a - b).map(([stepIndex, id]) => ({ stepIndex, id: String(id) })),
     ...nativeEvidence,
   };
 }
@@ -2197,8 +2297,63 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }
 
-export function highContextWarning(contextTokens, host = 'antigravity') {
-  return contextTokens > HIGH_CONTEXT_TOKENS[host] ? HIGH_CONTEXT_NOTICE : '';
+export function contextWatermark(tokens, host = 'antigravity', nativeWindow, env = process.env) {
+  const config = loadUserRoleConfig(env);
+  const valid = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  const window = valid(config.contextWindowTokens?.[host]) ?? valid(nativeWindow) ?? CONTEXT_WINDOWS[host];
+  const hardLimit = valid(config.hardContextTokens?.[host]) ?? HARD_CONTEXT_TOKENS[host];
+  const hard = tokens > (window ? Math.min(hardLimit, Number(BigInt(window) * 85n / 100n)) : hardLimit);
+  const used = (tokens / 10000).toFixed(1);
+  const reading = window
+    ? `${used}万/${window / 10000}万，${Math.round(tokens / window * 100)}%，余 ${(Math.max(0, window - tokens) / 10000).toFixed(1)}万`
+    : `${used}万/未知，余 未知`;
+  return { hard, window, reading, soft: tokens > HIGH_CONTEXT_TOKENS[host] };
+}
+
+export function highContextWarning(contextTokens, host = 'antigravity', nativeWindow, env = process.env, accepted = false) {
+  const { hard, soft, reading } = contextWatermark(contextTokens, host, nativeWindow, env);
+  if (hard) return `上下文超线（${reading}）：${accepted ? '本轮结束自动压缩，要留的现在写 keep。' : '当前步骤收口后立即写 keep 调 compact 压缩。'}`;
+  return soft ? `上下文偏高（${reading}）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。` : '';
+}
+
+export function normalizeConstraints(value) {
+  if (!Array.isArray(value) || value.some(text => typeof text !== 'string' || !text.trim())) {
+    throw new TypeError('constraints 须为非空白字符串数组，可用空数组清除。');
+  }
+  return [...new Set(value)];
+}
+
+export function recordConfirmedCompactions(state, checkpoints = []) {
+  const ids = new Set(state.confirmedCheckpointIds ?? []);
+  const unseen = checkpoints.filter(({ id }) => !ids.has(id));
+  for (const { id } of unseen) ids.add(id);
+  if (unseen.length) {
+    state.confirmedCheckpointIds = [...ids];
+    state.confirmedCompactionCount = ids.size;
+  }
+  return unseen.at(-1);
+}
+
+export function claimCompactionReminder(state, checkpoint) {
+  if (!checkpoint || state.lastConfirmedRecoveryId === checkpoint.id) return '';
+  state.lastConfirmedRecoveryId = checkpoint.id;
+  const count = state.confirmedCompactionCount;
+  return count >= 3 ? `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。` : '';
+}
+
+export function claimCodexRecovery(id, env, transcript) {
+  if (!transcript.confirmedCheckpoints?.length) return '';
+  const known = new Set(loadSessionState(id, env, 'codex').confirmedCheckpointIds);
+  if (transcript.confirmedCheckpoints.every(({ id: checkpoint }) => known.has(checkpoint))) return '';
+  try {
+    return updateSessionTransaction(id, env, 'codex', state => {
+      const checkpoint = recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
+      if (checkpoint) return claimCompactionReminder(state, checkpoint);
+    }) ?? '';
+  } catch (error) {
+    if (!isReadOnlyStateError(error)) throw error;
+    return '';
+  }
 }
 
 function nextHighWaterWarningTokens(state, contextTokens, host) {
@@ -2207,11 +2362,18 @@ function nextHighWaterWarningTokens(state, contextTokens, host) {
   return !warned || contextTokens - warned >= HIGH_CONTEXT_WARNING_INTERVAL ? contextTokens : warned;
 }
 
-export function updateHighWaterWarning(state, contextTokens, host) {
+export function updateHighWaterWarning(state, contextTokens, host, nativeWindow, env) {
+  if (contextWatermark(contextTokens, host, nativeWindow, env).hard) {
+    if (state.hardWaterWarned && contextTokens - state.highWaterWarnedTokens < HIGH_CONTEXT_WARNING_INTERVAL) return '';
+    state.hardWaterWarned = true;
+    state.highWaterWarnedTokens = contextTokens;
+    return highContextWarning(contextTokens, host, nativeWindow, env);
+  }
+  delete state.hardWaterWarned;
   const next = nextHighWaterWarningTokens(state, contextTokens, host);
   if (next === (state.highWaterWarnedTokens || 0)) return '';
   state.highWaterWarnedTokens = next;
-  return next ? HIGH_CONTEXT_NOTICE : '';
+  return next ? highContextWarning(contextTokens, host, nativeWindow, env) : '';
 }
 
 export function resolveCodexHome(env = process.env) {
@@ -2394,6 +2556,8 @@ export function inspectCodexTranscript({
   let terminalCreatedAtMs = 0;
   let activeTurnId;
   let terminalTurnId;
+  let contextWindowTokens;
+  const confirmedCheckpoints = [];
   const lifecycleEvents = [];
   function markCompaction(stepIndex, completed = false) {
     if (stepIndex < lastCompactStepIndex) return;
@@ -2460,6 +2624,8 @@ export function inspectCodexTranscript({
         const m = payload.thread_settings?.model;
         if (typeof m === 'string' && m.trim()) model = m.trim();
       } else if (subType === 'token_count') {
+        const window = payload.info?.model_context_window;
+        if (Number.isSafeInteger(window) && window > 0) contextWindowTokens = window;
         // OpenAI Responses `input_tokens` ALREADY includes `cached_input_tokens`! Do NOT add them together.
         const inTok = payload.info?.last_token_usage?.input_tokens;
         if (typeof inTok === 'number' && inTok > 0) {
@@ -2486,6 +2652,8 @@ export function inspectCodexTranscript({
         }
         lifecycleEvents.push({ stepIndex: stepIdx, kind: 'user', turnId: eventTurnId, timestampMs: stepTs });
       } else if (subType === 'task_started' || subType === 'turn_started') {
+        const window = payload.model_context_window;
+        if (Number.isSafeInteger(window) && window > 0) contextWindowTokens = window;
         lastStepType = 'TASK_STARTED';
         lastStepStatus = 'RUNNING';
         lastStepHasToolCalls = true;
@@ -2503,6 +2671,7 @@ export function inspectCodexTranscript({
       }
     } else if (topType === 'compacted') {
       markCompaction(stepIdx, true);
+      confirmedCheckpoints.push({ stepIndex: stepIdx, id: String(entry.id ?? payload.id ?? `record:${idx}`) });
     } else if (topType === 'response_item') {
       if (subType === 'function_call' || subType === 'custom_tool_call') {
         lastStepType = 'TOOL_CALL';
@@ -2546,6 +2715,8 @@ export function inspectCodexTranscript({
     terminalCreatedAtMs,
     activeTurnId,
     terminalTurnId,
+    contextWindowTokens,
+    confirmedCheckpoints,
     lifecycleEvents,
   };
 }
@@ -2606,7 +2777,7 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
   const view = {
     exists: false, path: file, bytes: 0, lineCount: 0, firstUserRequest: '',
     latestContextTokens: 0, maxContextTokensSeen: 0,
-    lastStepIndex: -1, lastCompactStepIndex: -1, terminalStepIndex: -1, lifecycleEvents: [],
+    lastStepIndex: -1, lastCompactStepIndex: -1, terminalStepIndex: -1, lifecycleEvents: [], confirmedCheckpoints: [],
   };
   if (!file) return view;
   let source;
@@ -2627,6 +2798,7 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
       view.hasCompletedCompaction = true;
       view.lastCompactStepIndex = stepIndex;
       view.compactBoundary = row.uuid;
+      view.confirmedCheckpoints.push({ id: row.uuid, stepIndex });
       view.compactTrigger = row.compactMetadata?.trigger;
       view.preCompactContextTokens = row.compactMetadata?.preTokens;
       view.latestContextTokens = 0;
@@ -2636,6 +2808,7 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
       const content = row.message?.content;
       const value = typeof content === 'string' ? content : Array.isArray(content)
         ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
+      if (value.startsWith('[Request interrupted by user')) view.lastCancelledStepIndex = stepIndex;
       if (value && !value.startsWith('<command-name>') && !value.startsWith('<local-command-') &&
           !value.startsWith('[Request interrupted by user')) {
         view.lastClaudeInput = { stepIndex, at: view.lastStepCreatedAtMs, signature: textSignature(value) };
@@ -2915,6 +3088,12 @@ export function buildResidentPayload(state, env = process.env, {
     parts.push({ label: '总目标', chars: [...effectiveGoal].length, ok: true });
   }
 
+  if (state.constraints?.length) {
+    const text = state.constraints.join('\n');
+    blocks.push(`${CONSTRAINTS_MARK}\n${text}`);
+    parts.push({ label: '用户硬约束与禁做项', chars: [...text].length, ok: true });
+  }
+
   if (keepChars) {
     blocks.push(`${KEEP_MARK}\n${state.keep}`);
     parts.push({ label: '自留原话(keep)', chars: keepChars, ok: true });
@@ -2947,8 +3126,12 @@ export function cleanContinuePrompt(continuePrompt) {
 export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt } = {}) {
   const cleanContinue = cleanContinuePrompt(continuePrompt).replace(/\s+/g, ' ');
 
-  if (host === 'codex' || host === 'claude') {
+  if (host === 'codex') {
     return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后第一步请立即调用 compact_switch_status({ restore: true }) 原样取回磁盘锁存的完整【总目标 + keep 自留原话 + 角色卡 + 看板顶】，随后${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
+  }
+
+  if (host === 'claude') {
+    return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后会自动恢复已保存的内容，${cleanContinue}（切勿立即再次调用 compact_switch_compact）。`;
   }
 
   return `/compact 请在摘要中重点保留本会话总目标、验收红线、已完成进展与未竟事项。压缩完成后 PreInvocation 钩子会自动注回总目标与 keep 原话，${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
@@ -2988,7 +3171,8 @@ export function buildAppHandoverPrompt({ job }) {
   return [
     `${APP_HANDOVER_HEADER}\n原会话无法原地压缩，已自动换新会话接续`,
     `${GOAL_MARK}\n${goal || '（未记录）'}`,
-    `${KEEP_MARK}\n${state.keep}`,
+    ...(state.constraints?.length ? [`${CONSTRAINTS_MARK}\n${state.constraints.join('\n')}`] : []),
+    `${KEEP_MARK}\n${state.keep ?? ''}`,
     ...(job.handoverWorkspace ? [job.handoverWorkspace] : []),
     `【压缩前预设的压后续跑指令】\n${continuePrompt}`,
   ].join('\n\n');
@@ -3224,6 +3408,8 @@ export function armPendingCompactTicket({
   transcript,
   continuePrompt,
   cardAction,
+  automatic = false,
+  automaticTurn,
   nowMs = Date.now(),
   env = process.env,
 }) {
@@ -3242,10 +3428,52 @@ export function armPendingCompactTicket({
     consumedAt: null,
     reportStatus: null,
     reportDetail: null,
+    snapshot: recoverySnapshot(state),
+    ...(automatic && { automatic: true, automaticTurn, armedInputSignature: transcript?.claudeTurn?.promptSignature }),
     ...(host === 'claude' && { continuePrompt: cleanContinuePrompt(continuePrompt) }),
   };
   state.pendingCompact = pending;
   return pending;
+}
+
+export function refreshCompactTicketSnapshot(ticket, state) {
+  ticket.snapshot = recoverySnapshot(state);
+}
+
+export function compactExecutableAvailable(bin, env) {
+  const candidates = path.isAbsolute(bin) ? [bin] : (env.PATH ?? env.Path ?? '').split(path.delimiter)
+    .filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, bin));
+  return candidates.some(file => {
+    try {
+      fs.accessSync(file, process.platform === 'win32' || /\.(?:mjs|cjs|js)$/i.test(file) ? fs.constants.F_OK : fs.constants.X_OK);
+      return isRegularFile(file);
+    } catch { return false; }
+  });
+}
+
+export function settleCompactWorker(conversationId, ticket, spawned, env, host) {
+  updateSessionTransaction(conversationId, env, host, state => {
+    const pending = state.pendingCompact;
+    if (pending?.ticket !== ticket) return;
+    pending.workerState = spawned ? 'launched' : 'failed';
+    if (!spawned && !pending.consumedAt) {
+      pending.consumedAt = new Date().toISOString();
+      pending.idleTrigger = 'invalidated';
+      pending.reportStatus = 'cli_spawn_failed';
+    }
+    return true;
+  });
+}
+
+export async function awaitCompactWorker(conversationId, pending, env, host) {
+  const deadline = Date.now() + 1500;
+  while (pending.workerState === 'starting' && Date.now() < deadline) {
+    await sleepAsync(25);
+    const current = loadSessionState(conversationId, env, host).pendingCompact;
+    if (current?.ticket !== pending.ticket) return false;
+    pending = current;
+  }
+  return !pending.workerState || ['launched', 'deferred'].includes(pending.workerState);
 }
 
 function ticketExpiry(pending, env) {
@@ -3258,24 +3486,29 @@ function ticketReceiptPath(conversationId, pending, env, host) {
   return path.join(receipts, `${textSignature(pending.ticket)}.consumed`);
 }
 
-function markTicketInvalidated(conversationId, pending, env, host, nowMs) {
-  try {
-    const claimPath = ticketReceiptPath(conversationId, pending, env, host);
-    fs.mkdirSync(path.dirname(claimPath), { recursive: true });
-    fs.writeFileSync(claimPath, String(ticketExpiry(pending, env)), { flag: 'wx' });
-  } catch {
-    // receipt may already exist or state root may be read-only
-  }
-  try {
-    const latest = loadSessionState(conversationId, env, host);
-    if (latest.pendingCompact?.ticket === pending.ticket && !latest.pendingCompact.consumedAt) {
-      latest.pendingCompact.consumedAt = new Date(nowMs).toISOString();
-      latest.pendingCompact.idleTrigger = 'invalidated';
-      saveSessionState(conversationId, latest, env, host, nowMs);
-    }
-  } catch {
-    // best-effort persistence
-  }
+export function hasDispatchedCompact(state, transcript, env, nowMs = Date.now()) {
+  const pending = state.pendingCompact;
+  if (!pending?.ticket || !pending.consumedAt || !pending.idleTrigger || pending.idleTrigger === 'invalidated' ||
+      /(?:spawn_failed|_error)$/.test(pending.reportStatus || '')) return false;
+  if (transcript.confirmedCheckpoints?.some(record => record.stepIndex > (pending.armedAtCompactStepIndex ?? -1))) return false;
+  const aborted = transcript.lifecycleEvents?.some(event => event.kind === 'aborted' && event.stepIndex > pending.armedAtStepIndex &&
+    (pending.armedTurnId ? event.turnId === pending.armedTurnId : event.stepIndex === transcript.lastStepIndex));
+  if (aborted) return false;
+  const idle = !transcript.lastStepHasToolCalls && (transcript.lastStepStatus === 'DONE' ||
+    transcript.claudeTurn?.stoppedAt && transcript.terminalStepIndex >= pending.armedAtStepIndex);
+  return nowMs < ticketExpiry(pending, env) || !idle;
+}
+
+export function reusableCompactTicket(state, transcript, env, nowMs = Date.now()) {
+  const pending = state.pendingCompact;
+  if (!pending?.ticket || (pending.reportStatus && !pending.consumedAt) || state.paused) return;
+  if (transcript.hasCompletedCompaction && transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) ||
+      (pending.armedTurnId && transcript.activeTurnId && transcript.activeTurnId !== pending.armedTurnId) ||
+      transcript.lifecycleEvents?.some(event => event.stepIndex > pending.armedAtStepIndex &&
+        (event.kind === 'aborted' || (pending.host !== 'claude' && ['user', 'started'].includes(event.kind))))) return;
+  const active = pending.consumedAt ? hasDispatchedCompact(state, transcript, env, nowMs) :
+    nowMs < ticketExpiry(pending, env) && !(pending.workerState === 'disabled' && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1');
+  return active ? pending : undefined;
 }
 
 export function consumePendingCompactTicket({
@@ -3291,9 +3524,25 @@ export function consumePendingCompactTicket({
   nowMs = Date.now(),
   env = process.env,
 }) {
-  cleanupExpiredTicketReceipts(env, host, nowMs);
-  const state = loadSessionState(conversationId, env, host);
+  let result;
+  updateSessionTransaction(conversationId, env, host, state => {
+    const before = structuredClone(state.pendingCompact);
+    result = consumeCompactTicket(state, { host, conversationId, ticket, action, force, reportStatus, detail,
+      transcriptPath, cwd, nowMs, env });
+    return isDeepStrictEqual(before, state.pendingCompact) ? undefined : true;
+  }, nowMs);
+  if (result.status !== 'waiting') cleanupExpiredTicketReceipts(env, host, nowMs);
+  return result;
+}
+
+function consumeCompactTicket(state, { host, conversationId, ticket, action, force, reportStatus, detail,
+  transcriptPath, cwd, nowMs, env }) {
   const pending = state.pendingCompact;
+  const invalidate = reason => {
+    pending.consumedAt = new Date(nowMs).toISOString();
+    pending.idleTrigger = 'invalidated';
+    return { status: 'already_consumed', reason };
+  };
 
   if (action === 'report') {
     const copiedManualCommand =
@@ -3307,8 +3556,8 @@ export function consumePendingCompactTicket({
     pending.reportedAt = new Date(nowMs).toISOString();
     if (force && !pending.consumedAt) {
       pending.consumedAt = pending.reportedAt;
+      pending.idleTrigger = 'invalidated';
     }
-    saveSessionState(conversationId, state, env, host, nowMs);
     return { status: 'recorded', reportStatus: pending.reportStatus };
   }
 
@@ -3316,18 +3565,26 @@ export function consumePendingCompactTicket({
     return { status: 'already_consumed' };
   }
 
-  if (nowMs >= ticketExpiry(pending, env)) {
-    return { status: 'already_consumed', reason: 'expired' };
-  }
+  if (nowMs >= ticketExpiry(pending, env)) return invalidate('expired');
+  if (state.paused) return invalidate('invalidated');
 
   const effectiveHost = pending.host || host;
-  const transcript = inspectHostTranscript({
+  const transcript = effectiveHost === 'claude' ? inspectClaudeTranscript({ id: conversationId, cwd,
+    explicitPath: transcriptPath ?? state.claudeLaunch?.transcriptPath, env, home: resolveHomeDir(env) }) : inspectHostTranscript({
     host: effectiveHost,
     conversationId,
     cwd,
     explicitPath: transcriptPath,
     env,
   });
+  if (pending.automatic && effectiveHost === 'antigravity') {
+    const native = resolveNativeHookTranscript({ transcript_path: transcriptPath }, conversationId, env);
+    const input = native?.transcript.lastExplicitInput;
+    if (native?.endpoint !== 'antigravity-cli' || !input ||
+        (input.turnId ?? `step:${input.stepIndex}`) !== pending.automaticTurn) return invalidate('invalidated');
+  }
+  if (effectiveHost === 'claude' && !state.claudeLaunch?.closed && sameClaudePath(state.claudeLaunch?.cwd, cwd) &&
+      sameClaudePath(state.claudeLaunch?.transcriptPath, transcript.path)) transcript.claudeTurn = state.claudeLaunch.turn;
 
   const codex = effectiveHost === 'codex';
   const claude = effectiveHost === 'claude';
@@ -3338,12 +3595,11 @@ export function consumePendingCompactTicket({
     const turn = transcript.claudeTurn;
     if (turn && (turn.id !== pending.armedTurnId ||
         (transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1)))) {
-      markTicketInvalidated(conversationId, pending, env, host, nowMs);
-      return { status: 'already_consumed', reason: 'invalidated' };
+      return invalidate('invalidated');
     }
   } else if (armedStep >= 0) {
     const postArmEvents = events.filter((ev) => ev.stepIndex > armedStep);
-    const invalidated = postArmEvents.some(
+    const invalidated = transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) || postArmEvents.some(
       (ev) =>
         ev.kind === 'user' ||
         ev.kind === 'aborted' ||
@@ -3351,8 +3607,7 @@ export function consumePendingCompactTicket({
         Boolean(pending.armedTurnId && ev.turnId && ev.turnId !== pending.armedTurnId)
     );
     if (invalidated) {
-      markTicketInvalidated(conversationId, pending, env, host, nowMs);
-      return { status: 'already_consumed', reason: 'invalidated' };
+      return invalidate('invalidated');
     }
   } else if (events.length > 0) {
     const postCreateEvents = events.filter((ev) => ev.timestampMs >= pending.createdAtMs);
@@ -3386,8 +3641,7 @@ export function consumePendingCompactTicket({
       }
     }
     if (invalidated) {
-      markTicketInvalidated(conversationId, pending, env, host, nowMs);
-      return { status: 'already_consumed', reason: 'invalidated' };
+      return invalidate('invalidated');
     }
   }
 
@@ -3406,13 +3660,15 @@ export function consumePendingCompactTicket({
   const turn = transcript.claudeTurn;
   const input = transcript.lastClaudeInput;
   // SDK mode can flush the input row after the MCP tool arms its ticket.
-  const boundInput = input && (input.stepIndex <= armedStep ||
-    (input.signature === turn?.promptSignature && input.at > 0 && input.at <= pending.createdAtMs));
-  const afterInput = Math.max(armedStep, input?.stepIndex ?? -1);
+  const boundInput = input?.signature && input.signature === turn?.promptSignature &&
+    (!pending.automatic || input.stepIndex > (turn.beforeInputStep ?? -1)) &&
+    (pending.automatic || input.stepIndex <= armedStep || (input.at > 0 && input.at <= pending.createdAtMs));
+  const afterInput = pending.automatic ? input?.stepIndex ?? -1 : Math.max(armedStep, input?.stepIndex ?? -1);
+  if (claude && transcript.lastCancelledStepIndex > afterInput) return invalidate('invalidated');
   const claudeIdle = claude && transcript.validSession && turn?.id && turn.id === pending.armedTurnId &&
-    turn.stoppedAt >= pending.createdAtMs && boundInput &&
-    ((transcript.terminalStepIndex > afterInput && transcript.terminalCreatedAtMs >= pending.createdAtMs) ||
-      (turn.ended && transcript.lastAssistant?.stepIndex > afterInput && transcript.lastAssistant.at >= pending.createdAtMs));
+    turn.stoppedAt && (pending.automatic || turn.stoppedAt >= pending.createdAtMs) && boundInput &&
+    ((transcript.terminalStepIndex > afterInput && (pending.automatic || transcript.terminalCreatedAtMs >= pending.createdAtMs)) ||
+      (turn.ended && transcript.lastAssistant?.stepIndex > afterInput && (pending.automatic || transcript.lastAssistant.at >= pending.createdAtMs)));
   const plannerIdle = claude ? claudeIdle :
     hasTurnBinding &&
     transcript.lastStepType === (codex ? 'TASK_COMPLETE' : 'PLANNER_RESPONSE') &&
@@ -3420,7 +3676,7 @@ export function consumePendingCompactTicket({
     !running;
 
   const missingActivity = !transcript.exists || (!transcript.lastStepCreatedAtMs && !transcript.lastStepType);
-  const timeoutIdle = !claude && !pending.cardAction && !running && missingActivity &&
+  const timeoutIdle = !claude && !pending.automatic && !pending.cardAction && !running && missingActivity &&
     (force || nowMs - pending.createdAtMs >= 6500);
 
   if (!plannerIdle && !timeoutIdle) {
@@ -3429,11 +3685,6 @@ export function consumePendingCompactTicket({
       lastStepIndex: transcript.lastStepIndex,
       lastStepType: transcript.lastStepType || null,
     };
-  }
-
-  const latest = loadSessionState(conversationId, env, host);
-  if (latest.pendingCompact?.ticket !== ticket || latest.pendingCompact.consumedAt) {
-    return { status: 'already_consumed' };
   }
 
   // Keep the atomic receipt through expiry, even if a writer replaces the session JSON.
@@ -3447,17 +3698,16 @@ export function consumePendingCompactTicket({
     throw err;
   }
   const idleTrigger = claude ? 'claude_turn_done' : plannerIdle ? 'planner_done' : force ? 'manual_force' : 'timeout_fallback';
-  latest.pendingCompact.consumedAt = new Date(nowMs).toISOString();
-  latest.pendingCompact.idleTrigger = idleTrigger;
-  saveSessionState(conversationId, latest, env, host, nowMs);
-
-  cleanupExpiredTicketReceipts(env, host, nowMs);
+  pending.consumedAt = new Date(nowMs).toISOString();
+  pending.idleTrigger = idleTrigger;
+  const snapshot = pending.snapshot ?? recoverySnapshot(state);
   return {
     status: 'ready',
     host: effectiveHost,
     cardAction: pending.cardAction,
     slashCommand: pending.slashCommand,
-    handoverPrompt: buildHandoverPrompt({ conversationId, state: latest, env }),
+    handoverPrompt: buildHandoverPrompt({ conversationId, state: snapshot, env }),
+    snapshot,
     idleTrigger,
     ...(claude && { continuePrompt: pending.continuePrompt, transcriptPath: transcript.path,
       compactBoundary: transcript.compactBoundary, turnId: turn.id }),
@@ -3475,7 +3725,7 @@ export function consumePendingCompactTicket({
   *   5) Explicit `armImmediateInject` flag
   * - Warns on crossing the high-water threshold and after each further 60,000 tokens.
   */
-export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now()) {
+export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now(), { onHardWater } = {}) {
   const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
   if (rawHookEvent === 'Stop') {
     recordAppCompactStop(payload, env, nowMs);
@@ -3495,8 +3745,8 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   let state = loadSessionState(conversationId, env, 'antigravity');
   if (state.paused) return {};
 
-  const transcript = inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
-  let dirty = false;
+  const native = managed ? undefined : resolveNativeHookTranscript(payload, conversationId, env);
+  const transcript = native?.transcript ?? inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
 
   // Keep the first request as a fallback for compactions without a saved goal or keep.
   const lastInput = payload.lastUserInput ?? payload.last_user_input;
@@ -3506,7 +3756,17 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     env, nowMs,
   });
   if (appHandover?.firstDelivery) return {};
-  if (appHandover?.merged) state = loadSessionState(conversationId, env, 'antigravity');
+  const run = () => evaluateSessionHook({ conversationId, payload, transcript, lastInput, rawHookEvent, env, nowMs,
+    appHandover, managed, native, onHardWater });
+  try { return withSessionRoute(conversationId, env, 'antigravity', run); }
+  catch (error) { if (!isReadOnlyStateError(error)) throw error; return run(); }
+}
+
+function evaluateSessionHook({ conversationId, payload, transcript, lastInput, rawHookEvent, env, nowMs,
+  appHandover, managed, native, onHardWater }) {
+  const state = loadSessionState(conversationId, env, 'antigravity');
+  if (state.paused) return {};
+  let dirty = false;
   const automaticHandover = appHandover?.automatic || appPromptText(lastInput).startsWith(APP_HANDOVER_HEADER);
   const handoverSourceId = !managed && !automaticHandover && (state.handoverFrom || extractHandoverSourceId(lastInput));
   if (
@@ -3518,6 +3778,7 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     if (isRegularFile(sessionFilePath(handoverSourceId, env, 'antigravity'))) {
       const sourceState = readRawSessionState(handoverSourceId, env, 'antigravity');
       if (state.goal === undefined) state.goal = sourceState.goal;
+      if (state.constraints === undefined) state.constraints = sourceState.constraints;
       if (!state.autoGoal) state.autoGoal = sourceState.autoGoal;
       if (!state.role && sourceState.role) state.role = sourceState.role;
       if (!state.board && sourceState.board) state.board = sourceState.board;
@@ -3685,6 +3946,14 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
 
   const freshTelemetry = isFreshRecoveryStep(modelStep) && !transcript.compactionRunning;
   const actualCompaction = compactionReason && compactionReason !== 'explicit-inject-armed';
+  const confirmed = recordConfirmedCompactions(state, native?.transcript.confirmedCheckpoints);
+  if (confirmed) dirty = true;
+  const recoveredCheckpoint = !transcript.compactionRunning && confirmed &&
+    (confirmed.stepIndex >= modelStep || state.lastStepIndex >= 0 && confirmed.stepIndex > state.lastStepIndex) &&
+    (confirmed.stepIndex === compactStep || actualCompaction) &&
+    (actualCompaction || (state.lastInjectedCompactStep === compactStep && state.lastInjectedReason === 'hook-compaction-summary'));
+  const reminder = claimCompactionReminder(state, recoveredCheckpoint ? confirmed : undefined);
+  const appJob = isAppConversationId(conversationId) ? readAppCompactJob({ conversationId, env }) : undefined;
   let resident;
   if (compactionReason) {
     if (actualCompaction) {
@@ -3701,14 +3970,20 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
           : unmeteredSummary ? transcript.lastStepIndex : (transcript.lastTokenStepIndex ?? -1) - 1,
       };
     }
-    resident = buildResidentPayload(state, env, { includeContinuePrompt: actualCompaction, restore: actualCompaction, transcript });
+    const frozen = actualCompaction && appJob && appSnapshotFrozen(appJob) &&
+      state.pendingCompact?.createdAtMs === appJob.createdAtMs &&
+      (appJob.finishedAtMs === undefined || appJob.phase === 'completed') &&
+      (appJob.checkpointStepIndex === undefined || appJob.checkpointStepIndex === compactStep);
+    const recovery = frozen ? { ...state, ...Object.fromEntries(APP_RECOVERY_FIELDS.map(key => [key, appJob.state[key]])),
+      pendingContinuePrompt: appJob.state.continuePrompt } : state;
+    resident = buildResidentPayload(recovery, env, { includeContinuePrompt: actualCompaction, restore: actualCompaction, transcript });
     state.armImmediateInject = false;
     if (actualCompaction) {
       state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
       state.lastRecoveryModelStepIndex = recoveryModelStep;
       delete state.awaitingSummaryCheckpoint;
       delete state.pendingContinuePrompt;
-      if (state.pendingCompact && !state.pendingCompact.consumedAt &&
+      if (state.pendingCompact && !state.pendingCompact.consumedAt && (!state.pendingCompact.automatic || confirmed) &&
         state.pendingCompact.cardAction !== 'auto_handover_new') {
         state.pendingCompact.consumedAt = new Date(nowMs).toISOString();
       }
@@ -3740,18 +4015,21 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
   const checkWarning = actualCompaction || current <= HIGH_CONTEXT_TOKENS[host] ||
     (canRecover && (resident || freshTelemetry));
   const warningTokens = actualCompaction ? 0 : current;
+  const hard = checkWarning && !actualCompaction && !slashInput && contextWatermark(current, host, undefined, env).hard;
   let warning = '';
   let checked = false;
   const updateWarning = target => {
-    warning = updateHighWaterWarning(target, warningTokens, host);
+    warning = updateHighWaterWarning(target, warningTokens, host, undefined, env);
     checked = true;
   };
   try {
-    if (checkWarning && nextHighWaterWarningTokens(state, warningTokens, host) !== (state.highWaterWarnedTokens || 0)) {
+    if (checkWarning && (hard || state.hardWaterWarned ||
+        nextHighWaterWarningTokens(state, warningTokens, host) !== (state.highWaterWarnedTokens || 0))) {
       commitSessionState(conversationId, state, env, host, nowMs, (base, pending, baseline) => {
         const merged = mergeSessionChanges(base, pending, baseline, conversationId, env, host);
         updateWarning(merged);
-        return dirty || warning || merged.highWaterWarnedTokens !== base.highWaterWarnedTokens ? merged : null;
+        return dirty || warning || merged.hardWaterWarned !== base.hardWaterWarned ||
+          merged.highWaterWarnedTokens !== base.highWaterWarnedTokens ? merged : null;
       });
     } else if (dirty) {
       saveSessionState(conversationId, state, env, host, nowMs);
@@ -3760,7 +4038,15 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
     if (!isReadOnlyStateError(error)) throw error;
     if (checkWarning && !checked) updateWarning(state);
   }
-  const text = [warning, resident?.text].filter(Boolean).join('\n\n');
+  if (hard && onHardWater) {
+    const input = !isManagedSingleTurnCli(env) && native?.transcript.lastExplicitInput;
+    if (input && input.text && !/^\s*\/compact\b/i.test(input.text) && input.text !== appCompactResumeText() &&
+        native.transcript.latestContextTokens === current && native.transcript.lastCompactStepIndex < input.stepIndex) {
+      onHardWater({ ...native, conversationId, turn: input.turnId ?? `step:${input.stepIndex}`, tokens: current });
+      warning = '';
+    }
+  }
+  const text = [warning, resident?.text, reminder].filter(Boolean).join('\n\n');
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
@@ -4004,13 +4290,13 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
       return receiver && receiver.finishedAtMs === undefined;
     };
     if (hasActiveReceiver()) return { status: 'target_conflict' };
-    return withAppJobLock(incoming, env, () => {
+    return withSessionRoute(targetId, env, 'antigravity', () => withAppJobLock(incoming, env, () => {
       const current = readAppJobJson(incoming.incoming);
       if ((current && !fromThisTicket(current)) || (!current && hasActiveReceiver())) return { status: 'target_conflict' };
       if (!authorized()) return { status: 'write_unauthorized' };
       if (!current) writeJsonAtomically(incoming.incoming, appTicketRef(job));
       return dispatch();
-    });
+    }));
   });
   if (result.status !== 'ok') return result;
   return { status: 'ok', response: await result.value };
@@ -4059,18 +4345,23 @@ export function normalizeHandoverCleanupOptions({ cleanupOld, maxArchived } = {}
 export function deleteLocalSessionArtifacts(conversationId, env = process.env, host = 'antigravity') {
   if (!isSafeConversationId(conversationId)) return false;
   const file = sessionFilePath(conversationId, env, host);
-  let removed = false;
-  for (const target of [file, `${file}.lock`, `${file}.lock.handoff`, `${file}.tickets`]) {
+  return withSessionRoute(conversationId, env, host, () => {
+    if (![file, `${file}.lock`, `${file}.lock.handoff`, `${file}.tickets`].some(target => fs.existsSync(target))) return false;
+    let removed = false;
+    const lock = `${file}.lock`;
+    const token = acquireStateFileLock(lock, '', env);
     try {
-      if (fs.existsSync(target)) {
-        fs.rmSync(target, { recursive: true, force: true });
-        removed = true;
+      for (const target of [file, `${lock}.handoff`, `${file}.tickets`]) {
+        if (fs.existsSync(target)) {
+          fs.rmSync(target, { recursive: true, force: true });
+          removed = true;
+        }
       }
-    } catch {
-      // best-effort local state cleanup
+    } finally {
+      if (readLockMetadata(lock)?.token === token) fs.rmSync(lock, { force: true });
     }
-  }
-  return removed;
+    return removed;
+  });
 }
 
 function convRawTitle(conv) {
@@ -4489,6 +4780,7 @@ export async function performProactiveHandover({
         paused: false,
         autoGoal: state.autoGoal,
         goal: state.goal,
+        constraints: state.constraints,
         role: state.role,
         board: state.board,
         keep: state.keep,
