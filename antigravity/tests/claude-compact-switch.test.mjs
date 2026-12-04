@@ -421,7 +421,7 @@ test('Claude distinguishes consecutive identical prompts before and after transc
   }
 });
 
-test('installed Claude hooks queue after the new prompt and claim an already flushed Stop once', async t => {
+test('installed Claude hooks launch one interactive waiter after an early Stop and dispatch after its tail', async t => {
   const box = sandbox(t);
   Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '320',
     COMPACT_SWITCH_CLI_POLL_MS: '15' });
@@ -467,25 +467,30 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   invoke('Stop');
   assert.equal(a.load().claudeLaunch.turn.stoppedAt, undefined);
   assert.ok(a.load().claudeLaunch.turn.stopObservation);
-  assert.equal(a.load().pendingCompact.workerState, 'deferred');
+  const waiter = a.load().pendingCompact;
+  assert.equal(waiter.workerState, 'launched');
+  assert.equal(a.load().claudeLaunch.turn.workerClaimed, true);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(box.env.COMPACT_SWITCH_TEST_CALLS), false);
+  assert.equal(a.load().pendingCompact.consumedAt, null);
   usage();
   a.append({ type: 'system', subtype: 'turn_duration' });
-  assert.equal(a.load().pendingCompact.workerState, 'deferred');
-  invoke('SessionEnd', { reason: 'other' });
-  assert.ok(a.load().claudeLaunch.turn.stoppedAt, 'SessionEnd must verify the pending Stop');
-  assert.notEqual(a.load().pendingCompact.workerState, 'deferred', 'SessionEnd must release the deferred worker');
-  invoke('SessionEnd', { reason: 'other' });
   const end = Date.now() + 8000;
   while (a.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < end) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(a.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  assert.equal(a.load().pendingCompact.idleTrigger, 'claude_turn_done');
+  assert.equal(a.load().pendingCompact.ticket, waiter.ticket);
   const calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length, 2);
   assert.doesNotMatch(calls[0].argv.at(-1), /restore: true/);
   assert.match(calls[1].injected, /【用户硬约束与禁做项】\n 约束 🧪 /);
   assert.match(calls[1].injected, /【换窗提醒】本会话已累计压缩 3 次/);
   assert.equal(calls[1].repeated, undefined);
+  invoke('Stop');
+  invoke('SessionEnd', { reason: 'other' });
+  assert.equal(a.load().pendingCompact.ticket, waiter.ticket);
 
   const b = session(box);
   b.append({ type: 'user', message: { content: 'crossed late' } });
@@ -502,6 +507,33 @@ test('installed Claude hooks queue after the new prompt and claim an already flu
   }
   assert.equal(b.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
   assert.equal(fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').length, 4);
+
+  for (const reentry of ['no native tail', 'new native input']) await t.test(reentry, async () => {
+    const c = session(box);
+    const bounded = { ...box.env, COMPACT_SWITCH_CLI_MAX_POLLS: '25' };
+    c.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
+    invoke('UserPromptSubmit', { prompt: 'wait for my own turn' }, bounded, c);
+    c.append({ type: 'user', message: { content: 'wait for my own turn' } });
+    invoke('Stop', {}, bounded, c);
+    assert.equal(c.load().pendingCompact.workerState, 'launched');
+    if (reentry === 'no native tail') {
+      for (const event of ['Stop', 'SessionEnd']) runClaudeHook({
+        hook_event_name: event, session_id: c.id, cwd: box.cwd,
+        transcript_path: c.args.transcriptPath, reason: 'other',
+      }, bounded, { onWorker: () => assert.fail('The existing waiter owns the ticket') });
+    } else {
+      c.append({ type: 'user', message: { content: 'new input without a hook yet' } });
+      c.append({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+      c.append({ type: 'system', subtype: 'turn_duration' });
+    }
+    const deadline = Date.now() + 5000;
+    while (!c.load().pendingCompact.consumedAt && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(c.load().pendingCompact.idleTrigger, 'invalidated');
+    assert.equal(c.load().pendingCompact.reportStatus, reentry === 'no native tail' ? 'cli_poll_timeout' : null);
+    assert.equal(fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').length, 4);
+  });
 });
 
 test('Claude native compact timeout keeps the dispatched freeze without a boundary', async t => {
@@ -528,15 +560,29 @@ test('Claude native compact timeout keeps the dispatched freeze without a bounda
     env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1' } });
   await runtime.handleToolCall('compact_switch_status', { keep: 'new value' });
   assert.equal(a.load().pendingCompact.snapshot.keep, keep);
+  const cancelledAt = Date.parse(state.pendingCompact.consumedAt) + 1;
+  const marker = '[Request interrupted by user]';
+  const interrupted = (parentUuid, time) => a.append({ type: 'user', parentUuid, isMeta: true,
+    timestamp: new Date(time).toISOString(), message: { content: marker } });
+  const assertFenced = () => {
+    assert.equal(a.load().pendingCompact.ticket, ticket);
+    assert.equal(core.hasDispatchedCompact(a.load(), core.inspectHostTranscript(a.args), box.env), true);
+  };
   a.hook('UserPromptSubmit', { prompt: 'a different native turn' });
+  interrupted(undefined, cancelledAt);
+  assertFenced();
   const differentInput = randomUUID();
-  a.append({ type: 'user', uuid: differentInput, message: { content: 'a different native turn' } });
-  const interrupted = parentUuid => a.append({ type: 'user', parentUuid, isMeta: true,
-    message: { content: '[Request interrupted by user]' } });
-  interrupted(differentInput);
+  a.append({ type: 'user', uuid: differentInput, timestamp: new Date(cancelledAt + 50).toISOString(),
+    message: { content: 'a different native turn' } });
+  interrupted(differentInput, cancelledAt + 60);
+  interrupted(originalAssistant, cancelledAt + 70);
+  assertFenced();
+  a.hook('UserPromptSubmit', { prompt: marker });
+  a.append({ type: 'user', parentUuid: originalAssistant, timestamp: new Date(cancelledAt + 40).toISOString(),
+    message: { content: marker } });
   await runtime.handleToolCall('compact_switch_compact', { keep: 'next attempt' });
-  assert.equal(a.load().pendingCompact.ticket, ticket);
-  interrupted(originalAssistant);
+  assertFenced();
+  interrupted(originalAssistant, cancelledAt + 2);
   assert.equal(core.hasDispatchedCompact(a.load(), core.inspectHostTranscript(a.args), box.env), false);
   a.hook('UserPromptSubmit', { prompt: 'legal retry' });
   a.append({ type: 'user', message: { content: 'legal retry' } });

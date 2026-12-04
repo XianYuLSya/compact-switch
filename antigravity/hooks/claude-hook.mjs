@@ -73,15 +73,16 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       if (!observedAt) return;
       const ended = transcript.lastAssistant?.stepIndex > input.stepIndex || transcript.terminalStepIndex > input.stepIndex;
       if (!ended) {
-        // The host can flush the last assistant and duration after its only Stop.
-        if (!stopped || turn.stopObservation) return;
-        turn.stopObservation = { stepIndex: input.stepIndex, id: input.id, at: observedAt };
-        return {};
+        if (!stopped) return;
+        // A waiter can claim the slot now, with no authority to dispatch until the tail is visible.
+        turn.stopObservation ??= { stepIndex: input.stepIndex, id: input.id, at: observedAt,
+          observedThrough: transcript.lastStepIndex };
+      } else {
+        turn.inputStepIndex = input.stepIndex;
+        turn.stoppedAt ||= observedAt;
+        if (!stopped) turn.ended = true;
+        delete turn.stopObservation;
       }
-      turn.inputStepIndex = input.stepIndex;
-      turn.stoppedAt ||= observedAt;
-      if (!stopped) turn.ended = true;
-      delete turn.stopObservation;
       const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id }, env);
       if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused ||
         (!pending && !hard)) return {};

@@ -847,7 +847,7 @@ test('two compact misses wait for quiet and fresh reads before starting fallback
   assert.equal(f.job().reason, 'resumed_by_source_wake');
 });
 
-test('the installed HTTP adapter reconciles delayed compact and resume writes', { timeout: 25000 }, async t => {
+test('the installed HTTP adapter reconciles delayed compact and resume writes', { timeout: 35000 }, async t => {
   const json = (response, status, body) => response.writeHead(status, { 'content-type': 'application/json' })
     .end(JSON.stringify(body));
   const cases = [
@@ -860,6 +860,7 @@ test('the installed HTTP adapter reconciles delayed compact and resume writes', 
       res.write('{"code":"resource_exhausted"}', () => res.destroy());
     } },
     { name: 'socket timeout', kind: 'resume', fail: () => {} },
+    { name: 'compact socket timeout', kind: 'compact', fail: () => {} },
   ];
   for (const { name, kind, fail } of cases) await t.test(name, { timeout: 15000 }, async t => {
     const f = await fixture(t);
@@ -908,6 +909,11 @@ test('the installed HTTP adapter reconciles delayed compact and resume writes', 
     await sleep(kind === 'compact' ? 700 : 100);
     assert.equal(posts[kind], 1);
     assert.equal(modelStarts, 0);
+    if (kind === 'compact') {
+      assert.ok(f.job().frozenAtMs);
+      await f.runtime.handleToolCall('compact_switch_status', { keep: 'next session value' }, request(owned), ui);
+      assert.equal(f.job().state.keep, keep);
+    }
     lateDelivery();
     await until(() => f.job().phase === 'completed');
     assert.deepEqual(posts, { compact: 1, resume: 1 });
@@ -1731,48 +1737,50 @@ test('App final authorization refusal thaws an unsent compact attempt for the ne
   assert.deepEqual(snapshots[0].constraints, ['new rule']);
 });
 
-test('App verified HTTP permission refusal thaws and retries with the updated snapshot', async t => {
-  const f = await fixture(t);
-  const h = await fixtureHost(f);
-  const accepted = [];
-  let posted = 0;
-  f.seed(owned);
-  h.source.state.runState = running;
-  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
-    if (!items[0].text) {
-      posted++;
-      if (posted === 1) {
-        h.source.state.runState = running;
-        return h.reply(response, 403, { code: 'permission_denied' });
+for (const [status, code] of [[401, 'unauthenticated'], [403, 'permission_denied'], [429, 'resource_exhausted']]) {
+  test(`App verified HTTP ${status} ${code} thaws and retries with the updated snapshot`, async t => {
+    const f = await fixture(t);
+    const h = await fixtureHost(f);
+    const accepted = [];
+    let posted = 0;
+    f.seed(owned);
+    h.source.state.runState = running;
+    h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+      if (!items[0].text) {
+        posted++;
+        if (posted === 1) {
+          h.source.state.runState = running;
+          return h.reply(response, status, { code });
+        }
+        accepted.push(f.job().state);
+        f.user(owned, '/compact');
+        f.checkpoint(owned);
+      } else {
+        f.user(owned, items[0].text);
+        f.model(owned);
       }
-      accepted.push(f.job().state);
-      f.user(owned, '/compact');
-      f.checkpoint(owned);
-    } else {
-      f.user(owned, items[0].text);
-      f.model(owned);
-    }
-    h.reply(response, 200, {});
-  };
-  f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 5000 } });
-  assert.equal((await f.compact(owned, { keep: 'prior keep', constraints: ['prior rule'] })).content[0].text, queued);
-  f.model(owned);
-  h.source.state.runState = idle;
-  await until(() => posted === 1 && f.job().compactAttempt === null);
-  const ticket = f.job().ticket;
-  assert.deepEqual(accepted, []);
-  assert.equal(f.job().frozenAtMs, undefined);
-  await f.runtime.handleToolCall('compact_switch_status', { goal: 'updated goal', keep: 'updated keep',
-    constraints: ['updated rule'] }, request(owned), ui);
-  h.source.state.runState = idle;
-  await until(() => f.job().phase === 'completed');
-  assert.equal(f.job().ticket, ticket);
-  assert.equal(posted, 2);
-  assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].goal, 'updated goal');
-  assert.equal(accepted[0].keep, 'updated keep');
-  assert.deepEqual(accepted[0].constraints, ['updated rule']);
-});
+      h.reply(response, 200, {});
+    };
+    f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 5000 } });
+    assert.equal((await f.compact(owned, { keep: 'prior keep', constraints: ['prior rule'] })).content[0].text, queued);
+    f.model(owned);
+    h.source.state.runState = idle;
+    await until(() => posted === 1 && f.job().compactAttempt === null);
+    const ticket = f.job().ticket;
+    assert.deepEqual(accepted, []);
+    assert.equal(f.job().frozenAtMs, undefined);
+    await f.runtime.handleToolCall('compact_switch_status', { goal: 'updated goal', keep: 'updated keep',
+      constraints: ['updated rule'] }, request(owned), ui);
+    h.source.state.runState = idle;
+    await until(() => f.job().phase === 'completed');
+    assert.equal(f.job().ticket, ticket);
+    assert.equal(posted, 2);
+    assert.equal(accepted.length, 1);
+    assert.equal(accepted[0].goal, 'updated goal');
+    assert.equal(accepted[0].keep, 'updated keep');
+    assert.deepEqual(accepted[0].constraints, ['updated rule']);
+  });
+}
 
 test('RPC IDLE is insufficient while the latest native planner is still running', async t => {
   const f = await fixture(t);

@@ -2867,8 +2867,8 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
       const content = row.message?.content;
       const value = typeof content === 'string' ? content : Array.isArray(content)
         ? content.filter(block => block?.type === 'text').map(block => block.text).join('\n') : '';
-      if (/^\[Request interrupted by user(?: for tool use)?\]\s*$/.test(value)) {
-        const owner = row.parentUuid ? inputByRowId.get(row.parentUuid) : view.lastClaudeInput;
+      if (row.isMeta === true && /^\[Request interrupted by user(?: for tool use)?\]\s*$/.test(value)) {
+        const owner = row.parentUuid && inputByRowId.get(row.parentUuid);
         if (owner && (!view.lastStepCreatedAtMs || !owner.at || view.lastStepCreatedAtMs >= owner.at)) {
           view.lifecycleEvents.push({ kind: 'aborted', stepIndex, sourceInputStepIndex: owner.stepIndex,
             sourceInputId: owner.id, timestampMs: view.lastStepCreatedAtMs });
@@ -3522,7 +3522,8 @@ export function armPendingCompactTicket({
     reportDetail: null,
     snapshot: recoverySnapshot(state),
     ...(automatic && { automatic: true, automaticTurn, armedInputSignature: transcript?.claudeTurn?.promptSignature }),
-    ...(automatic && host === 'antigravity' && { automaticInputStepIndex: transcript?.lastExplicitInput?.stepIndex }),
+    ...(automatic && host === 'antigravity' && { automaticInputStepIndex: transcript?.lastExplicitInput?.stepIndex,
+      automaticInputTimestampMs: transcript?.lastExplicitInput?.timestampMs }),
     ...(host === 'claude' && { continuePrompt: cleanContinuePrompt(continuePrompt) }),
   };
   state.pendingCompact = pending;
@@ -3617,13 +3618,16 @@ export function hasDispatchedCompact(state, transcript, env, nowMs = Date.now())
   if (!pending?.ticket || !pending.consumedAt || !pending.idleTrigger || pending.idleTrigger === 'invalidated' ||
       /(?:spawn_failed|_error)$/.test(pending.reportStatus || '')) return false;
   if (transcript.confirmedCheckpoints?.some(record => record.stepIndex > (pending.armedAtCompactStepIndex ?? -1))) return false;
+  const followingInput = pending.host === 'claude' && transcript.lifecycleEvents?.find(event =>
+    event.kind === 'user' && event.stepIndex > pending.sourceInputStepIndex);
   const aborted = transcript.lifecycleEvents?.some(event => {
     if (event.kind !== 'aborted' || event.stepIndex <= pending.armedAtStepIndex) return false;
     if (pending.host === 'claude') {
       return Number.isSafeInteger(pending.sourceInputStepIndex) && event.sourceInputStepIndex === pending.sourceInputStepIndex &&
         (!pending.sourceInputId || event.sourceInputId === pending.sourceInputId) &&
         event.stepIndex > (pending.sourceTerminalStepIndex ?? -1) &&
-        (!event.timestampMs || event.timestampMs >= Date.parse(pending.consumedAt));
+        event.timestampMs > 0 && event.timestampMs >= Date.parse(pending.consumedAt) &&
+        (!followingInput || (followingInput.timestampMs > 0 && event.timestampMs <= followingInput.timestampMs));
     }
     return !event.toolStep && (pending.armedTurnId ? event.turnId === pending.armedTurnId : event.stepIndex === transcript.lastStepIndex);
   });
@@ -3634,13 +3638,25 @@ export function hasDispatchedCompact(state, transcript, env, nowMs = Date.now())
   return nowMs < ticketExpiry(pending, env) || !idle;
 }
 
+function invalidatesArmedTurn(event, pending, transcript) {
+  if (event.kind === 'aborted') {
+    if (pending.host !== 'antigravity') return true;
+    const inputTimestamp = pending.automaticInputTimestampMs ?? transcript.lastExplicitInput?.timestampMs;
+    return !event.toolStep && (!pending.automatic ||
+      ((!event.nativeTurnId || !pending.armedTurnId || event.nativeTurnId === pending.armedTurnId) &&
+        !(event.timestampMs && inputTimestamp && event.timestampMs < inputTimestamp)));
+  }
+  return pending.host !== 'claude' && (event.kind === 'user' || event.kind === 'started' ||
+    Boolean(pending.armedTurnId && event.turnId && event.turnId !== pending.armedTurnId));
+}
+
 export function reusableCompactTicket(state, transcript, env, nowMs = Date.now()) {
   const pending = state.pendingCompact;
   if (!pending?.ticket || (pending.reportStatus && !pending.consumedAt) || state.paused) return;
   if (transcript.hasCompletedCompaction && transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) ||
       (pending.armedTurnId && transcript.activeTurnId && transcript.activeTurnId !== pending.armedTurnId) ||
       transcript.lifecycleEvents?.some(event => event.stepIndex > pending.armedAtStepIndex &&
-        (event.kind === 'aborted' || (pending.host !== 'claude' && ['user', 'started'].includes(event.kind))))) return;
+        invalidatesArmedTurn(event, pending, transcript))) return;
   const active = pending.consumedAt ? hasDispatchedCompact(state, transcript, env, nowMs) :
     nowMs < ticketExpiry(pending, env) && !(pending.workerState === 'disabled' && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1');
   return active ? pending : undefined;
@@ -3735,21 +3751,13 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
   if (claude) {
     const turn = transcript.claudeTurn;
     if (turn && (turn.id !== pending.armedTurnId ||
+        (turn.stopObservation && transcript.lastClaudeInput?.stepIndex > turn.stopObservation.stepIndex) ||
         (transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1)))) {
       return invalidate('invalidated');
     }
   } else if (armedStep >= 0) {
-    const postArmEvents = events.filter((ev) => ev.stepIndex > armedStep);
-    const sourceInput = automaticAgy && transcript.lastExplicitInput;
-    const invalidated = transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) || postArmEvents.some(
-      (ev) =>
-        ev.kind === 'user' ||
-        (ev.kind === 'aborted' && (!sourceInput || (!ev.toolStep &&
-          (!ev.nativeTurnId || !sourceInput.turnId || ev.nativeTurnId === sourceInput.turnId) &&
-          !(ev.timestampMs && sourceInput.timestampMs && ev.timestampMs < sourceInput.timestampMs)))) ||
-        ev.kind === 'started' ||
-        Boolean(pending.armedTurnId && ev.turnId && ev.turnId !== pending.armedTurnId)
-    );
+    const invalidated = transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) ||
+      events.some(event => event.stepIndex > armedStep && invalidatesArmedTurn(event, pending, transcript));
     if (invalidated) {
       return invalidate('invalidated');
     }
@@ -3759,7 +3767,7 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
     let seenTurnPhase = false;
     let invalidated = false;
     for (const ev of postCreateEvents) {
-      if (ev.kind === 'aborted') {
+      if (ev.kind === 'aborted' && invalidatesArmedTurn(ev, pending, transcript)) {
         invalidated = true;
         break;
       }
@@ -3805,8 +3813,13 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
   const input = claude && bindClaudeTurnInput(turn, transcript);
   const afterInput = pending.automatic ? input?.stepIndex ?? -1 : Math.max(armedStep, input?.stepIndex ?? -1);
   if (claude && transcript.lastCancelledStepIndex > afterInput) return invalidate('invalidated');
+  const observedStop = turn?.stopObservation;
+  const lateStop = input && observedStop?.stepIndex === input.stepIndex && observedStop.id === input.id &&
+    transcript.lastAssistant?.stepIndex > observedStop.observedThrough &&
+    transcript.terminalStepIndex > transcript.lastAssistant.stepIndex;
+  const stoppedAt = turn?.stoppedAt || (lateStop ? observedStop.at : undefined);
   const claudeIdle = claude && transcript.validSession && turn?.id && turn.id === pending.armedTurnId &&
-    turn.stoppedAt && (pending.automatic || turn.stoppedAt >= pending.createdAtMs) && input &&
+    stoppedAt && (pending.automatic || stoppedAt >= pending.createdAtMs) && input &&
     ((transcript.terminalStepIndex > afterInput && (pending.automatic || transcript.terminalCreatedAtMs >= pending.createdAtMs)) ||
       (turn.ended && transcript.lastAssistant?.stepIndex > afterInput && (pending.automatic || transcript.lastAssistant.at >= pending.createdAtMs)));
   const plannerIdle = claude ? claudeIdle :
@@ -3845,6 +3858,9 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
   pending.snapshot = snapshot;
   if (plannerIdle) pending.sourceTerminalStepIndex = terminalStep;
   if (claude) {
+    turn.inputStepIndex = input.stepIndex;
+    turn.stoppedAt = stoppedAt;
+    delete turn.stopObservation;
     pending.sourceInputStepIndex = input.stepIndex;
     pending.sourceInputId = input.id;
     pending.sourceTerminalStepIndex = Math.max(terminalStep, transcript.lastAssistant?.stepIndex ?? -1);
@@ -4017,8 +4033,11 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   const newCompactStep = compactStep > Math.max(state.lastInjectedCompactStep ?? -1, pendingBaseline ?? -1);
   const modelStep = transcript.lastModelStepIndex;
   const canRecover = !transcript.compactionRunning && !slashInput;
-  const awaitingNativeRecovery = native?.endpoint === 'antigravity-cli' && dispatchedRecoveryTicket(state, 'antigravity');
-  const cliCheckpoint = dispatchedRecoveryCheckpoint(awaitingNativeRecovery, transcript);
+  const dispatchedCli = native?.endpoint === 'antigravity-cli' && dispatchedRecoveryTicket(state, 'antigravity');
+  const cliCheckpoint = dispatchedRecoveryCheckpoint(dispatchedCli, transcript);
+  const awaitingNativeRecovery = dispatchedCli &&
+    (cliCheckpoint || belongsToDispatchedRecovery(dispatchedCli, transcript, transcript.lastStepIndex + 1))
+    ? dispatchedCli : undefined;
   const cliSummary = awaitingNativeRecovery && !cliCheckpoint &&
     transcript.steps.findLast(step => step.recoverySummarySig &&
       belongsToDispatchedRecovery(awaitingNativeRecovery, transcript, step.stepIndex));
@@ -4108,7 +4127,8 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   const actualCompaction = compactionReason && compactionReason !== 'explicit-inject-armed';
   const confirmed = recordConfirmedCompactions(state, native?.transcript.confirmedCheckpoints);
   if (confirmed) dirty = true;
-  if (confirmingCliSummary && !transcript.compactionRunning) {
+  const confirmedCliSummary = confirmingCliSummary && !transcript.compactionRunning;
+  if (confirmedCliSummary) {
     claimDispatchedRecovery(state, 'antigravity', transcript, cliCheckpoint);
     state.lastInjectedCompactStep = Math.max(state.lastInjectedCompactStep ?? -1, cliCheckpoint.stepIndex);
     dirty = true;
@@ -4116,9 +4136,8 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   const recoveredCheckpoint = !transcript.compactionRunning && confirmed &&
     (confirmed.stepIndex >= modelStep || state.lastStepIndex >= 0 && confirmed.stepIndex > state.lastStepIndex) &&
     (confirmed.stepIndex === compactStep || actualCompaction) &&
-    (actualCompaction || confirmingCliSummary && cliCheckpoint.id === confirmed.id ||
-      (state.lastInjectedCompactStep === compactStep && state.lastInjectedReason === 'hook-compaction-summary'));
-  const reminder = claimCompactionReminder(state, recoveredCheckpoint ? confirmed : undefined);
+    (actualCompaction || (state.lastInjectedCompactStep === compactStep && state.lastInjectedReason === 'hook-compaction-summary'));
+  let reminder = claimCompactionReminder(state, confirmedCliSummary ? cliCheckpoint : recoveredCheckpoint ? confirmed : undefined);
   const appJob = isAppConversationId(conversationId) ? readAppCompactJob({ conversationId, env }) : undefined;
   let resident;
   if (compactionReason) {
@@ -4210,6 +4229,7 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     }
   } catch (error) {
     if (!isReadOnlyStateError(error)) throw error;
+    if (confirmedCliSummary) reminder = '';
     if (checkWarning && !checked) updateWarning(state);
   }
   if (hard && onHardWater) {

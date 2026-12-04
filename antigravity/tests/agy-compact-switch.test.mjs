@@ -676,22 +676,31 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   const initial = loadSessionState(id, env).pendingCompact;
   assert.equal(initial.snapshot.keep, '');
   const runtime = createMcpRuntime(core, { env: { ...env, ANTIGRAVITY_CONVERSATION_ID: id }, cwd: home });
-  await runtime.handleToolCall('compact_switch_status', { goal: 'original goal', keep: 'updated before send', constraints: ['hold this'] });
+  append({ step_index: 4, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'FAILED', turn_id: 'turn-a' });
+  const reused = await runtime.handleToolCall('compact_switch_compact', {
+    goal: 'original goal', keep: 'updated by compact', constraints: ['hold this'],
+  });
+  assert.equal(reused.structuredContent.ticket, initial.ticket);
+  assert.equal(loadSessionState(id, env).pendingCompact.snapshot.keep, 'updated by compact');
+  await runtime.handleToolCall('compact_switch_status', { keep: 'updated before send' });
   assert.equal(loadSessionState(id, env).pendingCompact.ticket, initial.ticket);
-  assert.equal(loadSessionState(id, env).pendingCompact.snapshot.keep, 'updated before send');
+  const updated = loadSessionState(id, env).pendingCompact.snapshot;
+  assert.equal(updated.keep, 'updated before send');
+  assert.equal(updated.goal, 'original goal');
+  assert.deepEqual(updated.constraints, ['hold this']);
   assert.equal(fs.existsSync(calls), false);
-  append({ step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'earlier' });
+  append({ step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'earlier' });
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(fs.existsSync(calls), false);
   assert.equal(loadSessionState(id, env).pendingCompact.consumedAt, null);
-  append({ step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: earlierTime + 20 });
+  append({ step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: earlierTime + 20 });
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(fs.existsSync(calls), false);
   assert.equal(loadSessionState(id, env).pendingCompact.consumedAt, null);
-  append({ step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: Date.now() });
+  append({ step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: Date.now() });
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(fs.existsSync(calls), false);
-  append({ step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
+  append({ step_index: 8, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
   const deadline = Date.now() + 10000;
   while (loadSessionState(id, env).pendingCompact?.reportStatus !== 'cli_agy_sent' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -706,7 +715,7 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   assert.deepEqual(call.slice(0, 3), ['--conversation', id, '-p']);
   assert.equal(duplicates.length, 0);
   await runtime.handleToolCall('compact_switch_status', { goal: 'next goal', keep: 'next keep', constraints: ['next rule'] });
-  append({ step_index: 8, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
+  append({ step_index: 9, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
   const restored = (await hook(payload)).injectSteps[0].systemMessage.systemMessage;
   for (const value of ['original goal', 'updated before send', 'hold this']) assert.ok(restored.includes(value));
   assert.doesNotMatch(restored, /next goal|next keep|next rule/);
@@ -718,13 +727,14 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
 test('CLI dispatched recovery uses frozen content for the first summary and only reminds at checkpoint', async t => {
   const home = testDirectory(t, 'cs-cli-provisional-');
   const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
-  for (const via of ['payload', 'transcript']) {
-    const id = `summary-${via}`;
+  for (const via of ['payload', 'transcript', 'independent manual checkpoint', 'late checkpoint ordinal',
+    'checkpoint followed by SYSTEM summary']) await t.test(via, async () => {
+    const id = `summary-${via.toLowerCase().replaceAll(' ', '-')}`;
     const trace = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
     fs.mkdirSync(path.dirname(trace), { recursive: true });
     let index = 0;
     const append = row => fs.appendFileSync(trace, `${JSON.stringify({ step_index: index++, status: 'DONE', ...row })}\n`);
-    const checkpoint = () => append({ type: 'CHECKPOINT', source: 'SYSTEM' });
+    const checkpoint = fields => append({ type: 'CHECKPOINT', source: 'SYSTEM', ...fields });
     const payload = { conversation_id: id, transcript_path: trace, cwd: home, hookEventName: 'PreInvocation' };
     const hook = extra => evaluateHookPayload({ ...payload, ...extra }, env).injectSteps?.[0]?.systemMessage.systemMessage;
     const runtime = createMcpRuntime(core, { env: { ...env, ANTIGRAVITY_CONVERSATION_ID: id }, cwd: home });
@@ -745,18 +755,49 @@ test('CLI dispatched recovery uses frozen content for the first summary and only
     const summary = '<CONTEXT_SUMMARY>original summary</CONTEXT_SUMMARY>';
     assert.equal(hook({ lastUserInput: `<USER_REQUEST>${summary}</USER_REQUEST>` }), undefined);
     assert.equal(hook({ contextSummary: `Quote: ${summary}` }), undefined);
-    if (via === 'transcript') append({ type: 'USER_INPUT', source: 'SYSTEM', content: summary });
-    const output = hook(via === 'payload' ? { contextSummary: summary } : {});
-    assert.match(output, /BEFORE goal[\s\S]*BEFORE rule[\s\S]*BEFORE keep/);
-    assert.doesNotMatch(output, /NEXT|换窗提醒/);
-    assert.equal(hook({ contextSummary: '<CONTEXT_SUMMARY>duplicate signal</CONTEXT_SUMMARY>' }), undefined);
-    checkpoint();
-    assert.match(hook(), /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+    const appendSummary = () => append({ type: 'USER_INPUT', source: 'SYSTEM', content: summary });
+    if (via === 'independent manual checkpoint') {
+      append({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'independent work', turn_id: 'independent' });
+      append({ type: 'PLANNER_RESPONSE', source: 'MODEL', turn_id: 'independent' });
+      append({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '/compact', turn_id: 'manual' });
+      checkpoint({ turn_id: 'manual' });
+      const output = hook();
+      assert.match(output, /NEXT goal[\s\S]*NEXT rule[\s\S]*NEXT keep/);
+      assert.doesNotMatch(output, /BEFORE/);
+      assert.equal(output.match(/【换窗提醒】本会话已累计压缩 3 次/g)?.length, 1);
+    } else {
+      if (via === 'transcript') appendSummary();
+      const output = hook(via === 'transcript' ? {} : { contextSummary: summary });
+      assert.match(output, /BEFORE goal[\s\S]*BEFORE rule[\s\S]*BEFORE keep/);
+      assert.doesNotMatch(output, /NEXT|换窗提醒/);
+      assert.equal(hook({ contextSummary: '<CONTEXT_SUMMARY>duplicate signal</CONTEXT_SUMMARY>' }), undefined);
+      if (via === 'late checkpoint ordinal') {
+        const missedIndex = index++;
+        append({ type: 'PLANNER_RESPONSE', source: 'MODEL', turn_id: 'work' });
+        assert.equal(hook(), undefined);
+        checkpoint({ step_index: missedIndex });
+        const invoke = () => new Promise((resolve, reject) => {
+          const child = execFile(process.execPath, [path.join(ROOT, 'hooks', 'hook-runner.mjs'), '--event', 'PreInvocation'],
+            { env, cwd: home, timeout: 5000, windowsHide: true }, (error, stdout) => {
+              if (error) reject(error);
+              else resolve(JSON.parse(stdout).injectSteps?.[0]?.systemMessage.systemMessage);
+            });
+          child.stdin.end(JSON.stringify(payload));
+        });
+        const recovery = (await Promise.all([invoke(), invoke()])).filter(Boolean);
+        assert.equal(recovery.length, 1);
+        assert.match(recovery[0], /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+      } else {
+        checkpoint();
+        if (via === 'checkpoint followed by SYSTEM summary') appendSummary();
+        assert.match(hook(), /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+      }
+    }
     assert.equal(hook(), undefined);
     const later = (await status({ restore: true })).content[0].text;
     assert.match(later, /NEXT goal[\s\S]*NEXT rule[\s\S]*NEXT keep/);
     assert.equal(loadSessionState(id, env).confirmedCompactionCount, 3);
-  }
+  });
 });
 
 test('low hard water never admits work during a running checkpoint or from another turn’s readings', t => {

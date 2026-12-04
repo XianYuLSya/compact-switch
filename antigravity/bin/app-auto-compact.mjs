@@ -393,7 +393,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       job = selected.job;
     }
     const previous = job[kind] ?? (kind === 'sourceWakeAttempt' ? core.appHistoricalSourceWake(job) : undefined);
-    const count = (previous?.count ?? 0) + 1;
+    const lastAttempt = previous ?? (kind === 'compactAttempt' ? job.lastCompactRateLimit : undefined);
+    const count = (lastAttempt?.count ?? 0) + 1;
     const watermark = fresh.transcript.lastStepIndex;
     const sentAtMs = nowMs();
     const attemptNo = kind === 'compactAttempt' ? undefined : count;
@@ -408,6 +409,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     let outcome;
     let reason;
     let blockedBeforeDispatch = false;
+    let compactRateLimited = false;
     try {
       const authorizedKey = { ...key, authorizeWrite: () => canWrite(key, signature) };
       const result = kind === 'compactAttempt'
@@ -427,16 +429,20 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       outcome = delivery.outcome;
       if (unauthorized(err)) reason = 'permission_denied';
       if (err.statusCode === 404) reason = 'waiting_for_host';
-      if (kind === 'compactAttempt' && err.statusCode === 403 &&
-          outcome === 'rejected' && delivery.reason === 'permission_denied') {
+      if (kind === 'compactAttempt' && outcome === 'rejected' &&
+          ['permission_denied', 'rate_limited'].includes(delivery.reason)) {
         blockedBeforeDispatch = true;
+        reason = delivery.reason;
+        compactRateLimited = reason === 'rate_limited';
       }
     }
+    const previousMayHaveDispatched = kind === 'compactAttempt' && core.appCompactMayHaveDispatched(previous);
     const delay = wait(key, reason ?? (kind === 'compactAttempt' ? 'waiting_for_checkpoint' : 'waiting_for_resume_input'), {
       abnormal: Boolean(reason),
       fields: blockedBeforeDispatch ? {
-        [kind]: previous ?? null,
-        ...(kind === 'compactAttempt' && !core.appCompactMayHaveDispatched(previous) &&
+        [kind]: compactRateLimited && !previousMayHaveDispatched ? null : previous ?? null,
+        ...(compactRateLimited && !previousMayHaveDispatched && { lastCompactRateLimit: { ...record, outcome } }),
+        ...(kind === 'compactAttempt' && !previousMayHaveDispatched &&
           !job.createIntent && !job.resumeAttempt && !job.sourceWakeAttempt && { frozenAtMs: undefined }),
       } : { [kind]: { ...journal, outcome, attempts: [...journal.attempts.slice(0, -1), { ...record, outcome }] } },
       pollMs: kind !== 'compactAttempt' && outcome === 'submitted' ? timing.resumeCheckMs : timing.pollMs,
@@ -601,7 +607,8 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       job = r.job;
     }
     if (job.phase === 'compact') {
-      const attempt = job.compactAttempt;
+      // Rate limits count toward the existing fallback budget without fencing the snapshot.
+      const attempt = job.compactAttempt ?? job.lastCompactRateLimit;
       if (observed.checkpoint) {
         if (advance(key, 'resume', { checkpointStepIndex: observed.checkpoint.stepIndex }).status === 'ok') return 0;
         return;
@@ -609,7 +616,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
       if (!attempt) return send(key, job, 'compactAttempt', signature);
       const rejected = ['not_sent', 'rejected'].includes(attempt.outcome) &&
         !transcript.explicitInputs.some(input => input.stepIndex > attempt.watermark && input.text === '/compact');
-      if (!rejected || core.appCompactMayHaveDispatched(attempt)) {
+      if (!rejected || core.appCompactMayHaveDispatched(job.compactAttempt)) {
         quietStatus(key, job, signature);
         return wait(key, 'waiting_for_checkpoint');
       }
