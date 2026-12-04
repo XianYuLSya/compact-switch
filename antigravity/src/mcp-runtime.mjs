@@ -497,6 +497,7 @@ export function createMcpRuntime(core, {
       let saved = false;
       const job = core.issueAppCompactJob({
         conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
+        workspaceRoot: automatic ? automatic.workspaceRoot : transcript.cwd || cwd,
         allowEmptyKeep: Boolean(automatic), automaticTurn: automatic?.turn,
         beforeIssue: () => {
           saveSessionState(conversationId, state, env, 'antigravity', nowMs);
@@ -598,7 +599,7 @@ export function createMcpRuntime(core, {
       const convId = resolveClaudeCallerSession({ cwd, env });
       if (!convId) return { host: 'claude' };
       const transcript = inspectHostTranscript({ host: 'claude', conversationId: convId, cwd, env });
-      return { host: 'claude', convId, transcript, hasRealSessionId: true };
+      return { host: 'claude', convId, transcript, workspaceRoot: transcript.cwd || cwd, hasRealSessionId: true };
     }
     const host = !managed && defaultHost !== 'claude' && fromMeta ? 'antigravity' : defaultHost;
     const turn = managed ? resolveFutureAideTurnSession(env, host) : {};
@@ -610,16 +611,16 @@ export function createMcpRuntime(core, {
     const transcript = inspectHostTranscript({ host, conversationId: requestedId, cwd: turn.workspace || cwd, env });
     const convId = requestedId || (!managed && transcript.threadId) || fallback;
     if (!convId) throw new Error('缺少受管子代理的 ID 和轮次目录，无法隔离会话状态。');
-    return { host, convId, transcript, hasRealSessionId: convId !== fallback };
+    return { host, convId, transcript, workspaceRoot: turn.workspace || transcript.cwd || cwd, hasRealSessionId: convId !== fallback };
   }
 
-  function writeManagedRequest(host, convId, pending, args, state, keepChars) {
+  function writeManagedRequest(host, convId, pending, args, state, keepChars, workspaceRoot) {
     const directory = env.FUTUREAIDE_TURN_DIR?.trim();
     if (!directory) return false;
     try {
       const board = resolveSessionBoard(state, env);
       const constraints = state.constraints?.length ? state.constraints : undefined;
-      const workspace = buildWorkspaceRecovery(state, env, { fallbackToEntry: false });
+      const workspace = buildWorkspaceRecovery(state, env, { fallbackToEntry: false, workspaceRoot });
       const roleCard = [
         ...(constraints ? [`${core.CONSTRAINTS_MARK}\n${constraints.join('\n')}`] : []),
         ...workspace.blocks,
@@ -793,7 +794,7 @@ export function createMcpRuntime(core, {
         if (result.reason) result.reason = core.appCompactUnappliedReason(result.reason, result.landed);
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       }
-      const { host, convId } = resolveSessionContext(msg, args.conversationId);
+      const { host, convId, workspaceRoot } = resolveSessionContext(msg, args.conversationId);
       if (!convId) throw new Error('Claude Code did not provide a session ID.');
       const { snapshot: _snapshot, ...result } = consumePendingCompactTicket({
         host,
@@ -803,7 +804,7 @@ export function createMcpRuntime(core, {
         force: Boolean(args.force),
         reportStatus: typeof args.reportStatus === 'string' ? args.reportStatus : undefined,
         detail: typeof args.detail === 'string' ? args.detail : undefined,
-        cwd,
+        cwd, workspaceRoot,
         env,
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
@@ -820,7 +821,7 @@ export function createMcpRuntime(core, {
     if (appHost && name === 'compact_switch_compact' && mode === 'compact') {
       return requestAppCompact(nativeId, args);
     }
-    const { host, convId, transcript, hasRealSessionId } = resolveSessionContext(msg);
+    const { host, convId, transcript, workspaceRoot, hasRealSessionId } = resolveSessionContext(msg);
     if (!convId) {
       if (name === 'compact_switch_compact') return { content: [{ type: 'text', text: unavailable }] };
       throw new Error('Claude Code did not provide a session ID.');
@@ -843,7 +844,7 @@ export function createMcpRuntime(core, {
       const { state, reminder, snapshot } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
       const resident = buildResidentPayload(core.applyRecoverySnapshot(state, snapshot), env, {
         restore: args.restore === true,
-        transcript,
+        transcript, workspaceRoot,
       });
       const missed = host === 'antigravity' && !singleTurnCli && core.isAppConversationId(convId)
         ? core.claimAppCompactMiss({ conversationId: convId, env })
@@ -927,13 +928,13 @@ export function createMcpRuntime(core, {
     if (prepared.routeApp) return requestAppCompact(convId, args, undefined, true);
     const { state, pending, reused } = prepared;
     const keepChars = [...(pending?.snapshot?.keep ?? state.keep ?? '')].length;
-    const resident = buildResidentPayload(state, env, { transcript });
+    const resident = buildResidentPayload(state, env, { transcript, workspaceRoot });
     const result = {
       mode,
       host,
       conversationId: convId,
       slashCommand: pending?.slashCommand || slashCommand,
-      handoverPrompt: buildHandoverPrompt({ conversationId: convId, state, env }),
+      handoverPrompt: buildHandoverPrompt({ conversationId: convId, state, env, workspaceRoot }),
       keepChars,
       residentChars: resident.totalChars,
       contextTokens: transcript.latestContextTokens,
@@ -963,6 +964,7 @@ export function createMcpRuntime(core, {
             conversationId: convId,
             state,
             transcript,
+            workspaceRoot,
             title: args.title,
             model: args.model,
             cleanupOld: handoverCleanup.cleanupOld,
@@ -983,7 +985,7 @@ export function createMcpRuntime(core, {
     if (mode === 'compact') {
       result.cliDaemonSpawned = false;
       if (managed) {
-        result.managedRequestWritten = writeManagedRequest(host, convId, pending, args, state, keepChars);
+        result.managedRequestWritten = writeManagedRequest(host, convId, pending, args, state, keepChars, workspaceRoot);
         return reply(result.managedRequestWritten ? queued : unavailable);
       }
       if (singleTurnCli || !hasRealSessionId) return reply(unavailable);

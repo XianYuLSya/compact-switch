@@ -292,7 +292,27 @@ export function safeReadTextFile(filePath, rootPath, { versioned = false } = {})
     return { ok: true, text: raw.toString('utf8').replace(/^\uFEFF/, ''), size: st.size,
       ...(versioned && { version: crypto.createHash('sha256').update(raw).digest('hex').slice(0, 8) }) };
   } catch (err) {
-    if (err && err.code === 'ENOENT') return { ok: false, error: '文件不存在' };
+    if (err?.code === 'ENOENT') {
+      // realpath of a missing leaf cannot distinguish a missing file from an escaped parent.
+      if (rootPath) {
+        let current = rootPath;
+        try {
+          if (!fs.lstatSync(rootPath, { throwIfNoEntry: false })) return { ok: false, error: '文件不存在' };
+          const root = fs.realpathSync(rootPath);
+          for (const segment of path.relative(rootPath, filePath).split(path.sep)) {
+            current = path.join(current, segment);
+            const entry = fs.lstatSync(current, { throwIfNoEntry: false });
+            if (!entry) break;
+            if (!entry.isSymbolicLink()) continue;
+            const relative = path.relative(root, fs.realpathSync(current));
+            if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+              return { ok: false, error: '配置路径越出角色根目录' };
+            }
+          }
+        } catch { return { ok: false, error: '无法校验角色目录路径' }; }
+      }
+      return { ok: false, error: '文件不存在' };
+    }
     if (err && err.code === 'EISDIR') return { ok: false, error: '路径是目录而非文件' };
     if (err && (err.code === 'EACCES' || err.code === 'EPERM')) return { ok: false, error: '无读取权限' };
     return { ok: false, error: err?.message || '读取失败' };
@@ -757,12 +777,17 @@ function recoverySnapshot(state) {
   return Object.fromEntries(APP_RECOVERY_FIELDS.filter(key => state[key] !== undefined).map(key => [key, state[key]]));
 }
 
+function appHandoverWorkspace(state, env, workspaceRoot) {
+  const workspace = buildWorkspaceRecovery(state, env, { workspaceRoot });
+  if (workspace.hasStage || workspace.parts.some(part => part.label === '项目活图' && part.ok)) {
+    return workspace.blocks.join('\n\n');
+  }
+}
+
 function withRefreshedAppSnapshot(job, state, env) {
   const snapshot = { ...recoverySnapshot(state), continuePrompt: job.state.continuePrompt };
-  const workspace = resolveSessionRole(snapshot, env) && resolveSessionBoard(snapshot, env)
-    ? buildWorkspaceRecovery(snapshot, env) : undefined;
   return { ...job, state: snapshot, handoverGoal: state.goal || '',
-    handoverWorkspace: workspace?.hasStage ? workspace.blocks.join('\n\n') : undefined };
+    handoverWorkspace: appHandoverWorkspace(snapshot, env, job.workspaceRoot) };
 }
 
 export function appSnapshotFrozen(job) {
@@ -928,13 +953,14 @@ function priorAppTargetUnresolved(job) {
   return false;
 }
 
-export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, receiptRequired = false,
+export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, workspaceRoot, receiptRequired = false,
   beforeIssue, allowEmptyKeep = false, automaticTurn, env = process.env, nowMs = Date.now(), timing = {} }) {
   if (typeof state?.keep !== 'string' || (!allowEmptyKeep && !state.keep.trim())) throw new TypeError('App compact job requires keep');
   const paths = appJobPaths(conversationId, env);
   const job = {
     version: 1,
     routingPolicy: 3,
+    ...(workspaceRoot && { workspaceRoot }),
     ...(receiptRequired ? { receiptRequired: true } : {}),
     conversationId,
     ticket: crypto.randomBytes(16).toString('hex'),
@@ -979,11 +1005,7 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
       job.executionConversationId = conversationId;
       job.routingDependencies = dependencies;
     }
-    if (resolveSessionRole(job.state, env) && resolveSessionBoard(job.state, env)) {
-      const workspace = buildWorkspaceRecovery(job.state, env);
-      // Freeze the first message's recovery blocks for retries and transcript attribution.
-      if (workspace.hasStage) job.handoverWorkspace = workspace.blocks.join('\n\n');
-    }
+    job.handoverWorkspace = appHandoverWorkspace(job.state, env, workspaceRoot);
     beforeIssue?.(job);
     writeJsonAtomically(paths.job(job.ticket), job);
     // The pointer is the commit record. Watch its publication as well as job files.
@@ -1247,7 +1269,7 @@ export function updateAppCompactJob({ conversationId, ticket, owner, update, env
     const next = { ...job, ...patch, updatedAtMs: nowMs };
     for (const key of ['version', 'conversationId', 'ticket', 'opRef', 'createdAtMs', 'armedAtStepIndex', 'state',
       'owner', 'claimedAtMs', 'newConversationId', 'executionConversationId', 'routingPolicy', 'handoverGoal', 'handoverWorkspace',
-      'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution',
+      'workspaceRoot', 'receiptRequired', 'receiptConfirmedAtMs', 'deliveryIssued', 'inheritedSourceExecution',
       'routingDependencies', 'verifiedLegacyTargetId']) {
       next[key] = job[key];
     }
@@ -3307,28 +3329,175 @@ function readResolvedRoleRecoveryFiles(role, resolved, fallbackToEntry = true) {
   const roleLabel = `角色卡 ${role}`;
   if (!configured) return [{ label: roleLabel, ok: false, error: note || '未配置角色目录' }];
 
-  const roleCard = [roleLabel, rolePath, roleError];
-  const entry = ['入口', entryPath, entryError];
-  const separateEntry = entryPath && path.basename(entryPath).toLowerCase() !== 'skill.md' &&
-    (!rolePath || path.relative(entryPath, rolePath) !== '');
-  const files = separateEntry ? [entry, roleCard] : [roleCard];
-  if (!separateEntry && fallbackToEntry) files.push(entry);
+  const read = (label, file, error) => error ? { label, ok: false, error } :
+    file && { label, path: file, ...safeReadTextFile(file, skillRoot, { versioned: true }) };
+  const card = read(roleLabel, rolePath, roleError);
+  const indexPath = path.join(skillRoot, 'SKILL.md');
+  if (entryError) return [read('入口', entryPath, entryError), card].filter(Boolean);
+  if (entryPath && path.relative(indexPath, entryPath) && (!rolePath || path.relative(rolePath, entryPath))) {
+    const entry = read('入口', entryPath);
+    if (entry.error !== '文件不存在') return [entry, card].filter(Boolean);
+    const index = read('入口', indexPath);
+    if (!index.ok) return [index.error === '文件不存在' ? entry : index, card].filter(Boolean);
+    return [card, !card?.ok && fallbackToEntry && index].filter(Boolean);
+  }
+  return [card, !card?.ok && fallbackToEntry && read('入口', entryPath)].filter(Boolean);
+}
 
-  const reads = [];
-  for (const [label, file, error] of files) {
-    if (error) {
-      reads.push({ label, ok: false, error });
-    } else if (file) {
-      const read = safeReadTextFile(file, skillRoot, { versioned: true });
-      reads.push({ label, path: file, ...read });
-      if (!separateEntry && read.ok) break;
+function projectRootForBoard(board) {
+  const directory = path.dirname(path.resolve(board));
+  for (let current = directory; ; current = path.dirname(current)) {
+    if (path.basename(current) === 'docs') return path.dirname(current);
+    if (current === path.dirname(current)) return directory;
+  }
+}
+
+function mapText(value) {
+  return typeof value === 'string' ? value
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\|(?<![\p{L}\p{N}_:/])\/(?!\/))[^ \t\r\n，；。)\]）]+/gu, '〔路径〕')
+    .replace(/\b(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/gi, '〔标识〕')
+    .replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim() : '';
+}
+
+const mapNodeCategories = new Map([
+  ['indigo', [0, '定案']], ['violet', [0, '定案']], ['rose', [0, '硬约束']],
+  ['amber', [1, '卡点']], ['blue', [2, '在途']], ['emerald', [4, '已验']],
+]);
+
+function projectMapOutline({ canvas, nodes, name }) {
+  const title = mapText(canvas.title) || name;
+  const summary = mapText(canvas.summary);
+  const groups = new Map(nodes.filter(node => node.kind === 'group' && node.id)
+    .map(node => [node.id, mapText(node.title)]));
+  const rows = nodes.map(node => {
+    const [priority, label] = mapNodeCategories.get(node.color) ?? [3, node.kind === 'group' ? '分组' : '待办'];
+    const group = groups.get(node.group);
+    const text = [mapText(node.title), mapText(node.summary), mapText(node.badge)].filter(Boolean).join(' · ');
+    return { priority, text: label + '｜' + (group ? group + ' / ' : '') + text };
+  }).sort((a, b) => a.priority - b.priority);
+  const heading = [title, summary].filter(Boolean).join(' — ');
+  const all = [heading, ...rows.map(row => row.text)];
+  if (all.length <= 24 && all.reduce((size, line) => size + line.length + 1, -1) <= 1200) {
+    return { text: all.join('\n'), complete: true };
+  }
+
+  let verified = rows.filter(row => row.priority === 4).length;
+  const folded = () => '已验｜另有 ' + verified + ' 项';
+  const lines = [];
+  let available = 1200;
+  for (const [i, line] of all.entries()) {
+    const isVerified = i > 0 && rows[i - 1].priority === 4;
+    if (isVerified) verified--;
+    const reserve = verified > 0 ? folded().length + 1 : 0;
+    const room = available - reserve;
+    if (lines.length >= (reserve ? 23 : 24) || room < 2 || (isVerified && line.length > room)) {
+      if (isVerified) verified++;
+      break;
+    }
+    const part = line.length <= room ? line : line.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
+    lines.push(part);
+    available -= part.length + 1;
+    if (part !== line) break;
+  }
+  if (verified) lines.push(folded());
+  return { text: lines.join('\n'), complete: false };
+}
+
+function selectProjectMap(maps, board) {
+  if (!maps.length) return;
+  const byRecency = (a, b) => Math.trunc(b.mtimeMs) - Math.trunc(a.mtimeMs) ||
+    (a.shortPath < b.shortPath ? -1 : a.shortPath > b.shortPath ? 1 : 0);
+  const first = board.trimStart().split(/\r?\n/, 1)[0];
+  const gate = /(?:^|[^a-z0-9_])(grill|plan|doing|end)(?![a-z0-9_])/iu.exec(first)?.[1]?.toLowerCase();
+  const names = new Map();
+  for (const map of maps) {
+    for (const name of new Set([map.name, mapText(map.canvas.title)].filter(Boolean))) {
+      names.set(name, (names.get(name) || 0) + 1);
     }
   }
-  return reads;
+  const pointer = (name, text = board) => {
+    if (!name) return false;
+    const continuesName = /[\p{L}\p{N}_./·-]/u;
+    for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+      if ((!continuesName.test(text.charAt(at - 1)) || text.endsWith('.map/maps/', at)) &&
+          !continuesName.test(text.charAt(at + name.length))) return true;
+    }
+    return false;
+  };
+  const rank = map => {
+    const stem = map.shortPath.slice(0, -5);
+    if (pointer(map.shortPath) || map.folder && pointer(stem)) return 5;
+    if ([map.name, mapText(map.canvas.title)].some(name => names.get(name) === 1 &&
+        (pointer(name + '.json') || pointer(name, name === gate ? board.trimStart().slice(first.length) : board)))) return 4;
+    if (!gate) return 0;
+    const exact = map.name === gate || map.name.startsWith(gate + '·');
+    const inStage = map.folder && first.includes(map.folder);
+    if (exact && inStage) return 3;
+    if (exact && map.folder) return 2;
+    if (exact || new RegExp('(?:^|[^a-z0-9_])' + gate + '(?![a-z0-9_])', 'i').test(map.name)) return inStage ? 2 : 1;
+    return 0;
+  };
+  const ranked = maps.map(map => ({ map, rank: rank(map) }));
+  const highest = Math.max(...ranked.map(row => row.rank));
+  if (highest) return ranked.filter(row => row.rank === highest).map(row => row.map).sort(byRecency)[0];
+  const specific = maps.filter(map => map.name !== '总览');
+  return specific.length === 1 ? specific[0] : maps.sort(byRecency)[0];
+}
+
+function readProjectMap(projectRoot, board) {
+  if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot)) return;
+  try {
+    const maps = path.join(projectRoot, '.map', 'maps');
+    if (!fs.lstatSync(maps, { throwIfNoEntry: false })?.isDirectory()) return;
+    const directory = fs.realpathSync(maps);
+    if (path.relative(path.join(fs.realpathSync(projectRoot), '.map', 'maps'), directory)) return;
+    const candidates = [];
+    let scanned = 0;
+    function scan(folder) {
+      const entries = fs.readdirSync(path.join(directory, folder), { withFileTypes: true });
+      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      for (const entry of entries) {
+        if (scanned >= 32) break;
+        const { name } = entry;
+        if (name.startsWith('.') || entry.isSymbolicLink() || mapText(name) !== name) continue;
+        if (!folder && entry.isDirectory()) {
+          try { scan(name); } catch { /* Unreadable folder. */ }
+          continue;
+        }
+        if (!entry.isFile() || !name.endsWith('.json')) continue;
+        scanned++;
+        const shortPath = folder ? folder + '/' + name : name;
+        const file = path.join(directory, shortPath);
+        let fd;
+        try {
+          // Check the opened file's identity before reading through a possibly renamed directory.
+          const expected = fs.lstatSync(file);
+          if (!expected.isFile() || expected.size > 256 * 1024 || path.relative(file, fs.realpathSync(file))) continue;
+          fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+          const stat = fs.fstatSync(fd);
+          if (!stat.isFile() || stat.dev !== expected.dev || stat.ino !== expected.ino || stat.size > 256 * 1024) continue;
+          const raw = Buffer.alloc(stat.size + 1);
+          const count = fs.readSync(fd, raw);
+          if (count !== stat.size) continue;
+          const source = raw.subarray(0, count);
+          const canvas = JSON.parse(source.toString('utf8').replace(/^\uFEFF/, ''));
+          const nodes = Array.isArray(canvas?.nodes) ? canvas.nodes.filter(node =>
+            node && (mapText(node.title) || mapText(node.summary))) : [];
+          if (!nodes.length && !mapText(canvas?.summary)) continue;
+          candidates.push({ name: name.slice(0, -5), folder, shortPath, canvas, nodes, source, mtimeMs: stat.mtimeMs });
+        } catch { /* Incomplete or unreadable canvas. */ }
+        finally { if (fd !== undefined) fs.closeSync(fd); }
+      }
+    }
+    scan('');
+    const selected = selectProjectMap(candidates, board);
+    if (selected) return { shortPath: selected.shortPath, ...projectMapOutline(selected),
+      version: crypto.createHash('sha256').update(selected.source).digest('hex').slice(0, 8) };
+  } catch { /* The catalog is optional. */ }
 }
 
 export function buildWorkspaceRecovery(state, env = process.env, {
-  includePaths = false, fallbackToEntry = true,
+  includePaths = false, fallbackToEntry = true, workspaceRoot,
 } = {}) {
   const blocks = [];
   const parts = [];
@@ -3350,9 +3519,11 @@ export function buildWorkspaceRecovery(state, env = process.env, {
   }
 
   const board = resolveSessionBoard(state, env);
+  let boardText = '';
   if (board) {
     const boardRes = safeReadTextFile(board, undefined, { versioned: true });
     if (boardRes.ok) {
+      boardText = boardRes.text;
       const rolePath = parts.find(part => part.ok && part.label === `角色卡 ${role}`)?.path;
       const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
       const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
@@ -3375,6 +3546,8 @@ export function buildWorkspaceRecovery(state, env = process.env, {
   } else if (state.board) {
     parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: '看板须为普通文件，不能是目录' });
   }
+  const map = readProjectMap(board ? projectRootForBoard(board) : workspaceRoot, boardText);
+  if (map) add('项目活图', map.shortPath, map.shortPath, map.text, map.version, map.complete);
   const files = parts.filter(part => part.ok).map(({ label, displayName, version, complete }) =>
     `${label}（${displayName}，版本 ${version}，${completeness(complete)}）`);
   if (files.length) blocks.unshift(`【已原样注入文件清单】角色：${role || '未绑'}｜${files.join('；')}`);
@@ -3386,6 +3559,7 @@ export function buildResidentPayload(state, env = process.env, {
   restore = false,
   transcript,
   includeWorkspacePaths = false,
+  workspaceRoot,
 } = {}) {
   const blocks = [];
   const parts = [];
@@ -3415,7 +3589,7 @@ export function buildResidentPayload(state, env = process.env, {
     parts.push({ label: '压后续跑指令', chars: [...state.pendingContinuePrompt].length, ok: true });
   }
 
-  const workspace = buildWorkspaceRecovery(state, env, { includePaths: includeWorkspacePaths });
+  const workspace = buildWorkspaceRecovery(state, env, { includePaths: includeWorkspacePaths, workspaceRoot });
   blocks.push(...workspace.blocks);
   parts.push(...workspace.parts);
 
@@ -3448,8 +3622,8 @@ export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt 
   return `/compact 请在摘要中重点保留本会话总目标、用户硬约束、已完成进展与未竟事项。压缩完成后 PreInvocation 钩子会自动注回总目标、用户硬约束与 keep 原话，${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
 }
 
-export function buildHandoverPrompt({ conversationId, state, env = process.env }) {
-  const resident = buildResidentPayload(state, env);
+export function buildHandoverPrompt({ conversationId, state, env = process.env, workspaceRoot }) {
+  const resident = buildResidentPayload(state, env, { workspaceRoot });
   const ownerId = antigravityOwnerIdFor(conversationId);
   const adoptHint = ownerId
     ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 将原会话名下的运行中/空闲成员、worktree 与团队黑板整包过户到本会话（若未派团队或返回 \`agent-not-found\` 则忽略）。`
@@ -3900,6 +4074,7 @@ export function consumePendingCompactTicket({
   reportStatus,
   detail,
   transcriptPath,
+  workspaceRoot,
   cwd = process.cwd(),
   nowMs = Date.now(),
   env = process.env,
@@ -3908,7 +4083,7 @@ export function consumePendingCompactTicket({
   updateSessionTransaction(conversationId, env, host, state => {
     const before = structuredClone(state.pendingCompact);
     result = consumeCompactTicket(state, { host, conversationId, ticket, action, force, reportStatus, detail,
-      transcriptPath, cwd, nowMs, env });
+      transcriptPath, cwd, workspaceRoot, nowMs, env });
     return isDeepStrictEqual(before, state.pendingCompact) ? undefined : true;
   }, nowMs);
   if (result.status !== 'waiting') cleanupExpiredTicketReceipts(env, host, nowMs);
@@ -3916,7 +4091,7 @@ export function consumePendingCompactTicket({
 }
 
 function consumeCompactTicket(state, { host, conversationId, ticket, action, force, reportStatus, detail,
-  transcriptPath, cwd, nowMs, env }) {
+  transcriptPath, cwd, workspaceRoot, nowMs, env }) {
   const pending = state.pendingCompact;
   const invalidate = reason => {
     pending.consumedAt = new Date(nowMs).toISOString();
@@ -4099,7 +4274,7 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
     host: effectiveHost,
     cardAction: pending.cardAction,
     slashCommand: pending.slashCommand,
-    handoverPrompt: buildHandoverPrompt({ conversationId, state: snapshot, env }),
+    handoverPrompt: buildHandoverPrompt({ conversationId, state: snapshot, env, workspaceRoot: workspaceRoot || transcript.cwd || cwd }),
     snapshot,
     idleTrigger,
     ...(claude && { continuePrompt: pending.continuePrompt, transcriptPath: transcript.path,
@@ -4118,6 +4293,11 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
   *   5) Explicit `armImmediateInject` flag
   * - Warns on crossing the high-water threshold and after each further 60,000 tokens.
   */
+export function hookWorkspaceRoot(payload) {
+  const single = Array.isArray(payload.workspacePaths) && payload.workspacePaths.length === 1 && payload.workspacePaths[0];
+  return [payload.cwd, single].find(root => typeof root === 'string' && path.isAbsolute(root));
+}
+
 export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Date.now(), { onHardWater } = {}) {
   const rawHookEvent = String(payload.hookEventName || payload.hook_event_name || '').trim();
   if (rawHookEvent === 'Stop') {
@@ -4403,7 +4583,8 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     }
     const recovery = frozen ? { ...applyRecoverySnapshot(state, appJob.state),
       pendingContinuePrompt: appJob.state.continuePrompt } : applyRecoverySnapshot(state, cliSnapshot);
-    resident = buildResidentPayload(recovery, env, { includeContinuePrompt: actualCompaction, restore: actualCompaction, transcript });
+    resident = buildResidentPayload(recovery, env, { includeContinuePrompt: actualCompaction, restore: actualCompaction,
+      transcript, workspaceRoot: hookWorkspaceRoot(payload) });
     state.armImmediateInject = false;
     if (actualCompaction) {
       state.peakContextTokens = compactionReason === 'hook-compaction-summary' ? 0 : transcript.latestContextTokens || 0;
@@ -4472,7 +4653,8 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     const input = !isManagedSingleTurnCli(env) && native?.transcript.lastExplicitInput;
     if (input && input.text && !/^\s*\/compact\b/i.test(input.text) && input.text !== appCompactResumeText() &&
         native.transcript.latestContextTokens === current && automaticAgyWatermark(native.transcript, env)) {
-      onHardWater({ ...native, conversationId, turn: input.turnId ?? `step:${input.stepIndex}`, tokens: current });
+      onHardWater({ ...native, conversationId, turn: input.turnId ?? `step:${input.stepIndex}`, tokens: current,
+        workspaceRoot: hookWorkspaceRoot(payload) });
       warning = '';
       appCandidate = native.endpoint === 'antigravity';
     }
@@ -5134,6 +5316,7 @@ export async function performProactiveHandover({
   conversationId,
   state,
   transcript,
+  workspaceRoot,
   title,
   model,
   cleanupOld = 'archive',
@@ -5148,7 +5331,7 @@ export async function performProactiveHandover({
     if (conversationId) saveSessionState(conversationId, state, env, 'antigravity');
   }
   const tx = transcript || inspectTranscript(conversationId, undefined, env);
-  const promptText = buildHandoverPrompt({ conversationId, state, env });
+  const promptText = buildHandoverPrompt({ conversationId, state, env, workspaceRoot: workspaceRoot || tx.cwd });
 
   const cleanExplicitTitle =
     typeof title === 'string' && title.trim() ? title.trim().replace(LEGACY_TITLE_PREFIX_RE, '').trim() : '';

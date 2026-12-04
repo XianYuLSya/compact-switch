@@ -150,6 +150,16 @@ test('Claude resident discovery and stage lookup both reject the same real off-r
   assert.equal(accesses.some(file => file === roleDir || file.startsWith(roleDir + path.sep)), false);
 });
 
+test('Claude compact boundary restores the map from the session cwd with no saved board', t => {
+  const box = sandbox(t);
+  writeJson(path.join(box.cwd, '.map', 'maps', 'tasks.json'), { summary: 'Current tasks' });
+  const a = session(box);
+  a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
+  const { additionalContext } = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
+  assert.match(additionalContext, /项目活图（tasks\.json｜版本 [0-9a-f]{8}｜完整）―――[\s\S]*Current tasks/);
+  assert.equal(additionalContext.includes(box.cwd), false);
+});
+
 test('Claude-only install preserves foreign config, unlinks skill junction, and verifies a recoverable backup', t => {
   const { base, home } = sandbox(t);
   const configPath = path.join(home, '.claude.json');

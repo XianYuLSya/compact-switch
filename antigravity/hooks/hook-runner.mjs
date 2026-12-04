@@ -7,8 +7,7 @@ import { createMcpRuntime, spawnDetachedCliAutoCompact } from '../src/mcp-runtim
 
 async function settleHardWater(candidate, payload, env) {
   const { conversationId, endpoint, turn } = candidate;
-  const { cwd } = payload;
-  const targetCwd = typeof cwd === 'string' && cwd ? cwd : process.cwd();
+  const targetCwd = core.hookWorkspaceRoot(payload) || process.cwd();
   const host = 'antigravity';
   const reserved = core.updateSessionTransaction(conversationId, env, host, state => {
     if (state.paused || state.lastAutomaticCompactTurn === `${endpoint}:${turn}`) return;

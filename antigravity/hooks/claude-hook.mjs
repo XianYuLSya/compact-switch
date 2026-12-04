@@ -153,7 +153,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
       const recovery = deliveryMatches && delivery.snapshot ? delivery.snapshot : state;
       text = buildResidentPayload({ ...recovery, goal: recovery.goal || recovery.autoGoal }, env, {
-        includeContinuePrompt: false,
+        includeContinuePrompt: false, workspaceRoot: cwd,
       }).text;
       if (recovered) {
         state.lastClaudeRecoveryBoundary = boundary;

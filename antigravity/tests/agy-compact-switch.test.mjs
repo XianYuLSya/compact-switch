@@ -108,6 +108,146 @@ function workspaceText(role, files) {
   ].join('\n\n');
 }
 
+test('project map stays in the bound project and ranks board pointers before stage and recency', t => {
+  const workspaceRoot = testDirectory(t, 'cs-map-');
+  const env = { HOME: workspaceRoot, USERPROFILE: workspaceRoot };
+  const project = path.join(workspaceRoot, 'docs', 'component');
+  const board = path.join(project, 'docs', 'progress', 'board.md');
+  fs.mkdirSync(path.dirname(board), { recursive: true });
+  const write = (root, name, canvas) => {
+    const file = path.join(root, '.map', 'maps', name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const raw = '\uFEFF' + JSON.stringify(canvas) + '\r\n';
+    fs.writeFileSync(file, raw);
+    return createHash('sha256').update(raw).digest('hex').slice(0, 8);
+  };
+  write(workspaceRoot, 'outer.json', { summary: 'Outer project' });
+  fs.writeFileSync(board, '# Release-doing阶段');
+  const recover = (bound = board) => buildResidentPayload({ board: bound }, env, { workspaceRoot }).text;
+  assert.doesNotMatch(recover(), /Outer project/);
+  write(project, '总览.json', { summary: 'overview' });
+  write(project, 'Release/doing·delivery.json', { title: 'Delivery', summary: 'active stage' });
+  write(project, 'Old/doing·previous.json', { summary: 'old stage' });
+  write(project, 'Release/empty.json', { title: 'Empty', nodes: [{}] });
+  write(project, '.notes/hidden.json', { summary: 'Hidden' });
+  write(project, 'Release/.order.json', { summary: 'Hidden' });
+  fs.symlinkSync(path.join(workspaceRoot, '.map', 'maps'), path.join(project, '.map', 'maps', 'linked'), 'junction');
+  const version = write(project, 'Old/review.json', { title: 'Review', nodes: [
+    { id: 'g', kind: 'group', title: 'Storage' },
+    { title: 'shipped', color: 'emerald' }, { title: 'staged', color: 'blue', group: 'g' },
+    { title: 'blocked', color: 'amber' }, { title: 'approved', color: 'indigo', summary: 'keep format' },
+    { title: 'queued' },
+  ] });
+  assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜版本 [0-9a-f]{8}｜完整）/);
+  fs.writeFileSync(board, '# Release-doing阶段\n# Links\n`Old/review`');
+  const text = recover();
+  assert.ok(text.includes(`项目活图（Old/review.json｜版本 ${version}｜完整）`));
+  assert.match(text, /approved.*keep format[\s\S]*blocked[\s\S]*Storage.*staged[\s\S]*queued[\s\S]*shipped/);
+  assert.equal(text.includes(workspaceRoot), false);
+  assert.doesNotMatch(text, /Outer project|Hidden/);
+  fs.writeFileSync(board, '画布：review.json');
+  assert.match(recover(), /项目活图（Old\/review\.json｜/);
+  fs.writeFileSync(board, '无指针');
+  const stamp = new Date(2000000000000);
+  for (const name of ['Release/doing·delivery.json', 'Old/review.json', 'Release/empty.json']) {
+    fs.utimesSync(path.join(project, '.map', 'maps', name), stamp, stamp);
+  }
+  assert.match(recover(), /项目活图（Old\/review\.json｜/);
+  assert.match(recover(path.join(project, 'missing.md')), /Outer project/);
+});
+
+test('a flat board selects its own non-overview map and publishes only semantic fields', t => {
+  const root = testDirectory(t, 'cs-flat-map-');
+  const project = path.join(root, 'child');
+  const maps = path.join(project, '.map', 'maps');
+  const board = path.join(project, 'status.md');
+  fs.mkdirSync(maps, { recursive: true });
+  fs.writeFileSync(board, 'Project status');
+  const internal = createHash('sha256').update('private test value').digest('hex');
+  fs.writeFileSync(path.join(maps, 'tasks.json'), JSON.stringify({
+    summary: 'Active decisions', nodes: [{ title: 'Capacity', color: 'violet',
+      summary: 'Document ' + board, badge: internal, id: internal, detailFile: 'outside-note' }],
+  }));
+  const overview = path.join(maps, '总览.json');
+  fs.writeFileSync(overview, '{"summary":"Overview"}');
+  fs.utimesSync(overview, new Date(2000000000000), new Date(2000000000000));
+  const resident = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root });
+  assert.match(resident.text, /项目活图（tasks\.json｜[\s\S]*Active decisions[\s\S]*Capacity/);
+  for (const secret of [internal, board, 'outside-note', 'Overview']) assert.equal(resident.text.includes(secret), false);
+});
+
+test('project map bounds scanning, folds verified work, and rejects a linked catalog ancestor', t => {
+  const workspaceRoot = testDirectory(t, 'cs-map-limit-');
+  const maps = path.join(workspaceRoot, '.map', 'maps');
+  const source = path.join(workspaceRoot, 'source');
+  fs.mkdirSync(path.join(source, 'maps'), { recursive: true });
+  fs.symlinkSync(source, path.dirname(maps), 'junction');
+  const recover = () => core.buildWorkspaceRecovery({}, { HOME: workspaceRoot }, { workspaceRoot }).blocks.at(-1) || '';
+  fs.writeFileSync(path.join(maps, 'foreign.json'), '{"summary":"Wrong scope"}');
+  assert.equal(recover(), '');
+  fs.unlinkSync(path.dirname(maps));
+  fs.mkdirSync(maps, { recursive: true });
+  const file = path.join(maps, '01.json');
+  fs.writeFileSync(file, JSON.stringify({ title: 'Map', nodes: [
+    { title: 'Decision', color: 'rose' },
+    ...Array.from({ length: 40 }, (_, i) => ({ title: 'Verified ' + i, color: 'emerald' })),
+  ] }));
+  const block = recover();
+  assert.match(block, /项目活图（01\.json｜版本 [0-9a-f]{8}｜节选）/);
+  const outline = block.slice(block.indexOf('\n') + 1);
+  assert.ok(outline.length <= 1200 && outline.split('\n').length <= 24);
+  assert.match(outline, /Decision/);
+  assert.match(outline.split('\n').at(-1), /\d+\s*项/);
+  fs.writeFileSync(file, JSON.stringify({ summary: 'x'.repeat(256 * 1024) }));
+  for (let i = 2; i <= 32; i++) fs.writeFileSync(path.join(maps, String(i).padStart(2, '0') + '.json'), '{}');
+  fs.writeFileSync(path.join(maps, '33.json'), '{"summary":"over file limit"}');
+  assert.equal(recover(), '');
+});
+
+test('missing custom entry follows the routing index only on a safe missing path', t => {
+  const home = testDirectory(t, 'cs-entry-');
+  const skill = path.join(home, 'skill');
+  const env = { HOME: home, USERPROFILE: home, COMPACT_SWITCH_SKILL_DIR: skill };
+  const file = path.join(home, '.agents', 'compact-switch', 'config.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.join(skill, 'roles'), { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), 'route index');
+  fs.writeFileSync(path.join(skill, 'roles', 'reader.md'), 'role text');
+  fs.writeFileSync(file, JSON.stringify({ entryFile: 'retired.md' }));
+  const read = (role, options) => core.readRoleRecoveryFiles(role, env, options);
+  assert.deepEqual(read('reader').map(item => item.label), ['角色卡 reader']);
+  assert.equal(read('missing').at(-1).text, 'route index');
+  assert.deepEqual(read('missing', { fallbackToEntry: false }).map(item => item.label), ['角色卡 missing']);
+  fs.symlinkSync(path.dirname(skill), path.join(skill, 'linked'), 'junction');
+  for (const entryFile of ['../bad.md', path.join(home, 'bad.md'), 'linked/missing.md']) {
+    fs.writeFileSync(file, JSON.stringify({ entryFile }));
+    assert.match(read('reader').find(item => item.label === '入口')?.error || '', /越出|绝对路径|非法路径|符号链接/);
+  }
+});
+
+test('native hooks and Codex restore recover a map from the host workspace without a board', async t => {
+  const home = testDirectory(t, 'cs-workspace-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, 'codex'), CODEX_THREAD_ID: 'map-owner' };
+  const cwd = path.join(home, 'project');
+  const maps = path.join(cwd, '.map', 'maps');
+  fs.mkdirSync(maps, { recursive: true });
+  fs.writeFileSync(path.join(maps, 'focus.json'), '{"summary":"Workspace milestone"}');
+  const hook = (id, roots) => evaluateHookPayload({ conversationId: id, hookEventName: 'PreInvocation',
+    contextSummary: '<CONTEXT_SUMMARY>Current checkpoint</CONTEXT_SUMMARY>', ...roots }, env)
+    .injectSteps?.[0].systemMessage.systemMessage || '';
+  assert.match(hook('single-map', { workspacePaths: [cwd] }), /Workspace milestone/);
+  assert.match(hook('cwd-map', { cwd, workspacePaths: [home] }), /Workspace milestone/);
+  assert.doesNotMatch(hook('multi-map', { workspacePaths: [cwd, home] }), /Workspace milestone/);
+  const sessionDir = path.join(env.CODEX_HOME, 'sessions');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, 'rollout-map-owner.jsonl'), JSON.stringify({
+    type: 'session_meta', payload: { id: 'map-owner', cwd },
+  }) + '\n');
+  const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'codex'] });
+  const restore = await runtime.handleToolCall('compact_switch_status', { restore: true });
+  assert.match(restore.content[0].text, /项目活图（focus\.json｜[\s\S]*Workspace milestone/);
+});
+
 test('running stdio server reloads core, runtime, and card changes without a restart', { timeout: 12000 }, async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-hot-'));
   const root = path.join(tmp, 'installed');
