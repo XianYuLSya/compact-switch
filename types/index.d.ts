@@ -12,6 +12,9 @@ export type CompactSwitchPending = {
   id: string
   /** 压缩后必须原样留下的话。 */
   keep: string
+  /** 待发时随显式写入更新，代发后冻结；旧要求可能缺字段。 */
+  goal?: string | null
+  constraints?: string[]
   /** 记下的时间，毫秒。 */
   at: number
   /** 走到了哪一步；每次改都带版本写。 */
@@ -33,7 +36,19 @@ export type CompactSwitchLast = {
   tokensAfter: number | null
   /** 压完的时间，毫秒。 */
   at: number
+  /** 本会话已确认的压缩次数。旧记录只供诊断。 */
+  confirmedCount?: number
+  /** 本次尚未被压后提示或显式恢复读取的快照。 */
+  recovery?: CompactSwitchRecovery | null
 }
+
+export type CompactSwitchRecovery = {
+  goal: string | null
+  constraints: string[]
+  keep: string
+}
+
+export type CompactSwitchWatermark = { level: 'soft' | 'hard'; tokens: number }
 
 /** 上一次出错：原因和时间。 */
 export type CompactSwitchError = {
@@ -48,6 +63,7 @@ declare module 'claude-code' {
       'last-keep-at': number
       last: CompactSwitchLast | null
       error: CompactSwitchError | null
+      watermark: CompactSwitchWatermark | null
     }
   }
 }

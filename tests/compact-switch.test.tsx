@@ -17,11 +17,13 @@ const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
 const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
-const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
+const HIGH_CONTEXT_NOTICE = '上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
 const MARK = '【压缩前要求原样保留的话】'
+const CONSTRAINTS_MARK = '【用户硬约束与禁做项】'
+const GOAL_MARK = '【本会话不可丢失的总目标】'
 /** 要压的对话（引擎给的，至少一条）。 */
 const INPUT = [{ role: 'user' as const, text: '很长的对话', toolUses: [] }]
 const TAG = /^\[compact-switch:([0-9a-f-]{36})\]\n/
@@ -42,7 +44,9 @@ type World = {
   isCommandRefused: boolean
   /** 每次读用量时要的细分。 */
   breakdowns: (string | undefined)[]
-  contextTokens: number
+  contextTokens: number | undefined
+  contextWindow: number
+  compactInstructions: (string | undefined)[]
   /** 引擎真正压了几次（走到最底下的压缩）。 */
   compactRuns: number
   /** 下一次压缩怎么收场：ok 压成，skip 被跳过，throw 抛错。 */
@@ -51,6 +55,7 @@ type World = {
   duringCompact?: () => Promise<unknown>
   /** 插件把要求从 waiting 写成 sent 之前插进来做的事（比如新要求、off）。 */
   beforeSent: (() => Promise<unknown>)[]
+  beforeWaiting: (() => Promise<unknown>)[]
   /** 插件带版本清掉要求之前插进来做的事，一次用掉一个。 */
   beforeClear: (() => Promise<unknown>)[]
   /** 下一次读到停在 sent 的要求之后、交回插件之前插进来做的事（读和写之间换原话）。 */
@@ -76,10 +81,13 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     isCommandRefused: false,
     breakdowns: [],
     contextTokens: 140_000,
+    contextWindow: 1_000_000,
+    compactInstructions: [],
     compactRuns: 0,
     compactMode: 'ok',
     isFinalClearBroken: false,
     beforeSent: [],
+    beforeWaiting: [],
     beforeClear: [],
     isErrorWriteBroken: false,
   }
@@ -101,7 +109,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
         startedAt: 0,
         context: {
           tokens: world.contextTokens,
-          window: 1000000,
+          window: world.contextWindow,
           percent: 28,
           breakdown: {
             categories: [{ name: 'System prompt', tokens: 9000, color: 'x', isDeferred: false, kind: 'used' }],
@@ -173,8 +181,9 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
       world.queue.push({ args: e.args, finish: text => resolve({ text }) })
     })
   })
-  on('session.compact', async (): Promise<SessionCompactResult> => {
+  on('session.compact', async (_, e): Promise<SessionCompactResult> => {
     world.compactRuns++
+    world.compactInstructions.push(e.instructions)
     const during = world.duringCompact
     world.duringCompact = undefined
     if (during) await during()
@@ -192,6 +201,10 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     // 插件写 sent 之前插一脚：模拟“读完、写之前”有人改了要求
     if (e.key === 'pending' && value?.phase === 'sent') {
       const before = world.beforeSent.shift()
+      if (before) await before()
+    }
+    if (e.key === 'pending' && value?.phase === 'waiting') {
+      const before = world.beforeWaiting.shift()
       if (before) await before()
     }
     if (e.key === 'pending' && value === null && ifVersion !== undefined) {
@@ -388,30 +401,39 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
     name, { description, properties: inputSchema.properties },
   ]))
   const goalSchema = { type: 'string', description: '总目标，空串清除' }
+  const constraintSchema = { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' }
   expect(published).toEqual({
     compact: {
       description: '保存后续所需信息并自动压缩',
       properties: {
         keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
         goal: goalSchema,
+        constraints: constraintSchema,
       },
     },
     status: {
-      description: '保存或取回目标与后续所需信息',
+      description: '保存或取回目标、硬约束与后续所需',
       properties: {
         goal: goalSchema,
+        constraints: constraintSchema,
         keep: { type: 'string', description: '后续要用的关键信息' },
         restore: { type: 'boolean', description: '取回已保存内容' },
       },
     },
   })
+  for (const [name, descriptionLengths] of Object.entries({ compact: [13, 15, 8, 13], status: [16, 8, 13, 9, 7] })) {
+    const tool = published[name]!
+    const descriptions = [tool.description, ...Object.values(tool.properties).map(property => property.description)]
+    expect(descriptions.map(description => [...description].length)).toEqual(descriptionLengths)
+  }
 
   const goal = '  原样目标 😀\r\n\t第二行  '
   const keep = '  原样进展\n下一步  '
   expect(await status($, { goal, keep, role: 'reviewer', board: 'docs/STATUS.md' })).toBe('已保存')
   const recovered = await status($, { restore: true })
   expect(recovered).toContain(goal)
-  expect(recovered.endsWith(`${MARK}\n${keep}`)).toBe(true)
+  expect(recovered).toContain(`${MARK}\n${keep}`)
+  expect(recovered.indexOf(keep)).toBeLessThan(recovered.indexOf('审查卡原文'))
   expect(recovered).toContain('审查卡原文')
   expect(recovered).toContain('现在在定什么')
   expect(/\d[\d,]* tokens|keep \d+ 字/.test(recovered)).toBe(false)
@@ -423,6 +445,30 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
   await clock.advance(500)
   const { result } = await runQueued($, world, clock)
   expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n${keep}`])
+})
+
+test('硬约束只去重，拒绝无效条目的整次写入，省略持久保留而空数组清除', async ($, on) => {
+  const { world } = setup(on, FILES)
+  await start($)
+  const first = '  保留原样 😀\r\n\t第二行  '
+  const second = '保留原样 😀'
+  world.contextTokens = 200_001
+  expect(await status($, { constraints: [first, first, second] })).toBe('已保存')
+  world.contextTokens = 140_000
+  expect(await status($, { goal: '当前目标', keep: '只更新进展' })).toBe('已保存')
+  await start($)
+  for (const constraints of ['不是数组', [3], ['有效', '  '], [null]]) {
+    expect(await status($, { constraints, goal: '不应保存', keep: '不应保存' })).toContain('deny:')
+  }
+  const restored = `${GOAL_MARK}\n当前目标\n\n${CONSTRAINTS_MARK}\n${first}\n${second}\n\n${MARK}\n只更新进展`
+  expect(await status($, { restore: true })).toBe(restored)
+  for (let turn = 0; turn < 2; turn++) {
+    const { sections } = await $.prompt.compose(compose)
+    expect(sections[1]?.text).toContain(`${GOAL_MARK}\n当前目标\n\n${CONSTRAINTS_MARK}\n${first}\n${second}`)
+  }
+  expect(await status($, { constraints: [] })).toBe('已保存')
+  expect(await status($, { restore: true })).toBe(`${GOAL_MARK}\n当前目标\n\n${MARK}\n只更新进展`)
+  expect((await $.prompt.compose(compose)).sections[1]?.text).not.toContain(CONSTRAINTS_MARK)
 })
 
 test('子代理调两个工具都被拒，不读写任何状态', async ($, on) => {
@@ -465,6 +511,7 @@ test('整条路：调工具 → 定时器代发带编号的 /compact → 压缩�
 
   const { result } = await runQueued($, world, clock)
   expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n原话ABC\n第二行`])
+  expect(world.compactInstructions[0]).toBe(`${LEAD}原话ABC\n第二行`)
   const after = await status($)
   expect(after).toContain('待压的要求：无')
   expect(after).toContain('上次出错：无')
@@ -538,27 +585,69 @@ test('代发前再调一次：编号不变、只换原话、只发一次；off �
   expect(world.commands.length).toBe(1)
 })
 
-test('已代发时再调一次：只代发一条，接上的是第二次的原话；正在压时调回“正在压”', async ($, on) => {
+test('并发 compact 只创建一个要求，派送前 status 按字段刷新同一份快照', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  const replies = await Promise.all([
+    $.tool.call({ tool: COMPACT, keep: '旧进展', goal: '目标' }),
+    $.tool.call({ tool: COMPACT, keep: '另一份进展', constraints: ['待换约束'] }),
+  ])
+  expect(replies.map(textOf)).toEqual([QUEUED, QUEUED])
+  world.beforeSent.push(() => status($, { keep: '派送前的新进展', constraints: ['派送前的新约束'] }))
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('派送前的新进展')).toBe(true)
+  expect(await status($, { constraints: ['下一次的新约束'] })).toBe('已保存')
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n派送前的新进展`])
+  const first = (await $.prompt.compose(compose)).sections.at(-1)?.text
+  expect(first).toContain(`${GOAL_MARK}\n目标\n\n${CONSTRAINTS_MARK}\n派送前的新约束`)
+  expect(first).not.toContain(MARK)
+  for (let turn = 0; turn < 2; turn++) {
+    expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(`${CONSTRAINTS_MARK}\n下一次的新约束`)
+  }
+})
+
+test('status 等待写入时派送先赢，旧快照照压而新值仅进常驻', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '冻结的进展', constraints: ['冻结的约束'] }))).toBe(QUEUED)
+  world.beforeWaiting.push(() => clock.advance(500))
+  expect(await status($, { keep: '新的进展', constraints: [] })).toBe('已保存')
+  expect(world.commands.length).toBe(1)
+  expect(world.commands[0]?.endsWith('冻结的进展')).toBe(true)
+  const { result } = await runQueued($, world, clock)
+  expect(result?.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n冻结的进展`])
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(`${CONSTRAINTS_MARK}\n冻结的约束`)
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).not.toContain(CONSTRAINTS_MARK)
+  expect(await status($, { restore: true })).toBe(`${MARK}\n新的进展`)
+})
+
+test('已代发或正在压时再调均原样受理，只压一次且保留派送快照', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
 
-  await $.tool.call({ tool: COMPACT, keep: '第一次的原话' })
+  await $.tool.call({ tool: COMPACT, keep: '第一次的原话', goal: '已派目标', constraints: ['已派约束'] })
   await clock.advance(500)
   expect(world.commands.length).toBe(1)
 
-  const second = textOf(await $.tool.call({ tool: COMPACT, keep: '第二次的原话' }))
+  const second = textOf(await $.tool.call({ tool: COMPACT, keep: '无须重复提交的原话' }))
   expect(second).toBe(QUEUED)
+  expect(await status($, { keep: '后续存值', goal: '下次目标', constraints: ['下次约束'] })).toBe('已保存')
   await clock.advance(5000)
   expect(world.commands.length).toBe(1)
   expect(world.commands[0]?.endsWith('第一次的原话')).toBe(true)
 
   let midReply = ''
   world.duringCompact = async () => {
-    midReply = textOf(await $.tool.call({ tool: COMPACT, keep: '压着的时候' }))
+    midReply = textOf(await $.tool.call({ tool: COMPACT }))
+    expect(await status($, { keep: '压着时写的新值' })).toBe('已保存')
   }
   const { result } = await runQueued($, world, clock)
-  expect(midReply).toBe(UNAVAILABLE)
-  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n第二次的原话`])
+  expect(midReply).toBe(QUEUED)
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n第一次的原话`])
+  expect(await status($, { restore: true })).toBe(`${GOAL_MARK}\n已派目标\n\n${CONSTRAINTS_MARK}\n已派约束\n\n${MARK}\n第一次的原话`)
+  expect(await status($, { restore: true })).toBe(`${GOAL_MARK}\n下次目标\n\n${CONSTRAINTS_MARK}\n下次约束\n\n${MARK}\n压着时写的新值`)
   expect(world.compactRuns).toBe(1)
   const now = await status($)
   expect(now).toContain('待压的要求：无')
@@ -612,27 +701,31 @@ test('暂停后写出错记录抛错：仍不接原话', async ($, on) => {
   expect(await status($)).not.toContain('已接上原话')
 })
 
-test('认领时读和写之间原话被换：接上的是写进去那一版的原话', async ($, on) => {
+test('认领时并发 status 只改常驻，压缩接上的是已派原话', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '旧的原话' })
   await clock.advance(500)
 
-  world.afterSentRead = () => $.tool.call({ tool: COMPACT, keep: '新的原话' })
+  world.afterSentRead = () => status($, { keep: '新的原话' })
   const { result } = await runQueued($, world, clock)
-  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n新的原话`])
+  expect(result?.messages?.map(m => m.text)).toEqual(['摘要', `${MARK}\n旧的原话`])
   const now = await status($)
   expect(now).toContain('待压的要求：无')
   expect(now).toContain('上次出错：无')
 })
 
-test('命令返回后收尾时原话被换：重读再清，记下原因', async ($, on) => {
+test('命令返回后收尾写冲突：重读再清，记下原因', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '编号会被改' })
   await clock.advance(500)
 
-  world.beforeClear.push(() => $.tool.call({ tool: COMPACT, keep: '收尾前换上的' }))
+  world.beforeClear.push(async () => {
+    const key = { plugin: 'compact-switch', key: 'pending' } as const
+    const { value, version } = await $.state.get(key)
+    await $.state.set(key, value, { ifVersion: version })
+  })
   await runQueued($, world, clock, { instructions: args => args.replace(TAG, '[被别的插件改过]\n') })
   const now = await status($)
   expect(now).toContain('待压的要求：无')
@@ -694,14 +787,130 @@ test('prompt.compose 超过 140k 时按当前用量在会话段首节警示', as
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:hint'])
   world.contextTokens = 140_001
   expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
-  expect((await sections())[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
+  expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:hint'])
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '刚写入的进展', goal: '当前目标' }))).toBe(QUEUED)
   const pending = await sections()
   expect(pending[0]?.id).toBe('intro')
-  expect(pending[1]?.text).toBe(HIGH_CONTEXT_NOTICE)
-  expect(pending[2]?.text).toContain('当前目标')
+  expect(pending[1]?.text).toContain('当前目标')
   world.contextTokens = 140_000
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:resident'])
+})
+
+test('SDK 水位使用原生窗口和整数硬线，配置小窗优先且提示不代发', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  const current = async () => (await $.prompt.compose(compose)).sections.map(section => section.text).join('\n')
+  world.contextWindow = 500_000
+  world.contextTokens = 200_000
+  expect(await current()).toContain('上下文偏高（20.0万/50万，40%，余 30.0万）')
+  world.contextTokens = 200_001
+  const hard = '上下文超线（20.0万/50万，40%，余 30.0万）：当前步骤收口后立即写 keep 调 compact 压缩。'
+  expect(await current()).toContain(hard)
+  expect(await current()).not.toContain('上下文超线')
+  expect((await status($)).split('\n')[0]).toBe(hard)
+  expect(await status($, { restore: true })).toBe(hard)
+
+  world.files[CONFIG_PATH] = JSON.stringify({ contextWindowTokens: { claude: 120_000, 'claude-sdk': 100_001 } })
+  world.contextTokens = 85_000
+  expect(await current()).not.toContain('上下文超线')
+  world.contextTokens = 85_001
+  expect(await current()).toContain('上下文超线（8.5万/10万，85%，余 1.5万）')
+  world.contextTokens = 145_001
+  expect(await current()).toContain('上下文超线（14.5万/10万，145%，余 0.0万）')
+
+  world.files[CONFIG_PATH] = JSON.stringify({ contextWindowTokens: -1, hardContextTokens: { claude: 180_000 } })
+  world.contextWindow = 0
+  world.contextTokens = 180_000
+  expect(await status($)).toContain('上下文偏高（18.0万/100万，18%，余 82.0万）')
+  world.contextTokens = 180_001
+  expect(await status($)).toContain('上下文超线（18.0万/100万，18%，余 82.0万）')
+  world.contextTokens = undefined
+  expect(await status($)).toContain('用量：还没有读数（新会话或刚压完），窗口 1,000,000')
+  await clock.advance(5000)
+  expect(world.commands).toEqual([])
+})
+
+test('手敲或自动压缩成功只接一次 keep，错行标签与暂停保持原样', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await status($, { keep: '  保存原话\n第二行  ', constraints: ['初始约束'] })
+  const keep = `${MARK}\n  保存原话\n第二行  `
+  expect((await runCompact($, '用户写的')).messages?.map(message => message.text)).toEqual(['摘要', keep])
+  await status($, { constraints: ['后来约束'] })
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(`${CONSTRAINTS_MARK}\n初始约束`)
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(`${CONSTRAINTS_MARK}\n后来约束`)
+  expect((await runCompact($, undefined, 'auto')).messages?.map(message => message.text)).toEqual(['摘要', keep])
+  expect((await runCompact($, '另一行\n[compact-switch:invalid]')).messages?.map(message => message.text)).toEqual(['摘要'])
+  expect((await runCompact($, '同一行 [compact-switch:invalid]')).messages?.map(message => message.text)).toEqual(['摘要'])
+  expect((await runCompact($, '[compact-switch:invalid')).messages?.map(message => message.text)).toEqual(['摘要'])
+  await $.command.run(command('off'))
+  expect((await runCompact($, undefined, 'auto')).messages?.map(message => message.text)).toEqual(['摘要'])
+  await $.command.run(command('on'))
+  await status($, { keep: '' })
+  expect((await runCompact($, undefined, 'auto')).messages?.map(message => message.text)).toEqual(['摘要'])
+  await clock.advance(5000)
+  expect(world.commands).toEqual([])
+})
+
+test('待发 keep 清空后摘要模型收不到标签，旧命令迟到的返回不会清下一条', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '待清空', constraints: ['保留约束'] }))).toBe(QUEUED)
+  expect(await status($, { keep: '' })).toBe('已保存')
+  await clock.advance(500)
+  const old = world.queue.shift()!
+  const result = await runCompact($, old.args)
+  expect(result.messages?.map(message => message.text)).toEqual(['摘要'])
+  expect(world.compactInstructions[0]).toBe('')
+  expect(await status($, { restore: true })).toBe(`${CONSTRAINTS_MARK}\n保留约束`)
+  expect(textOf(await $.tool.call({ tool: COMPACT, keep: '下一次进展' }))).toBe(QUEUED)
+  old.finish('Compacted')
+  await clock.advance(500)
+  expect(world.commands.length).toBe(2)
+  const next = await runQueued($, world, clock)
+  expect(next.result?.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n下一次进展`])
+  expect(await status($)).toContain('上次出错：无')
+})
+
+test('第三与第四次原生确认各提醒一次，预计算、子代理、失败与重放均不推进', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
+  await start($)
+  await $.tool.call({ tool: COMPACT, keep: '已保存', constraints: ['原样约束'] })
+  await clock.advance(500)
+  await runQueued($, world, clock)
+  const repeat = world.commands[0]!
+  const prompt = async () => (await $.prompt.compose(compose)).sections.map(section => section.text).join('\n\n')
+  const after = (count: number) => `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。`
+  expect(await prompt()).not.toContain('【换窗提醒】')
+
+  await runCompact($, repeat)
+  await $.session.compact({ trigger: 'precompute', messages: INPUT })
+  await $.session.compact({ trigger: 'auto', messages: INPUT, agentId: 'a1' })
+  world.compactMode = 'skip'
+  await runCompact($, undefined)
+  world.compactMode = 'throw'
+  await runCompact($, undefined).catch(() => undefined)
+  world.compactMode = 'ok'
+  await runCompact($, undefined, 'auto')
+  expect(await status($, { restore: true })).not.toContain('【换窗提醒】')
+
+  const three = await runCompact($, '手工指令')
+  expect(three.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n已保存`])
+  expect(await status($)).not.toContain('【换窗提醒】')
+  const outputs = await Promise.all([prompt(), status($, { restore: true })])
+  expect(outputs.filter(output => output.endsWith(after(3))).length).toBe(1)
+  expect(await prompt()).not.toContain('【换窗提醒】')
+
+  await $.tool.call({ tool: COMPACT })
+  await clock.advance(500)
+  await runQueued($, world, clock)
+  const fourth = await status($, { restore: true })
+  expect(fourth).toBe(`${CONSTRAINTS_MARK}\n原样约束\n\n${MARK}\n已保存\n\n${after(4)}`)
+  expect(await prompt()).not.toContain('【换窗提醒】')
+  expect(await status($, { restore: true })).not.toContain('【换窗提醒】')
+  for (const output of [...outputs, fourth]) {
+    expect(output).not.toMatch(/\[compact-switch:|\b(?:forId|confirmedCount|tokensBefore|tokensAfter)\b/)
+  }
 })
 
 test('安装目录按当前用户目录或 CLAUDE_CONFIG_DIR 识别本地常驻、市场安装与按会话装，别的只说按目录加载', async () => {

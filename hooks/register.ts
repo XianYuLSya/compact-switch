@@ -1,33 +1,43 @@
 // 压缩开关：会话里的 Claude 调 compact 记下要求，插件用定时器代发一条带编号的
 // /compact（会话空下来才跑）；压缩钩子见到第一行编号对得上，就在结果末尾原样接上要求留下的话。
-// 设置了 goal、board 或 role 任一项的会话，系统提示末尾常驻对应内容；都没设的只加一行通用提示。
+// 目标、硬约束、角色与看板可常驻在系统提示末尾。
 // 只读用户指定的看板/角色文件、可选的 ~/.agents/compact-switch/config.json 和自己的 plugin.json，
 // 不写文件、不改设置、不给别的会话发消息、不起进程、不联网。
 //
 // 一条要求一个状态：waiting（记下了，还没代发）→ sent（已代发 /compact）→ compacting
 // （压缩钩子认领了）→ 清掉。每一步都读出值和版本、核对编号和阶段，再带 ifVersion 写；
-// 写不进说明中间有人改过（新要求、off），这一步就放弃，不重试。
+// 仍是同一编号和阶段时可以重试写入。代发时冻结恢复内容。
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { CompactSwitchPending, CompactSwitchPhase } from '../types'
+import type {
+  CompactSwitchLast,
+  CompactSwitchPending,
+  CompactSwitchPhase,
+  CompactSwitchRecovery,
+  CompactSwitchWatermark,
+} from '../types'
 import {
   HINT,
+  KEEP_MARK,
   buildResident,
   countChars,
   describeParts,
   homeDir,
   joinPath,
+  loadUserConfig,
   localTime,
+  positiveTokens,
 } from './resident'
+
+export { KEEP_MARK } from './resident'
 
 const PENDING = { plugin: 'compact-switch', key: 'pending' } as const
 const LAST = { plugin: 'compact-switch', key: 'last' } as const
 const ERROR = { plugin: 'compact-switch', key: 'error' } as const
+const WATERMARK = { plugin: 'compact-switch', key: 'watermark' } as const
 
 const SECTION_ID = 'compact-switch:resident'
 const HINT_ID = 'compact-switch:hint'
-/** 压缩结果末尾接的那条消息的开头。 */
-export const KEEP_MARK = '【压缩前要求原样保留的话】'
 /** /compact 参数第一行的编号标签：`[compact-switch:<id>]`。 */
 export const tagOf = (id: string) => `[compact-switch:${id}]`
 /** 指令第一行整行是编号标签，才算本插件的那次。 */
@@ -39,8 +49,10 @@ export const INSTRUCTIONS_LEAD =
 const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用不算数，没有读写任何状态。'
 /** 代发 /compact 前等一下：不在工具钩子里直接调（那里会被拒），交给定时器。 */
 const SEND_DELAY_MS = 500
-const HIGH_CONTEXT_TOKENS = 140_000
-const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
+const SOFT_CONTEXT_TOKENS = 140_000
+const HARD_CONTEXT_TOKENS = 200_000
+const DEFAULT_WINDOW_TOKENS = 1_000_000
+const WARNING_INTERVAL = 60_000
 const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const SAVED = '已保存'
@@ -48,22 +60,40 @@ const PHASES: readonly CompactSwitchPhase[] = ['waiting', 'sent', 'compacting']
 
 /**
  * 按会话存在 $.store 里的设置：插件重载、应用重启后还在。
- * 只要设了 goal、role 或 board 任一项，就在系统提示末尾组装对应的常驻段。
  */
-type Saved = { goal?: string; keep?: string; role?: string; board?: string; paused: boolean }
+type Saved = { goal?: string; constraints?: string[]; keep?: string; role?: string; board?: string; paused: boolean }
 
 const hasResident = (saved: Saved): boolean =>
-  saved.goal !== undefined || saved.role !== undefined || saved.board !== undefined
+  saved.goal !== undefined || !!saved.constraints?.length || saved.role !== undefined || saved.board !== undefined
 
 const storeKey = (sessionId: string) => `session:${sessionId}`
 const reason = (err: unknown): string =>
   err instanceof Error ? err.message : String(err)
+const isConstraint = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
+const toolWrites = new Map<string, Promise<void>>()
+
+// $.store 没有版本写；串行化同一会话的工具写入，派送和压缩仍用 $.state 的 CAS。
+async function writeSettings<T>($: EngineInterface, write: () => Promise<T>): Promise<T> {
+  const key = await $.session.id()
+  const previous = toolWrites.get(key)
+  let release!: () => void
+  const done = new Promise<void>(resolve => { release = resolve })
+  toolWrites.set(key, done)
+  await previous
+  try {
+    return await write()
+  } finally {
+    release()
+    if (toolWrites.get(key) === done) toolWrites.delete(key)
+  }
+}
 
 async function loadSaved($: EngineInterface): Promise<Saved> {
   const raw = await $.store.get(storeKey(await $.session.id()))
   const held = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   return {
     ...(typeof held.goal === 'string' && held.goal !== '' ? { goal: held.goal } : {}),
+    ...(Array.isArray(held.constraints) ? { constraints: held.constraints.filter(isConstraint) } : {}),
     ...(typeof held.keep === 'string' ? { keep: held.keep } : {}),
     ...(typeof held.role === 'string' ? { role: held.role } : {}),
     ...(typeof held.board === 'string' ? { board: held.board } : {}),
@@ -78,18 +108,25 @@ async function save($: EngineInterface, saved: Saved): Promise<void> {
 const isAbsolute = (path: string) => /^([A-Za-z]:[\\/]|[\\/])/.test(path)
 
 /**
- * 记下工具给的 goal、role、board（给了才改）。返回新设置，或说明哪里不对。
+ * 只更新工具显式提供的字段，整次校验通过后才写入。
  */
 async function remember(
   $: EngineInterface,
   input: Record<string, unknown>,
+  saved: Saved,
 ): Promise<{ saved: Saved } | { problem: string }> {
-  const saved = await loadSaved($)
   let isChanged = false
   if (input.goal !== undefined) {
     if (typeof input.goal !== 'string') return { problem: 'goal 要写本会话的核心目标。' }
     if (input.goal === '') delete saved.goal
     else saved.goal = input.goal
+    isChanged = true
+  }
+  if (input.constraints !== undefined) {
+    if (!Array.isArray(input.constraints) || !input.constraints.every(isConstraint)) {
+      return { problem: 'constraints 要写非空字符串数组，传 [] 清除。' }
+    }
+    saved.constraints = [...new Set<string>(input.constraints)]
     isChanged = true
   }
   if (typeof input.keep === 'string') {
@@ -118,15 +155,46 @@ async function remember(
   return { saved }
 }
 
-async function usageLine($: EngineInterface): Promise<string> {
-  try {
-    const { context } = await $.session.usage()
-    const window = context.window.toLocaleString('en-US')
-    if (context.tokens === undefined) return `用量：还没有读数（新会话或刚压完），窗口 ${window}`
-    return `用量：${context.tokens.toLocaleString('en-US')} / ${window} tokens（${context.percent ?? '?'}%）`
-  } catch (err) {
-    return `用量：读不到（${reason(err)}）`
-  }
+async function readWatermark($: EngineInterface) {
+  const [usage, config] = await Promise.all([
+    $.session.usage({ breakdown: 'summary' }).catch(() => undefined),
+    homeDir($).then(home => loadUserConfig($, home)),
+  ])
+  const context = usage?.context
+  const nativeWindow = context?.window
+  const window = config.contextWindowTokens ?? (positiveTokens(nativeWindow) ? nativeWindow : DEFAULT_WINDOW_TOKENS)
+  const raw = context?.tokens
+  const tokens = raw === 0 || positiveTokens(raw) ? raw : undefined
+  const cap = Number(BigInt(window) * 85n / 100n)
+  const hard = Math.min(config.hardContextTokens ?? HARD_CONTEXT_TOKENS, cap)
+  return { tokens, window, hard, breakdown: context?.breakdown }
+}
+
+type Watermark = Awaited<ReturnType<typeof readWatermark>>
+const percent = (tokens: number, window: number) => Math.round(100 * tokens / window)
+
+function usageLine({ tokens, window }: Watermark): string {
+  const fmt = (n: number) => n.toLocaleString('en-US')
+  return tokens === undefined
+    ? `用量：还没有读数（新会话或刚压完），窗口 ${fmt(window)}`
+    : `用量：${fmt(tokens)} / ${fmt(window)} tokens（${percent(tokens, window)}%，余 ${fmt(Math.max(0, window - tokens))}）`
+}
+
+function watermarkLevel({ tokens, hard }: Watermark): CompactSwitchWatermark['level'] | undefined {
+  if (tokens === undefined) return undefined
+  if (tokens > hard) return 'hard'
+  if (tokens > SOFT_CONTEXT_TOKENS) return 'soft'
+}
+
+function watermarkNotice(reading: Watermark): string {
+  const { tokens, window } = reading
+  const level = watermarkLevel(reading)
+  if (tokens === undefined || level === undefined) return ''
+  const wan = (n: number) => (n / 10_000).toFixed(1)
+  const metric = `（${wan(tokens)}万/${wan(window).replace(/\.0$/, '')}万，${percent(tokens, window)}%，余 ${wan(Math.max(0, window - tokens))}万）`
+  return level === 'hard'
+    ? `上下文超线${metric}：当前步骤收口后立即写 keep 调 compact 压缩。`
+    : `上下文偏高${metric}：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。`
 }
 
 const settingLines = (saved: Saved) => [
@@ -146,7 +214,7 @@ async function residentLines($: EngineInterface, saved: Saved, now: number, lead
   if (!hasResident(saved)) {
     return [`${lead}未设置常驻项，不常驻；组装系统提示时只在末尾放一行提示（${countChars(HINT)} 字）`]
   }
-  const resident = await buildResident($, { goal: saved.goal, role: saved.role, board: saved.board }, now)
+  const resident = await buildResident($, saved, now)
   return [lead, ...describeParts(resident), ...missingLines(resident.parts)]
 }
 
@@ -231,6 +299,68 @@ async function advance(
 /** 只清同一编号的要求（任何阶段），带版本写。 */
 const clearSame = ($: EngineInterface, id: string) => advance($, id, 'any', () => null)
 
+function snapshot(saved: Saved, pending?: CompactSwitchPending): CompactSwitchRecovery {
+  return {
+    goal: pending?.goal !== undefined ? pending.goal : saved.goal ?? null,
+    constraints: pending?.constraints ?? saved.constraints ?? [],
+    keep: pending?.keep ?? saved.keep ?? '',
+  }
+}
+
+function recoverySettings(saved: Saved, recovery: CompactSwitchRecovery) {
+  return { ...saved, goal: recovery.goal ?? undefined, constraints: recovery.constraints }
+}
+
+function refreshWaiting($: EngineInterface, id: string, input: Record<string, unknown>, saved: Saved) {
+  return advance($, id, 'waiting', held => ({
+    ...held,
+    ...(typeof input.keep === 'string' ? { keep: saved.keep ?? '' } : {}),
+    ...(input.goal !== undefined ? { goal: saved.goal ?? null } : {}),
+    ...(input.constraints !== undefined ? { constraints: saved.constraints ?? [] } : {}),
+  }))
+}
+
+async function confirm($: EngineInterface, last: CompactSwitchLast): Promise<void> {
+  for (let tries = 0; tries < MAX_WRITE_TRIES; tries++) {
+    const { value, version } = await $.state.get(LAST)
+    const confirmedCount = (value?.confirmedCount ?? 0) + 1
+    const done = await $.state.set(LAST, { ...last, confirmedCount }, { ifVersion: version })
+    if (done.isSet) return
+  }
+  throw new Error('压缩确认未能保存')
+}
+
+async function takeRecovery($: EngineInterface): Promise<CompactSwitchLast | undefined> {
+  for (let tries = 0; tries < MAX_WRITE_TRIES; tries++) {
+    const { value, version } = await $.state.get(LAST)
+    if (!value?.recovery) return undefined
+    const done = await $.state.set(LAST, { ...value, recovery: null }, { ifVersion: version })
+    if (done.isSet) return value
+  }
+  throw new Error('压缩恢复未能读取')
+}
+
+function reminder(last: CompactSwitchLast | undefined): string {
+  const count = last?.confirmedCount ?? 0
+  return count < 3 ? '' : `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。`
+}
+
+async function shouldWarn($: EngineInterface, reading: Watermark): Promise<boolean> {
+  const { tokens } = reading
+  const level = watermarkLevel(reading)
+  for (let tries = 0; tries < MAX_WRITE_TRIES; tries++) {
+    const { value, version } = await $.state.get(WATERMARK)
+    if (level === undefined || tokens === undefined) {
+      if (!value) return false
+      if ((await $.state.set(WATERMARK, null, { ifVersion: version })).isSet) return false
+    } else {
+      if (value && value.level === level && tokens - value.tokens < WARNING_INTERVAL) return false
+      if ((await $.state.set(WATERMARK, { level, tokens }, { ifVersion: version })).isSet) return true
+    }
+  }
+  return false
+}
+
 /**
  * 代发一条带编号的 /compact（定时器里跑）。先查暂停，再把 waiting 改成 sent，
  * 改成功了才代发；同一编号只发一次。被拒：记下原因、清掉同一编号，不重试。
@@ -244,14 +374,18 @@ const clearSame = ($: EngineInterface, id: string) => advance($, id, 'any', () =
  */
 async function sendCompact($: EngineInterface, id: string): Promise<void> {
   try {
-    if ((await loadSaved($)).paused) return
+    const saved = await loadSaved($)
+    if (saved.paused) return
     const now = await $.clock.now()
-    const moved = await advance($, id, 'waiting', held => ({ ...held, phase: 'sent', sentAt: now }))
+    const moved = await advance($, id, 'waiting', held => ({
+      ...held, ...snapshot(saved, held), phase: 'sent', sentAt: now,
+    }))
     if (moved === undefined) return
     const keep = moved.held.keep
     let output: string | undefined
     try {
-      const ran = await $.command.run({ command: 'compact', args: `${tagOf(id)}\n${INSTRUCTIONS_LEAD}${keep}` })
+      const args = keep ? `${tagOf(id)}\n${INSTRUCTIONS_LEAD}${keep}` : tagOf(id)
+      const ran = await $.command.run({ command: 'compact', args })
       output = ran.text
     } catch (err) {
       await recordError($, `代发 /compact 被拒：${reason(err)}`)
@@ -304,6 +438,12 @@ async function recover($: EngineInterface): Promise<void> {
   if (cleared.isSet) await recordError($, '代发后插件重载，结果未确认')
 }
 
+const CONSTRAINTS_SCHEMA = {
+  type: 'array',
+  items: { type: 'string' },
+  description: '硬约束/禁做项，空数组清除',
+}
+
 const COMPACT_SCHEMA = {
   type: 'object',
   properties: {
@@ -315,6 +455,7 @@ const COMPACT_SCHEMA = {
       type: 'string',
       description: '总目标，空串清除',
     },
+    constraints: CONSTRAINTS_SCHEMA,
   },
 }
 
@@ -325,6 +466,7 @@ const STATUS_SCHEMA = {
       type: 'string',
       description: '总目标，空串清除',
     },
+    constraints: CONSTRAINTS_SCHEMA,
     keep: {
       type: 'string',
       description: '后续要用的关键信息',
@@ -352,7 +494,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'status',
-      description: '保存或取回目标与后续所需信息',
+      description: '保存或取回目标、硬约束与后续所需',
       inputSchema: STATUS_SCHEMA,
     })
     await $.command.register({
@@ -369,57 +511,53 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__compact-switch__compact' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
-    const saved = await loadSaved($)
-    const pending = (await $.state.get(PENDING)).value
-    const keep = e.keep === undefined ? saved.keep ?? (isKnown(pending) ? pending.keep : undefined) : e.keep
-    if (typeof keep !== 'string' || !keep.trim() || saved.paused || pending?.phase === 'compacting') {
-      return { result: UNAVAILABLE }
-    }
-    const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
-    const remembered = await remember($, { ...e, keep })
-    if ('problem' in remembered) return { deny: remembered.problem }
-    if (mode !== 'compact') return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
-    const now = await $.clock.now()
+    return writeSettings($, async () => {
+      const mode = e.mode || (e.handover === true ? 'handover' : 'compact')
+      const first = await $.state.get(PENDING)
+      const held = isKnown(first.value) ? first.value : undefined
+      if (mode === 'compact' && held && held.phase !== 'waiting') return { result: QUEUED }
 
-    // 有没压完的要求（waiting、sent）：编号不变，只带版本把原话换成新的，不再排定时器、
-    // 不代发第二条；compacting 的不记。没有就新建。版本冲突重读一次再按阶段处理。
-    let queued = false
-    let createdId: string | undefined
-    for (let tries = 0; tries < 2 && !queued; tries++) {
-      const { value, version } = await $.state.get(PENDING)
-      if (isKnown(value)) {
-        if (value.phase === 'compacting') return { result: UNAVAILABLE }
-        const done = await $.state.set(PENDING, { ...value, keep, at: now }, { ifVersion: version })
-        queued = done.isSet
-      } else {
+      const saved = await loadSaved($)
+      if (saved.paused) return { result: UNAVAILABLE }
+      const keep = e.keep === undefined ? saved.keep ?? held?.keep : e.keep
+      if (typeof keep !== 'string' || (!keep.trim() && !(mode === 'compact' && held))) {
+        return { result: UNAVAILABLE }
+      }
+      const input = { ...e, ...(e.keep === undefined && saved.keep === undefined ? { keep } : {}) }
+      const remembered = await remember($, input, saved)
+      if ('problem' in remembered) return { deny: remembered.problem }
+      if (mode !== 'compact') return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
+      if (held) {
+        await refreshWaiting($, held.id, input, saved)
+        return { result: QUEUED }
+      }
+
+      const now = await $.clock.now()
+      for (let tries = 0, current = first; tries < MAX_WRITE_TRIES; tries++, current = await $.state.get(PENDING)) {
+        if (isKnown(current.value)) {
+          await refreshWaiting($, current.value.id, input, saved)
+          return { result: QUEUED }
+        }
         const pending: CompactSwitchPending = {
           id: crypto.randomUUID(),
-          keep,
+          ...snapshot(saved),
           at: now,
           phase: 'waiting',
           sentAt: null,
         }
-        const done = await $.state.set(PENDING, pending, { ifVersion: version })
-        if (done.isSet) {
-          queued = true
-          createdId = pending.id
+        const done = await $.state.set(PENDING, pending, { ifVersion: current.version })
+        if (!done.isSet) continue
+        try {
+          await $.state.set(ERROR, null)
+          scheduleSend($, pending.id)
+          return { result: QUEUED }
+        } catch (err) {
+          await clearSame($, pending.id).catch(() => undefined)
+          throw err
         }
       }
-    }
-    if (!queued) {
-      await recordError($, 'compact 工具两次都没写进要求（状态一直在变）')
-      return { result: UNAVAILABLE }
-    }
-    try {
-      await $.state.set(ERROR, null)
-      if (createdId !== undefined) scheduleSend($, createdId)
-      return { result: QUEUED }
-    } catch (err) {
-      // 只清本次的要求
-      await recordError($, `compact 工具出错：${reason(err)}`).catch(() => undefined)
-      if (createdId !== undefined) await clearSame($, createdId).catch(() => undefined)
-      return { result: UNAVAILABLE }
-    }
+      throw new Error('压缩要求未能写入')
+    })
   }).catch(async ($, e, next) => {
     await recordError($, `compact 工具出错：${next.error.message ?? next.error.kind}`).catch(() => undefined)
     return { result: UNAVAILABLE }
@@ -427,37 +565,40 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__compact-switch__status' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
-    const remembered = await remember($, e)
+    const changesSnapshot = typeof e.goal === 'string' || typeof e.keep === 'string' || e.constraints !== undefined
+    const remembered = await writeSettings($, async () => {
+      const held = changesSnapshot ? (await $.state.get(PENDING)).value : undefined
+      const result = await remember($, e, await loadSaved($))
+      if ('saved' in result && isKnown(held) && held.phase === 'waiting') {
+        await refreshWaiting($, held.id, e, result.saved)
+      }
+      return result
+    })
     if ('problem' in remembered) return { deny: remembered.problem }
     const saved = remembered.saved
     const now = await $.clock.now()
-    if (e.restore === true || typeof e.goal === 'string' || typeof e.keep === 'string') {
-      const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
-      const warning = (usage?.context.tokens ?? 0) > HIGH_CONTEXT_TOKENS ? HIGH_CONTEXT_NOTICE : ''
-      if (e.restore !== true) return { result: [warning, SAVED].filter(Boolean).join('\n\n') }
-      const pending = (await $.state.get(PENDING)).value
-      const keep = saved.keep ?? (isKnown(pending) ? pending.keep : '')
-      const resident = await buildResident($, saved, now, { restore: true })
-      return { result: [warning, resident.text, keep && `${KEEP_MARK}\n${keep}`].filter(Boolean).join('\n\n') }
+    if (e.restore !== true && e.constraints !== undefined && e.goal === undefined && e.keep === undefined) {
+      return { result: SAVED }
     }
-    const lines: string[] = [await usageLine($)]
+    const usage = await readWatermark($)
+    const warning = watermarkNotice(usage)
+    if (e.restore === true || changesSnapshot) {
+      if (e.restore !== true) return { result: [warning, SAVED].filter(Boolean).join('\n\n') }
+      const last = saved.paused ? undefined : await takeRecovery($)
+      const recovery = last?.recovery
+      const pending = (await $.state.get(PENDING)).value
+      const keep = recovery?.keep ?? saved.keep ?? (isKnown(pending) ? pending.keep : '')
+      const resident = await buildResident($, recovery ? recoverySettings(saved, recovery) : saved, now, { restore: true, keep })
+      return { result: [warning, resident.text, reminder(last)].filter(Boolean).join('\n\n') }
+    }
+    const lines = [warning, usageLine(usage)].filter(Boolean)
 
-    // summary 是本地估算，不调计数接口
-    let categories: readonly { name: string; tokens: number; kind: string }[] | undefined
-    let contextTokens: number | undefined
-    try {
-      const { context } = await $.session.usage({ breakdown: 'summary' })
-      contextTokens = context.tokens
-      const b = context.breakdown
-      categories = b?.categories
-      if (b === undefined) lines.push('自动压缩：读不到（没有细分）')
-      else if (!b.isAutoCompactEnabled) lines.push('自动压缩：关')
-      else {
-        const at = b.autoCompactThreshold
-        lines.push(`自动压缩：开，门槛 ${at === undefined ? '未知' : `${at.toLocaleString('en-US')} tokens`}`)
-      }
-    } catch (err) {
-      lines.push(`自动压缩：读不到（${reason(err)}）`)
+    const b = usage.breakdown
+    if (b === undefined) lines.push('自动压缩：读不到（没有细分）')
+    else if (!b.isAutoCompactEnabled) lines.push('自动压缩：关')
+    else {
+      const at = b.autoCompactThreshold
+      lines.push(`自动压缩：开，门槛 ${at === undefined ? '未知' : `${at.toLocaleString('en-US')} tokens`}`)
     }
 
     lines.push(...settingLines(saved))
@@ -476,7 +617,6 @@ export const register: Register = on => {
     lines.push(`暂停：${saved.paused ? '是（/compact-switch on 恢复）' : '否'}`)
 
     const last = (await $.state.get(LAST)).value
-    if ((contextTokens ?? 0) > HIGH_CONTEXT_TOKENS) lines.unshift(HIGH_CONTEXT_NOTICE)
     if (last) {
       const from = { manual: '/compact', auto: '系统自动', plugin: '插件' }[last.trigger] ?? last.trigger
       const fmt = (n: number | null) => (n === null ? '未知' : n.toLocaleString('en-US'))
@@ -500,7 +640,7 @@ export const register: Register = on => {
     )
 
     if (e.detail === true) {
-      const rows = categories?.filter(row => row.kind === 'used') ?? []
+      const rows = b?.categories.filter(row => row.kind === 'used') ?? []
       lines.push('各类 token（本地估算，粗估；精确数看应用自己的 /context 或用量读数）：')
       for (const row of rows) lines.push(`- ${row.name}：${row.tokens.toLocaleString('en-US')} tokens`)
       if (rows.length === 0) lines.push('- 读不到')
@@ -513,19 +653,19 @@ export const register: Register = on => {
 
   // 压缩：指令第一行是当前要求的编号、阶段是 sent、没暂停，才认领（带版本改成 compacting）。
   // 认领后：被跳过、抛错都清掉同一编号并记下；成功后再查暂停、带版本清掉要求，
-  // 两样都成才接原话。其他压缩一律原样放过。
+  // 两样都成才接原话。无标签的主会话压缩只有不与待发要求竞争时才补接已存原话。
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
 
-    let claimed: { id: string; keep: string; version: number } | undefined
-    const firstLine = (e.instructions ?? '').split(/\r?\n/, 1)[0]?.trim() ?? ''
-    const tagged = TAG_LINE.exec(firstLine)?.[1]
+    let claimed: { version: number; held: CompactSwitchPending } | undefined
+    const instructions = e.instructions ?? ''
+    const tagged = TAG_LINE.exec(instructions.split(/\r?\n/, 1)[0]?.trim() ?? '')?.[1]
+    const hasTag = instructions.includes('[compact-switch:')
+    const before = hasTag ? undefined : await $.state.get(PENDING).catch(() => undefined)
     if (tagged !== undefined) {
       try {
         if (!(await loadSaved($)).paused) {
-          // 接上的原话取自认领写入所依据的那一版
-          const moved = await advance($, tagged, 'sent', held => ({ ...held, phase: 'compacting' }))
-          if (moved !== undefined) claimed = { id: tagged, keep: moved.held.keep, version: moved.version }
+          claimed = await advance($, tagged, 'sent', held => ({ ...held, phase: 'compacting' }))
         }
       } catch (err) {
         await recordError($, `压缩钩子认领要求时出错：${reason(err)}`).catch(() => undefined)
@@ -534,11 +674,12 @@ export const register: Register = on => {
 
     let result: Awaited<ReturnType<typeof next>>
     try {
-      result = await next(e)
+      const bodyAt = instructions.indexOf('\n') + 1
+      result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : e)
     } catch (err) {
       if (claimed) {
         await recordError($, `代发的压缩出错：${reason(err)}`).catch(() => undefined)
-        await clearSame($, claimed.id).catch(() => undefined)
+        await clearSame($, claimed.held.id).catch(() => undefined)
       }
       // 照原样把失败交回；.catch 里的 next(e) 只重放这次的结果，不会再压一次
       throw err
@@ -547,45 +688,56 @@ export const register: Register = on => {
     if (result.skip !== undefined) {
       if (claimed) {
         await recordError($, `代发的压缩被跳过：${result.skip}`).catch(() => undefined)
-        await clearSame($, claimed.id).catch(() => undefined)
+        await clearSame($, claimed.held.id).catch(() => undefined)
       }
       return result
     }
+    if (!Array.isArray(result.messages) || (hasTag && !claimed)) return result
 
     // 收尾：暂停了、或带版本的清除没写进（要求变了），不接原话并记下；
     // 收尾哪一步抛错（接口本身出错），原话照接，留下的 compacting 由代发那边在命令返回后清掉。
     // 只有读暂停、清要求本身抛错才走“原话照接”；写出错记录出错不改变接不接。
-    let isAttached = false
+    let recovery: CompactSwitchRecovery | null = null
     if (claimed) {
       let finishNote: string | undefined
+      const frozen = snapshot({ paused: false }, claimed.held)
       try {
         const isPaused = (await loadSaved($)).paused
         const cleared = await $.state.set(PENDING, null, { ifVersion: claimed.version })
-        isAttached = cleared.isSet && !isPaused
-        if (!isAttached) finishNote = '压了，但原话没接上（暂停了，或要求变了）'
+        if (cleared.isSet && !isPaused) recovery = frozen
+        else finishNote = '压了，但原话没接上（暂停了，或要求变了）'
       } catch (err) {
-        isAttached = true
+        recovery = frozen
         finishNote = `压完收尾出错：${reason(err)}（原话照接）`
       }
       if (finishNote !== undefined) await recordError($, finishNote).catch(() => undefined)
+    } else {
+      const saved = await loadSaved($).catch(() => undefined)
+      if (saved && !saved.paused) {
+        const after = await $.state.get(PENDING).catch(() => undefined)
+        const canAttach = before && !isKnown(before.value) && after?.version === before.version
+        recovery = { ...snapshot(saved), keep: canAttach ? saved.keep ?? '' : '' }
+      }
     }
+    const keep = recovery?.keep ?? ''
     try {
-      await $.state.set(LAST, {
+      await confirm($, {
         trigger: e.trigger ?? 'manual',
-        isOurs: isAttached,
-        forId: isAttached && claimed ? claimed.id : null,
+        isOurs: !!keep && !!claimed,
+        forId: claimed?.held.id ?? null,
         tokensBefore: result.tokensBefore ?? null,
         tokensAfter: result.tokensAfter ?? null,
         at: await $.clock.now(),
+        recovery,
       })
-    } catch (err) {
-      // 记不下读数不影响接原话
-      await recordError($, `压缩后记读数出错：${reason(err)}`).catch(() => undefined)
+      await $.state.set(WATERMARK, null)
+    } catch {
+      await recordError($, '压缩结果未能完整保存').catch(() => undefined)
     }
-    if (!isAttached || !claimed) return result
+    if (!keep) return result
     return {
       ...result,
-      messages: [...result.messages, { role: 'user', text: `${KEEP_MARK}\n${claimed.keep}`, toolUses: [] }],
+      messages: [...result.messages, { role: 'user', text: `${KEEP_MARK}\n${keep}`, toolUses: [] }],
     }
   }).catch(($, e, next) => next(e))
 
@@ -593,25 +745,25 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const result = await next(e)
     try {
-      const saved = await loadSaved($)
+      let saved = await loadSaved($)
       if (saved.paused) return result
-      const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+      const reading = await readWatermark($)
       const sections = [...result.sections]
-      if ((usage?.context.tokens ?? 0) > HIGH_CONTEXT_TOKENS) {
+      if (await shouldWarn($, reading)) {
         const firstSession = sections.findIndex(section => section.scope === 'session')
         sections.splice(firstSession < 0 ? sections.length : firstSession, 0,
-          { id: 'compact-switch:high-context', text: HIGH_CONTEXT_NOTICE, scope: 'session' })
+          { id: 'compact-switch:high-context', text: watermarkNotice(reading), scope: 'session' })
       }
+      const now = await $.clock.now()
+      const last = await takeRecovery($)
+      if (last?.recovery) saved = recoverySettings(saved, last.recovery)
+      const note = reminder(last)
       if (!hasResident(saved)) {
-        return { sections: [...sections, { id: HINT_ID, text: HINT, scope: 'session' }] }
+        return { sections: [...sections, { id: HINT_ID, text: [HINT, note].filter(Boolean).join('\n\n'), scope: 'session' }] }
       }
-      const resident = await buildResident(
-        $,
-        { goal: saved.goal, role: saved.role, board: saved.board },
-        await $.clock.now(),
-      )
+      const resident = await buildResident($, saved, now)
       return {
-        sections: [...sections, { id: SECTION_ID, text: resident.text, scope: 'session' }],
+        sections: [...sections, { id: SECTION_ID, text: [resident.text, note].filter(Boolean).join('\n\n'), scope: 'session' }],
       }
     } catch {
       return result
@@ -621,11 +773,13 @@ export const register: Register = on => {
   // /compact-switch off|on|status
   on('command.run', { command: 'compact-switch' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
-    const saved = await loadSaved($)
+    if (arg === 'off' || arg === 'on') {
+      await writeSettings($, async () => {
+        await save($, { ...await loadSaved($), paused: arg === 'off' })
+        if (arg === 'off') await $.state.set(PENDING, null)
+      })
+    }
     if (arg === 'off') {
-      await save($, { ...saved, paused: true })
-      // 暂停就清掉要求，不核版本
-      await $.state.set(PENDING, null)
       return {
         text:
           '压缩开关已暂停常驻内容与压缩原话恢复。' +
@@ -634,16 +788,16 @@ export const register: Register = on => {
       }
     }
     if (arg === 'on') {
-      await save($, { ...saved, paused: false })
       return {
         text: '压缩开关已恢复：以后组装系统提示时照常放进去，引擎采用新组装的那份后才进来（什么时候采用见插件 README）。',
       }
     }
     if (arg === '' || arg === 'status') {
+      const saved = await loadSaved($)
       const pending = (await $.state.get(PENDING)).value
       return {
         text:
-          `压缩开关：${saved.paused ? '已暂停' : '开着'}；${await usageLine($)}；` +
+          `压缩开关：${saved.paused ? '已暂停' : '开着'}；${usageLine(await readWatermark($))}；` +
           `目标 ${saved.goal ? '已设' : '未设'}；角色 ${saved.role ?? '未报'}；看板 ${saved.board ?? '未设'}；待压 ${pending ? '有' : '无'}`,
       }
     }

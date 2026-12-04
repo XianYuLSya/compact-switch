@@ -1,12 +1,13 @@
-// 常驻段：核心目标（goal）、进度看板顶（board）、可选团队角色（入口与角色卡），每次现读拼成一段文字。
+// 常驻段：目标、用户硬约束、进度看板顶与可选角色，每次现读拼成一段文字。
 // prompt.compose 把它加在系统提示末尾；compact、status 用它报字数。
-// 只要设了 goal、board 或 role 任一项就有常驻段；都没设的会话只加一行简短通用提示（HINT）。
+// 没有常驻项的会话只加一行简短通用提示（HINT）。
 import type { EngineInterface } from 'claude-code'
 
 export const TOOL_COMPACT = 'mcp__compact-switch__compact'
 export const TOOL_STATUS = 'mcp__compact-switch__status'
 export const BOARD_LIMIT = 1500
 export const CUT_NOTE = '（以下截断，原文见文件）'
+export const KEEP_MARK = '【压缩前要求原样保留的话】'
 
 /**
  * 未设置任何常驻项（goal / board / role）的会话，系统提示末尾只加这一行通用提示。
@@ -41,16 +42,19 @@ export type Resident = {
 export type ResidentConfig = {
   /** 本会话不可丢失的核心目标。 */
   goal?: string | undefined
+  constraints?: readonly string[] | undefined
   /** 报过的角色名（如 lead、reviewer）。 */
   role?: string | undefined
   /** 看板或进度文件的绝对路径。 */
   board?: string | undefined
 }
 
-export type RoleSourceConfig = {
+type UserConfig = {
   skillDir?: string
   entryFile?: string
   roleFilePattern?: string
+  contextWindowTokens?: number
+  hardContextTokens?: number
 }
 
 /** 按字（码点）数，中文一个字算一个。 */
@@ -193,7 +197,7 @@ async function readFile(
 }
 
 /** 读取可选的 `~/.agents/compact-switch/config.json`（兼容 UTF-8 BOM），不存在或格式不对时视为空配置。 */
-async function loadRoleConfig($: EngineInterface, home: string | undefined): Promise<RoleSourceConfig> {
+export async function loadUserConfig($: EngineInterface, home: string | undefined): Promise<UserConfig> {
   if (home === undefined) return {}
   const cfgPath = joinPath(home, '.agents', 'compact-switch', 'config.json')
   const got = await readFile($, cfgPath)
@@ -201,14 +205,29 @@ async function loadRoleConfig($: EngineInterface, home: string | undefined): Pro
   try {
     const parsed = JSON.parse(got.text.replace(/^\uFEFF/, '')) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object') return {}
+    const contextWindowTokens = claudeTokens(parsed.contextWindowTokens)
+    const hardContextTokens = claudeTokens(parsed.hardContextTokens)
     return {
       ...(typeof parsed.skillDir === 'string' ? { skillDir: parsed.skillDir } : {}),
       ...(typeof parsed.entryFile === 'string' ? { entryFile: parsed.entryFile } : {}),
       ...(typeof parsed.roleFilePattern === 'string' ? { roleFilePattern: parsed.roleFilePattern } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+      ...(hardContextTokens !== undefined ? { hardContextTokens } : {}),
     }
   } catch {
     return {}
   }
+}
+
+export const positiveTokens = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+
+function claudeTokens(value: unknown): number | undefined {
+  if (positiveTokens(value)) return value
+  if (!value || typeof value !== 'object') return undefined
+  const byHost = value as Record<string, unknown>
+  if (positiveTokens(byHost['claude-sdk'])) return byHost['claude-sdk']
+  return positiveTokens(byHost.claude) ? byHost.claude : undefined
 }
 
 /**
@@ -260,7 +279,7 @@ export async function buildResident(
   $: EngineInterface,
   config: ResidentConfig,
   now: number,
-  { restore = false } = {},
+  { restore = false, keep = '' } = {},
 ): Promise<Resident> {
   const parts: ResidentPart[] = []
   const blocks: string[] = []
@@ -269,8 +288,16 @@ export async function buildResident(
   if (config.goal) {
     const goalText = config.goal
     parts.push({ label: '核心目标', path: '', chars: countChars(goalText), isRead: true })
-    blocks.push(`――― 核心目标 ―――\n${goalText}`)
+    blocks.push(`【本会话不可丢失的总目标】\n${goalText}`)
   }
+
+  if (config.constraints?.length) {
+    const text = config.constraints.join('\n')
+    parts.push({ label: '用户硬约束与禁做项', path: '', chars: countChars(text), isRead: true })
+    blocks.push(`【用户硬约束与禁做项】\n${text}`)
+  }
+
+  if (keep) blocks.push(`${KEEP_MARK}\n${keep}`)
 
   if (config.role !== undefined) {
     const cleanRole = config.role.trim()
@@ -283,7 +310,7 @@ export async function buildResident(
       const envSkillRaw = await $.env.get('COMPACT_SWITCH_SKILL_DIR').catch(() => undefined)
       const envPatternRaw = await $.env.get('COMPACT_SWITCH_ROLE_PATTERN').catch(() => undefined)
       const home = await homeDir($)
-      const fileCfg = await loadRoleConfig($, home)
+      const fileCfg = await loadUserConfig($, home)
 
       const envSkill = envSkillRaw?.trim() || undefined
       const envPattern = envPatternRaw?.trim() || undefined
