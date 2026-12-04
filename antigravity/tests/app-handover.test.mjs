@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -129,7 +130,7 @@ async function fixture(t, { claim = true, selector = model, sourceModel = model,
   write(sourceId, sourceRows);
   if (claim) assert.equal(core.claimAppCompactJob({ ...key, owner }).status, 'ok');
   return {
-    addTarget, conversations, env, handlers, job, key, readJob, reply, run, tick, timing,
+    addTarget, conversations, env, handlers, job, key, owner, readJob, reply, run, tick, timing,
     source, sourceRows, state, visits, write, writes, methods,
     prompt: () => core.buildAppHandoverPrompt({ job }),
     legacyPrompt: () => core.buildAppHandoverPrompt({ job }).replace('\n', ` source=${job.conversationId} ref=${job.opRef}\n`),
@@ -249,14 +250,23 @@ test('automatic App handover delivers the role, stage and board exactly once on 
   const f = await fixture(t, { withStage: true });
   const roleDir = path.join(f.env.COMPACT_SWITCH_SKILL_DIR, 'team', f.state.role);
   const stage = path.join(roleDir, 'doing.md');
+  const files = [
+    ['角色卡 reviewer', 'team/reviewer/角色.md', path.join(roleDir, '角色.md')],
+    ['阶段单关 reviewer/doing', 'team/reviewer/doing.md', stage],
+    ['看板顶', 'board.md', f.state.board],
+  ].map(([label, rel, file]) => ({
+    label, rel, version: createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 8),
+    body: fs.readFileSync(file, 'utf8'),
+  }));
   const workspace = [
-    `――― 角色卡 reviewer（${path.join(roleDir, '角色.md')}）―――\n审查员角色原文`,
-    `――― 阶段单关 reviewer/doing（${stage}）―――\n  施工单关原话\r\n末行  `,
-    `――― 看板顶（${f.state.board}）―――\n# 项目-doing阶段\n当前看板内容`,
+    `【已原样注入文件清单】角色：reviewer｜${files.map(({ label, rel, version }) =>
+      `${label}（${rel}，版本 ${version}，完整）`).join('；')}`,
+    ...files.map(({ label, rel, version, body }) => `――― ${label}（${rel}｜版本 ${version}｜完整）―――\n${body}`),
   ].join('\n\n');
   f.handlers.SendUserCascadeMessage = (body, response) => {
     const prompt = body.items[0].text;
     assert.ok(prompt.includes(workspace));
+    assert.ok(!prompt.includes(f.env.HOME) && !prompt.includes(f.job.ticket) && !prompt.includes(f.job.opRef));
     assert.equal(prompt.split('施工单关原话').length, 2);
     const restored = core.evaluateHookPayload({
       hookEventName: 'PreInvocation', conversationId: targetId, lastUserInput: prompt,
@@ -270,8 +280,25 @@ test('automatic App handover delivers the role, stage and board exactly once on 
     f.reply(response, {});
   };
   await reachTarget(f);
+  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'waiting' });
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
+  core.updateAppCompactJob({ ...f.key, owner: f.owner, update: () => ({ phase: 'completed', finishedAtMs: Date.now() }) });
+  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'confirmed', outcome: 'handover' });
   assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
+});
+
+test('a legacy handover inherits the source board only into the same or an unbound role', async t => {
+  const f = await fixture(t, { withStage: true });
+  core.saveSessionState(sourceId, f.state, f.env);
+  const lastUserInput = core.buildHandoverPrompt({ conversationId: sourceId, state: f.state, env: f.env });
+  for (const role of [undefined, 'reviewer', 'builder']) {
+    const id = role || 'unbound';
+    core.saveSessionState(id, { role }, f.env);
+    core.evaluateHookPayload({ hookEventName: 'SessionStart', conversationId: id, lastUserInput }, f.env);
+    const state = core.loadSessionState(id, f.env);
+    assert.equal(state.role, role || 'reviewer');
+    assert.equal(state.board, role === 'builder' ? undefined : f.state.board);
+  }
 });
 
 test('steps 0 and 2 cannot confirm the first target turn while step 1 is missing', async t => {

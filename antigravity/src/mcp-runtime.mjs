@@ -234,7 +234,7 @@ const cardResource = {
   _meta: { ui: { prefersBorder: true } },
 };
 
-const constraintsSchema = { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' };
+const constraintsSchema = { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' };
 const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
@@ -245,7 +245,7 @@ const MODEL_TOOLS = [
         constraints: constraintsSchema,
         goal: {
           type: 'string',
-          description: '总目标，空串清除',
+          description: '总目标，仅用户改时更新，空串清除',
         },
         keep: {
           type: 'string',
@@ -271,7 +271,7 @@ const MODEL_TOOLS = [
         },
         goal: {
           type: 'string',
-          description: '总目标，空串清除',
+          description: '总目标，仅用户改时更新，空串清除',
         },
       },
     },
@@ -292,7 +292,7 @@ const APP_TICKET_TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['poll_and_consume', 'report'],
+        enum: ['poll_and_consume', 'report', 'poll_app_job'],
       },
       ticket: { type: 'string' },
       conversationId: { type: 'string' },
@@ -319,6 +319,7 @@ export function createMcpRuntime(core, {
     buildCompactSlashCommand,
     buildHandoverPrompt,
     buildResidentPayload,
+    buildWorkspaceRecovery,
     cleanContinuePrompt,
     consumePendingCompactTicket,
     detectHost,
@@ -332,9 +333,9 @@ export function createMcpRuntime(core, {
     loadSessionState,
     normalizeHandoverCleanupOptions,
     performProactiveHandover,
-    readRoleRecoveryFiles,
     resolveClaudeCallerSession,
     resolveFutureAideTurnSession,
+    resolveSessionBoard,
     resolveSessionRole,
     safeReadTextFile,
     saveSessionState,
@@ -352,7 +353,7 @@ export function createMcpRuntime(core, {
       !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id) ? id : undefined;
   }
 
-  function appReply(accepted, details = {}) {
+  function appReply(accepted, details = {}, cardKey) {
     const text = accepted ? queued : unavailable;
     return {
       content: [{ type: 'text', text }],
@@ -360,6 +361,9 @@ export function createMcpRuntime(core, {
         host: 'antigravity', mode: 'compact', cardAction: 'app_auto_compact',
         appStatus: accepted ? 'queued' : 'unavailable', ...details,
       },
+      ...(accepted && cardKey && { _meta: { [COMPACT_CARD_RESULT_META]: {
+        cardAction: 'app_auto_compact', appStatus: 'queued', ...cardKey,
+      } } }),
     };
   }
 
@@ -454,12 +458,15 @@ export function createMcpRuntime(core, {
     }
     const issue = () => core.withSessionRoute(conversationId, env, 'antigravity', () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
-      const active = core.readAppCompactJob({ conversationId, env });
+      let active = core.readAppCompactJob({ conversationId, env });
       const keep = compactKeep(args, state) ?? (automatic ? state.keep ?? '' : undefined);
       const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
-      if (automatic && (state.paused || transcript.lastExplicitInput?.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
+      if (automatic && (state.paused || !transcript.complete ||
+        transcript.lastExplicitInput?.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
         !core.automaticAgyWatermark(transcript, env))) return {};
+      const replaced = active && core.cancelUnsentAppCompact({ conversationId, ticket: active.ticket, transcript, env, nowMs: appNow() });
+      if (replaced) active = core.readAppCompactJob({ conversationId, env });
       if ((!active || active.finishedAtMs !== undefined) &&
           (core.reusableCompactTicket(state, transcript, env) || core.hasDispatchedCompact(state, transcript, env))) return {};
       if (active && active.finishedAtMs === undefined &&
@@ -474,7 +481,7 @@ export function createMcpRuntime(core, {
         const job = core.readAppCompactJob({ conversationId, env });
         return { job, keepChars: [...(job.state.keep ?? '')].length };
       }
-      if (existingOnly || keep === undefined) return {};
+      if ((existingOnly && !replaced) || keep === undefined) return {};
       state.autoGoal ||= transcript.firstUserRequest || undefined;
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
       const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
@@ -549,11 +556,11 @@ export function createMcpRuntime(core, {
     try {
       const access = appCompactAccess(core, env, pluginRoot);
       const { reason } = access.reason ? settleReceipt(key, access.reason) : await awaitAppReceipt(key, access);
-      return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) });
+      return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     } catch {
       // The ticket lock decides whether the worker accepted this request before a refusal.
       const { reason } = settleReceipt(key, 'executor_not_ready');
-      return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) });
+      return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     }
   }
 
@@ -610,9 +617,13 @@ export function createMcpRuntime(core, {
     const directory = env.FUTUREAIDE_TURN_DIR?.trim();
     if (!directory) return false;
     try {
-      const role = resolveSessionRole(state, env);
-      const roleCard = role ? readRoleRecoveryFiles(role, env, { fallbackToEntry: false })
-        .filter(read => read.ok).map(read => read.text).join('\n\n') : '';
+      const board = resolveSessionBoard(state, env);
+      const constraints = state.constraints?.length ? state.constraints : undefined;
+      const workspace = buildWorkspaceRecovery(state, env, { fallbackToEntry: false });
+      const roleCard = [
+        ...(constraints ? [`${core.CONSTRAINTS_MARK}\n${constraints.join('\n')}`] : []),
+        ...workspace.blocks,
+      ].join('\n\n');
       writeJsonAtomically(path.join(directory, 'compact-switch-request.json'), {
         version: 1,
         host,
@@ -625,7 +636,10 @@ export function createMcpRuntime(core, {
         slashCommand: pending.slashCommand,
         continuePrompt: args.continuePrompt || null,
         keepChars,
-        recovery: { goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard },
+        recovery: {
+          goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard,
+          ...(constraints && { constraints }), ...(board && { board }),
+        },
         requestedAt: new Date().toISOString(),
       });
       return true;
@@ -751,7 +765,7 @@ export function createMcpRuntime(core, {
       `- 当前上下文用量：${ctxStr}`,
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
       `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
-      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ 看板${state.board ? '已设' : '未设'}`,
+      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ 看板${resolveSessionBoard(state, env) ? '已设' : '未设'}`,
       `- 自留原话（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
       ...(host === 'antigravity'
         ? [
@@ -765,6 +779,20 @@ export function createMcpRuntime(core, {
 
   async function executeToolCall(name, args, msg, { clientSupportsMcpUi }) {
     if (name === 'compact_switch_consume_ticket') {
+      if (args.action === 'poll_app_job') {
+        if (!clientSupportsMcpUi || singleTurnCli || defaultHost === 'claude') throw new Error(`Unknown tool: ${name}`);
+        const fromMeta = appNativeId(msg);
+        let result;
+        try {
+          result = fromMeta && fromMeta !== args.conversationId
+            ? { status: 'not_applied', reason: 'ticket_unknown' }
+            : core.pollAppCompactJob({ conversationId: args.conversationId, ticket: args.ticket, env, nowMs: appNow() });
+        } catch {
+          result = { status: 'waiting' };
+        }
+        if (result.reason) result.reason = core.appCompactUnappliedReason(result.reason, result.landed);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+      }
       const { host, convId } = resolveSessionContext(msg, args.conversationId);
       if (!convId) throw new Error('Claude Code did not provide a session ID.');
       const { snapshot: _snapshot, ...result } = consumePendingCompactTicket({
@@ -817,9 +845,14 @@ export function createMcpRuntime(core, {
         restore: args.restore === true,
         transcript,
       });
-      if (args.constraints !== undefined && Object.keys(args).length === 1) return { content: [{ type: 'text', text: saved }] };
+      const missed = host === 'antigravity' && !singleTurnCli && core.isAppConversationId(convId)
+        ? core.claimAppCompactMiss({ conversationId: convId, env })
+        : '';
+      if (args.constraints !== undefined && Object.keys(args).length === 1) {
+        return { content: [{ type: 'text', text: [missed, saved].filter(Boolean).join('\n\n') }] };
+      }
       const warning = highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens, env);
-      const reply = text => ({ content: [{ type: 'text', text: [warning, text].filter(Boolean).join('\n\n') }] });
+      const reply = text => ({ content: [{ type: 'text', text: [warning, missed, text].filter(Boolean).join('\n\n') }] });
       if (writesState && args.restore !== true && args.diagnose !== true) {
         return reply(saved);
       }
@@ -906,7 +939,7 @@ export function createMcpRuntime(core, {
       contextTokens: transcript.latestContextTokens,
       model: transcript.model || null,
       role: resolveSessionRole(state, env) || null,
-      hasBoard: Boolean(state.board),
+      hasBoard: Boolean(resolveSessionBoard(state, env)),
       ...(pending?.cardAction ? { cardAction: pending.cardAction } : {}),
       ...(pending?.ticket ? {
         ticket: pending.ticket,
@@ -975,7 +1008,7 @@ export function createMcpRuntime(core, {
     const { host, mode, cardAction, appStatus, keepChars, conversationId, ticket,
       ticketExpiresAtMs, ticketTtlMs, slashCommand, handoverPrompt, newConversationId, model } = details;
     const manualCompact = host === 'antigravity' && mode === 'compact' && !cardAction;
-    const card = cardAction === 'app_auto_compact' ? { cardAction, appStatus } : {
+    const card = cardAction === 'app_auto_compact' ? _meta?.[COMPACT_CARD_RESULT_META] ?? { cardAction, appStatus } : {
       host, mode, cardAction, keepChars,
       ...(ticket ? { conversationId, ticket, ticketExpiresAtMs, ticketTtlMs } : {}),
       ...(cardAction === 'auto_slash_compact' ? { slashCommand } : {}),

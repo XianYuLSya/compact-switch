@@ -17,7 +17,7 @@ import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
 const keep = '  原样\r\n下一步 🧪\n ';
 const goal = ' 原始目标\n逐字保留 ';
-const highContextNotice = '上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
+const highContextNotice = '上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续所需写入 keep 自调 compact_switch_compact 压缩，禁让用户执行 /compact；没做完别压。';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -250,16 +250,15 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.equal(a.load().keep, keep);
   assert.equal(b.load().keep, undefined);
   assert.equal(b.hook('UserPromptSubmit', { prompt: 'unrelated' }).hookSpecificOutput, undefined);
-  assert.match(a.hook('PreCompact', { trigger: 'manual' }), /compaction summary/);
+  assert.match(a.hook('PreCompact', { trigger: 'manual' }), /user constraints.*compaction summary/);
   a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
   const first = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
   assert.ok(first.additionalContext.includes(goal));
   assert.ok(first.additionalContext.includes(keep));
-  assert.ok(first.additionalContext.endsWith([
-    '――― 角色卡 planner-lead―――\n领队卡',
-    '――― 阶段单关 planner-lead/end―――\n收尾原话',
-    '――― 看板顶―――\n# 当前处于交付-end阶段',
-  ].join('\n\n')));
+  assert.match(first.additionalContext, /【已原样注入文件清单】角色：planner-lead/);
+  assert.match(first.additionalContext, /――― 角色卡 planner-lead（team\/planner-lead\/角色\.md｜版本 [0-9a-f]{8}｜完整）―――\n领队卡/);
+  assert.match(first.additionalContext, /――― 阶段单关 planner-lead\/end（team\/planner-lead\/end\.md｜版本 [0-9a-f]{8}｜完整）―――\n收尾原话/);
+  assert.match(first.additionalContext, /――― 看板顶（索引\.md｜版本 [0-9a-f]{8}｜完整）―――\n# 当前处于交付-end阶段$/);
   for (const file of [rolePath, stagePath, board]) assert.ok(!first.additionalContext.includes(file));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
@@ -298,7 +297,7 @@ test('Claude UserPromptSubmit warns above 140k and on a further 60k, then resets
   assert.equal((await status({ diagnose: true })).split('\n')[0], at200k);
   usage(200001);
   assert.equal(submit().hookSpecificOutput.additionalContext,
-    '上下文超线（20.0万/100万，20%，余 80.0万）：当前步骤收口后立即写 keep 调 compact 压缩。');
+    '上下文超线（20.0万/100万，20%，余 80.0万）：当前步骤收口后立即写 keep 自调 compact_switch_compact 压缩，禁让用户执行 /compact。');
   assert.deepEqual(submit(), {});
   usage(140000);
   assert.deepEqual(submit(), {});

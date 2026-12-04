@@ -178,7 +178,151 @@ test('App-only installation and static card preserve the exact gate and legacy c
   const html = fs.readFileSync(path.join(f.installed.targetRoot, 'ui', 'compact-card.html'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]));
   const card = html.slice(html.indexOf('card.ontoolresult ='), html.indexOf('card.ontoolcancelled ='));
-  assert.match(card, /app_auto_compact[\s\S]*已排队，请结束本轮回复。[\s\S]*先别结束本轮，继续干活，稍后再调[\s\S]*manual_compact_copy/);
+  assert.match(card, /app_auto_compact[\s\S]*pollAppJob\(data\)[\s\S]*先别结束本轮，继续干活，稍后再调[\s\S]*manual_compact_copy/);
+});
+
+test('native hook accepts real App variants and resolves explicit endpoints amid duplicate session IDs', async t => {
+  const f = await fixture(t);
+  f.user(owned, 'first user request');
+  f.checkpoint(owned);
+  const canonical = core.readAppCompactTranscript({ conversationId: owned, env: f.env }).path;
+  const artifact = path.resolve(path.dirname(canonical), '..', '..');
+  const cliArtifact = path.join(f.homeDir, '.gemini', 'antigravity-cli', 'brain', owned);
+  const cliPath = path.join(cliArtifact, '.system_generated', 'logs', 'transcript.jsonl');
+  const full = path.join(path.dirname(canonical), 'transcript_full.jsonl');
+  const realPayload = { hookEventName: 'PreInvocation', conversationId: owned, session_id: '',
+    transcript_path: '', transcriptPath: null, artifactDirectoryPath: artifact };
+  const resolve = payload => core.resolveNativeHookTranscript(payload, owned, f.env);
+  assert.equal(resolve({ conversation_id: owned }).endpoint, 'antigravity');
+  assert.equal(resolve(realPayload).transcript.path, canonical);
+  fs.writeFileSync(full, 'invalid full alias contents');
+  assert.equal(resolve({ transcriptPath: full }).transcript.path, canonical);
+  core.evaluateHookPayload({ ...realPayload, conversationId: '', sessionId: null }, f.env);
+  assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 1);
+
+  fs.mkdirSync(path.dirname(cliPath), { recursive: true });
+  fs.copyFileSync(canonical, cliPath);
+  assert.equal(resolve({ conversationId: owned, artifactDirectoryPath: '', transcript_path: null }), undefined);
+  assert.equal(resolve(realPayload).endpoint, 'antigravity');
+  assert.equal(resolve({ transcript_path: full }).endpoint, 'antigravity');
+  assert.equal(resolve({ transcriptPath: cliPath, artifact_directory_path: cliArtifact }).endpoint, 'antigravity-cli');
+  for (const conflict of [
+    { ...realPayload, session_id: 'another-session' },
+    { ...realPayload, transcript_path: cliPath },
+    { transcript_path: full, transcriptPath: canonical },
+    { ...realPayload, artifact_directory_path: cliArtifact },
+    { transcriptPath: path.join(f.homeDir, 'unrelated.jsonl') },
+    { artifactDirectoryPath: path.join(f.homeDir, 'unrelated') },
+  ]) assert.equal(resolve(conflict), undefined, JSON.stringify(conflict));
+  fs.writeFileSync(cliPath, 'incomplete');
+  assert.equal(resolve({ conversationId: owned }), undefined);
+  assert.equal(resolve({ transcriptPath: cliPath }), undefined);
+  assert.equal(resolve(realPayload).endpoint, 'antigravity');
+
+  const external = path.join(f.homeDir, 'redirected-artifact');
+  fs.renameSync(artifact, external);
+  fs.symlinkSync(external, artifact, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(resolve(realPayload), undefined);
+  assert.equal(resolve({ transcriptPath: canonical }), undefined);
+  assert.equal(core.readAppCompactTranscript({ conversationId: owned, env: f.env }).complete, false);
+});
+
+function acceptedUnsentAppTicket(f) {
+  const job = issueWithoutReceipt(f);
+  const owner = core.createAppCompactOwner();
+  const key = { conversationId: owned, ticket: job.ticket, env: f.env };
+  assert.equal(core.claimAppCompactJob({ ...key, owner }).status, 'ok');
+  core.updateAppCompactJob({ ...key, owner, update: () => ({
+    phase: 'compact', acceptedAtMs: Date.now(), acceptedInstanceId: owner.instanceId,
+  }) });
+  assert.equal(core.settleAppCompactReceipt(key).status, 'ok');
+  return { job, key, owner };
+}
+
+const pollAppCard = (f, ticket, conversationId = owned) => f.runtime.handleToolCall('compact_switch_consume_ticket',
+  { action: 'poll_app_job', conversationId, ticket }, request(owned), ui).then(reply => reply.structuredContent);
+
+test('manual and App hard-water requests both replace an unsent previous-turn ticket', async t => {
+  for (const automatic of [false, true]) await t.test(automatic ? 'automatic' : 'manual', async t => {
+    const f = await fixture(t);
+    const h = await fixtureHost(f);
+    h.source.state.runState = running;
+    f.seed(owned);
+    const prior = acceptedUnsentAppTicket(f);
+    assert.deepEqual(await pollAppCard(f, prior.job.ticket), { status: 'waiting' });
+    f.user(owned, 'new turn');
+    f.checkpoint(owned);
+    assert.deepEqual(await pollAppCard(f, prior.job.ticket), { status: 'waiting' });
+    core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned }, f.env);
+    f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
+    f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 312000,
+      turn_id: 'new-turn', tool_calls: [{ name: 'work' }] });
+    const worker = f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 6000 } });
+    if (automatic) {
+      let candidate;
+      core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned, session_id: '' }, f.env, Date.now(),
+        { onHardWater: value => { candidate = value; } });
+      assert.equal(candidate.endpoint, 'antigravity');
+      assert.equal(await f.runtime.requestAutomaticAppCompact(candidate), true);
+    } else {
+      const wire = { ...request(owned), method: 'tools/call' };
+      const reply = await f.runtime.handleToolCall('compact_switch_compact', { keep }, wire, ui);
+      assert.deepEqual(reply, { content: [{ type: 'text', text: queued }],
+        _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'queued',
+          conversationId: owned, ticket: f.job().ticket } } });
+    }
+    const latest = f.job();
+    assert.notEqual(latest.ticket, prior.job.ticket);
+    assert.equal(read(journalFile(f, prior.job)).reason, 'user_intervened');
+    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'waiting' });
+    const key = { conversationId: owned, ticket: latest.ticket, env: f.env, owner: worker.owner };
+    assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+      compactAttempt: { count: 1, watermark: latest.armedAtStepIndex, outcome: 'submitted' },
+    }) }).status, 'ok');
+    f.user(owned, '/compact');
+    f.add(owned, { source: 'MODEL', type: 'CHECKPOINT', status: 'DONE' });
+    f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'RUNNING' });
+    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'waiting' });
+    const checkpointStepIndex = f.checkpoint(owned);
+    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'confirmed', outcome: 'checkpoint' });
+    assert.deepEqual(await pollAppCard(f, prior.job.ticket),
+      { status: 'not_applied', reason: '本轮结束前收到新消息打断' });
+    assert.deepEqual(await pollAppCard(f, latest.ticket, 'other'), { status: 'not_applied', reason: '未找到对应工作单' });
+    await assert.rejects(f.runtime.handleToolCall('compact_switch_consume_ticket',
+      { action: 'poll_app_job', conversationId: owned, ticket: latest.ticket }, request(owned)), /Unknown tool/);
+    assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+      checkpointStepIndex, phase: 'failed', reason: 'user_intervened', finishedAtMs: Date.now(),
+    }) }).status, 'ok');
+    assert.deepEqual(await pollAppCard(f, latest.ticket),
+      { status: 'not_applied', reason: '用户在续跑完成前接手', landed: true });
+  });
+});
+
+test('an accepted App miss is reported once across PreInvocation and status and cleared by a newer checkpoint', async t => {
+  for (const first of ['hook', 'status', 'checkpoint']) await t.test(first, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    f.checkpoint(owned);
+    const { key, owner } = acceptedUnsentAppTicket(f);
+    const { job } = core.updateAppCompactJob({ ...key, owner, update: () => ({
+      phase: 'failed', reason: 'phase_deadline', finishedAtMs: Date.now(),
+    }) });
+    assert.equal(job.phase, 'failed');
+    f.user(owned, 'next user request');
+    const hook = () => core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned, session_id: '' }, f.env)
+      .injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+    const status = () => f.runtime.handleToolCall('compact_switch_status', {}, request(owned), ui).then(r => r.content[0].text);
+    const notice = '上次压缩未生效（未落盘 CHECKPOINT，原因：当前阶段已到时限）；如需压缩请重新自调 compact_switch_compact。';
+    if (first === 'checkpoint') {
+      f.checkpoint(owned);
+    } else {
+      const text = first === 'hook' ? hook() : await status();
+      assert.ok(text.includes(notice));
+      assert.doesNotMatch(text, /[0-9a-f]{32}/);
+    }
+    assert.ok(!hook().includes(notice));
+    assert.ok(!(await status()).includes(notice));
+  });
 });
 
 test('installed MCP refreshes changed tools and card on the next request after idle', async t => {
@@ -1615,7 +1759,8 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
       try { resolve(JSON.parse(output).injectSteps?.[0]?.systemMessage.systemMessage); }
       catch (cause) { reject(new Error(`Invalid ${id} hook response (${output.length} bytes)`, { cause })); }
     });
-    child.stdin.end(JSON.stringify({ conversation_id: id, transcript_path: trace(id) }));
+    const artifactDirectoryPath = path.resolve(path.dirname(trace(id)), '..', '..');
+    child.stdin.end(JSON.stringify({ conversation_id: id, session_id: '', transcript_path: '', artifactDirectoryPath }));
   });
   for (const id of ['cold', 'no-credentials']) { f.user(id, 'seed'); heavy(id); }
   assert.match(await hook('cold'), /当前步骤收口后立即/);
@@ -2221,7 +2366,8 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
   });
   assert.deepEqual(reply, {
     content: [{ type: 'text', text: queued }],
-    _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'queued' } },
+    _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'queued',
+      conversationId: owned, ticket: f.job().ticket } },
   });
   assert.equal(f.job().state.goal, goal);
   assert.equal(f.job().state.keep, keep);

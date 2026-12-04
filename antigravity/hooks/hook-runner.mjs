@@ -21,7 +21,9 @@ async function settleHardWater(candidate, payload, env) {
   const pending = core.updateSessionTransaction(conversationId, env, host, state => {
     const app = core.readAppCompactJob({ conversationId, env });
     if (state.paused || (app && app.finishedAtMs === undefined)) return;
-    const transcript = core.resolveNativeHookTranscript(payload, conversationId, env)?.transcript;
+    const native = core.resolveNativeHookTranscript(payload, conversationId, env);
+    if (native?.endpoint !== endpoint) return;
+    const { transcript } = native;
     const input = transcript?.lastExplicitInput;
     if (!input || input.stepIndex !== candidate.transcript.lastExplicitInput?.stepIndex ||
       (input.turnId ?? `step:${input.stepIndex}`) !== turn || !core.automaticAgyWatermark(transcript, env)) return;
@@ -64,10 +66,14 @@ try {
   if (candidate) {
     let accepted;
     try { accepted = await settleHardWater(candidate, payload, process.env); } catch { accepted = false; }
-    if (accepted !== undefined) {
-      const warning = core.highContextWarning(candidate.tokens, 'antigravity', undefined, process.env, accepted);
+    const missed = candidate.endpoint === 'antigravity' && accepted !== true && core.claimAppCompactMiss({
+      conversationId: candidate.conversationId, env: process.env,
+    });
+    if (accepted !== undefined || missed) {
+      const warning = accepted === undefined ? '' :
+        core.highContextWarning(candidate.tokens, 'antigravity', undefined, process.env, accepted);
       const recovery = output.injectSteps?.[0]?.systemMessage.systemMessage;
-      output.injectSteps = [{ systemMessage: { systemMessage: [warning, recovery].filter(Boolean).join('\n\n') } }];
+      output.injectSteps = [{ systemMessage: { systemMessage: [warning, recovery, missed].filter(Boolean).join('\n\n') } }];
     }
   }
 } catch {

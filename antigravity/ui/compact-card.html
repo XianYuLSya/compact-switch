@@ -473,6 +473,32 @@ container holding the app. Specify either width or maxWidth, and either height o
       : '卡片未能确认本轮结束，可在聊天输入框执行 /compact');
   }
 
+  async function pollAppJob(data) {
+    const current = ++generation;
+    render('waiting', '等待本轮结束并核实 CHECKPOINT 落盘…');
+    const deadline = Date.now() + 45 * 60_000;
+    while (data.ticket && data.conversationId && card.getHostCapabilities()?.serverTools && Date.now() < deadline) {
+      try {
+        const response = await callTicket(data, { action: 'poll_app_job' }, { timeout: 5000 });
+        if (current !== generation) return;
+        const result = response?.isError ? undefined : response?.structuredContent;
+        if (result?.status === 'confirmed') {
+          render('success', result.outcome === 'handover' ? '已确认换新会话接力' : '已确认压缩落盘（CHECKPOINT）');
+          return;
+        }
+        if (result?.status === 'not_applied') {
+          render('warning', result.landed ? '压缩已落盘，续跑未完成' : '压缩未生效（未落盘 CHECKPOINT）', result.reason);
+          return;
+        }
+      } catch {
+        if (current !== generation) return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (current !== generation) return;
+    }
+    render('warning', '未能核实 CHECKPOINT 落盘');
+  }
+
   card.ontoolinput = event => {
     input = event?.arguments || {};
     render('waiting', '正在锁存防失忆留言…');
@@ -480,6 +506,7 @@ container holding the app. Specify either width or maxWidth, and either height o
 
   card.ontoolresult = event => {
     if (event?.isError) {
+      generation += 1;
       render('danger', '压缩开关调用异常', event.content?.find(item => item.type === 'text')?.text);
       return;
     }
@@ -487,6 +514,10 @@ container holding the app. Specify either width or maxWidth, and either height o
     if (!details) {
       generation += 1;
       const text = event?.content?.find(item => item.type === 'text')?.text;
+      if (text === '停止后自动压缩续跑') {
+        render('warning', '未能核实 CHECKPOINT 落盘');
+        return;
+      }
       render(text === '暂不可用，继续工作稍后再试' ? 'warning' : 'success', text || '压缩开关');
       return;
     }
@@ -494,10 +525,10 @@ container holding the app. Specify either width or maxWidth, and either height o
     data.mode ||= input.mode || 'compact';
     data.keepChars ??= [...String(input.keep || '')].length;
     if (data.cardAction === 'app_auto_compact') {
-      generation += 1;
       if (data.appStatus === 'queued') {
-        render('success', '已排队，请结束本轮回复。');
+        void pollAppJob(data);
       } else {
+        generation += 1;
         render('warning', '自动压缩暂不可用', '先别结束本轮，继续干活，稍后再调');
       }
     } else if (data.cardAction === 'manual_compact_copy' ||

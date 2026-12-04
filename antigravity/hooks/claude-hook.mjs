@@ -48,7 +48,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
   const result = updateClaudeSessionState(id, env, (state, { writable }) => {
     if (event === 'PreCompact') {
       return state.goal || state.autoGoal || state.keep || state.constraints?.length
-        ? 'Preserve the session goal, progress and the next action in the compaction summary.' : undefined;
+        ? 'Preserve the session goal, user constraints, progress and the next action in the compaction summary.' : undefined;
     }
     if (nativeProbe) return;
 
