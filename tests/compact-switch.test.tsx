@@ -38,6 +38,8 @@ type World = {
   fileBytes: Record<string, Uint8Array>
   readErrors: Record<string, string>
   links: Set<string>
+  fsReads: string[]
+  fsLists: string[]
   /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
   commands: string[]
   /** 排着队、还没跑的 /compact。 */
@@ -78,6 +80,7 @@ type SetupOptions = {
   env?: Record<string, string>
   caseInsensitiveReads?: boolean
   sessionId?: string
+  sessionRoot?: string
 }
 
 function setup(on: On, files: Record<string, string>, options: SetupOptions = {}) {
@@ -87,6 +90,8 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     fileBytes: {},
     readErrors: {},
     links: new Set(),
+    fsReads: [],
+    fsLists: [],
     commands: [],
     queue: [],
     isCommandRefused: false,
@@ -106,7 +111,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   mock.env(on, { USERPROFILE: `${HOME}/`, HOME: `${HOME}/`, ...options.env })
   const clock = mock.clock(on, { now: Date.UTC(2026, 10, 13, 10, 0) })
   on('session.id', () => ({ value: options.sessionId ?? 's1' }))
-  on('session.root', () => ({ value: '/tmp/repo' }))
+  on('session.root', () => ({ value: options.sessionRoot ?? '/tmp/repo' }))
   on('tool.register', (_, e) => {
     world.tools.push(e as unknown as World['tools'][number])
     return { value: { tool: `mcp__compact-switch__${e.name}` } }
@@ -147,6 +152,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const normTestPath = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, '')
   on('fs.read', (_, e) => {
     const want = normTestPath(e.path)
+    world.fsReads.push(want)
     if (world.readErrors[want]) return { deny: world.readErrors[want] }
     const keys = Object.keys({ ...world.files, ...world.fileBytes })
     const key = keys.find(k => normTestPath(k) === want) ??
@@ -163,27 +169,28 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   })
   on('fs.list', (_, e) => {
     const dir = normTestPath(e.path ?? '').replace(/\/+$/, '')
+    world.fsLists.push(dir)
     const prefix = `${dir}/`
-    const seen = new Map<string, 'file' | 'dir'>()
-    for (const rawKey of Object.keys(world.files)) {
+    const seen = new Map<string, { kind: 'file' | 'dir'; size: number }>()
+    for (const rawKey of Object.keys({ ...world.files, ...world.fileBytes })) {
       const k = normTestPath(rawKey)
       if (!k.startsWith(prefix)) continue
       const rest = k.slice(prefix.length)
       if (!rest) continue
       const slash = rest.indexOf('/')
       if (slash === -1) {
-        seen.set(rest, 'file')
+        const size = world.fileBytes[rawKey]?.length ?? new TextEncoder().encode(world.files[rawKey]).length
+        seen.set(rest, { kind: 'file', size })
       } else {
         const sub = rest.slice(0, slash)
-        if (!seen.has(sub)) seen.set(sub, 'dir')
+        if (!seen.has(sub)) seen.set(sub, { kind: 'dir', size: 0 })
       }
     }
     if (seen.size === 0) return { deny: `ENOENT: ${e.path}` }
     return {
-      value: [...seen.entries()].map(([name, kind]) => ({
+      value: [...seen.entries()].map(([name, info]) => ({
         name,
-        kind,
-        size: 0,
+        ...info,
         mtimeMs: 0,
         isLink: world.links.has(`${dir}/${name}`),
       })),
@@ -314,6 +321,23 @@ async function versionOf(source: string | Uint8Array) {
   const bytes = typeof source === 'string' ? new TextEncoder().encode(source) : source
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
   return Array.from(hash.slice(0, 4), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+type CanvasNode = {
+  id: string
+  title: string
+  kind?: 'card' | 'group' | 'sticky'
+  summary?: string
+  color?: string
+  group?: string
+  badge?: string
+}
+
+const canvas = (title: string, nodes: CanvasNode[] = [{ id: 'task', title: '发布清单' }], summary?: string) =>
+  JSON.stringify({ schemaVersion: '3.0', title, summary, nodes, edges: [] }, null, 2)
+
+function mapOutline(output: string): string {
+  return /――― 项目活图（[^\n]+）―――\n([\s\S]*?)(?=\n\n|$)/.exec(output)?.[1] ?? ''
 }
 
 /**
@@ -876,6 +900,196 @@ test('常驻与恢复按源字节标版本，清单只列成功注入的逻辑�
   const partial = await status($, { restore: true })
   expect(partial).toContain('【已原样注入文件清单】角色：reviewer｜角色卡 reviewer')
   expect(partial).not.toContain('入口（')
+})
+
+test('SDK 从宿主根恢复项目活图，无需设置常驻项，版本按母文件字节计算', async ($, on) => {
+  const root = '/tmp/sample-workspace'
+  const map = `${root}/.map/maps/Launch.json`
+  const source = '\uFEFF' + canvas('发布计划', [{ id: 'task', title: '交付样例' }]).replaceAll('\n', '\r\n')
+  const { world } = setup(on, {}, { sessionRoot: root })
+  world.fileBytes[map] = new TextEncoder().encode(source)
+  await start($)
+  const restore = () => status($, { restore: true })
+  const version = await versionOf(source)
+  const expected = `项目活图（Launch.json｜版本 ${version}｜完整）`
+  expect(await restore()).toContain(`【已原样注入文件清单】角色：未绑｜项目活图（Launch.json，版本 ${version}，完整）`)
+  expect(await status($)).toContain('项目活图：')
+  expect(await runCompact($, undefined, 'auto')).toHaveProperty('messages')
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(expected)
+  world.fileBytes[map] = new TextEncoder().encode(source.replace('交付样例', '复核样例'))
+  expect(await restore()).toContain(await versionOf(world.fileBytes[map]!))
+})
+
+test('SDK 活图绑定最近的 docs 父目录，否则绑定看板目录，只有无效看板才使用宿主根', async ($, on) => {
+  const board = '/tmp/repo/docs/examples/sample/docs/status/STATUS.md'
+  const root = '/tmp/repo/docs/examples/sample'
+  const plainBoard = '/tmp/other-sample/STATUS.md'
+  const parentMap = '/tmp/repo/.map/maps/Parent.json'
+  const childMap = `${root}/.map/maps/Child.json`
+  const { world } = setup(on, {
+    [board]: '# 子项目',
+    [plainBoard]: '# 独立示例',
+    '/tmp/repo/../other-sample/STATUS.md': '# 独立示例',
+    [childMap]: canvas('子项目图'),
+    [parentMap]: canvas('宿主项目图'),
+    '/tmp/other-sample/.map/maps/Demo.json': canvas('独立示例图'),
+  })
+  await start($)
+  const restore = (board: string) => status($, { board, restore: true })
+  expect(await restore(board)).toContain('项目活图（Child.json｜')
+  expect(world.fsReads).not.toContain(parentMap)
+  world.links.add(root)
+  expect(await restore(board)).not.toContain('项目活图')
+  world.links.delete(root)
+  delete world.files[childMap]
+  expect(await restore(board)).not.toContain('项目活图')
+  expect(await restore(plainBoard)).toContain('项目活图（Demo.json｜')
+  expect(await restore('../other-sample/STATUS.md')).toContain('项目活图（Demo.json｜')
+  expect(await restore(`${root}/docs/MISSING.md`)).toContain('项目活图（Parent.json｜')
+})
+
+test('SDK 活图优先选看板点名，再取阶段匹配，最后只接受无歧义候选', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const board = '/tmp/repo/docs/STATUS.md'
+  const stageMap = `${root}/doing/doing·发布.json`
+  const planning = `${root}/plan/plan·采购.json`
+  const overview = `${root}/总览.json`
+  const { world } = setup(on, {
+    [board]: '# 项目-doing阶段\n\n# 历史\n当前活图为 `./.map/maps/plan/plan·采购.json`。',
+    [stageMap]: canvas('发布'),
+    [planning]: canvas('采购'),
+    [overview]: canvas('总览'),
+    [`${root}/Empty.json`]: canvas('空图', []),
+    [`${root}/Invalid.json`]: '{',
+  })
+  await start($)
+  const restore = () => status($, { board, restore: true })
+  expect(await restore()).toContain('项目活图（plan/plan·采购.json｜')
+  world.files[board] = '# 项目-doing阶段'
+  expect(await restore()).toContain('项目活图（doing/doing·发布.json｜')
+  world.files[board] = '# 项目'
+  expect(await restore()).not.toContain('项目活图')
+  delete world.files[planning]
+  expect(await restore()).toContain('项目活图（doing/doing·发布.json｜')
+  delete world.files[stageMap]
+  expect(await restore()).toContain('项目活图（总览.json｜')
+})
+
+test('SDK 活图按目录元数据拦截各级链接，只读两层和不超过 256 KiB 的 JSON', async ($, on) => {
+  const root = '/tmp/repo'
+  const catalog = `${root}/.map/maps`
+  const map = `${catalog}/phase/Example.json`
+  const { world } = setup(on, {
+    [map]: canvas('唯一真图'),
+    [`${catalog}/OverLimit.json`]: canvas('超限图', [], '界'.repeat(90_000)),
+    [`${catalog}/.hidden.json`]: canvas('隐藏文件'),
+    [`${catalog}/.cache/Other.json`]: canvas('隐藏目录'),
+    [`${catalog}/phase/deep/Other.json`]: canvas('更深的目录'),
+    [`${catalog}/phase/NOTE.md`]: '无关正文',
+  })
+  await start($)
+  const restore = () => status($, { restore: true })
+  for (const link of [`${root}/.map`, catalog, `${catalog}/phase`, map]) {
+    world.links.add(link)
+    expect(await restore()).not.toContain('项目活图')
+    world.links.delete(link)
+  }
+  expect(world.fsReads.filter(path => path.startsWith(catalog))).toEqual([])
+  expect(world.fsLists).not.toContain(`${catalog}/.cache`)
+  expect(world.fsLists).not.toContain(`${catalog}/phase/deep`)
+  expect(await restore()).toContain('项目活图（phase/Example.json｜')
+  expect(world.fsReads.filter(path => path.startsWith(catalog))).toEqual([map])
+})
+
+test('SDK 活图扫描最多 32 个 JSON 文件', async ($, on) => {
+  const catalog = '/tmp/repo/.map/maps'
+  const files = Object.fromEntries(Array.from({ length: 33 }, (_, i) =>
+    [`${catalog}/${String(i).padStart(2, '0')}.json`, '{']))
+  const { world } = setup(on, files)
+  await start($)
+  expect(await status($, { restore: true })).not.toContain('项目活图')
+  expect(world.fsReads.filter(path => path.startsWith(catalog))).toHaveLength(32)
+})
+
+test('SDK 活图优先保留定案与在途任务，保留组上下文并在预算内折叠已验项', async ($, on) => {
+  const map = '/tmp/repo/.map/maps/Demo.json'
+  const { world } = setup(on, {
+    [map]: canvas('示例图', [
+      ...Array.from({ length: 30 }, (_, i) => ({ id: `done-${i}`, title: `检查已通过 ${i}`, color: 'emerald' })),
+      { id: 'next', title: '列入计划', color: 'slate', group: 'release' },
+      { id: 'running', title: '正在联调', color: 'blue', group: 'release' },
+      { id: 'blocked', title: '等待确认', color: 'amber', group: 'release', badge: '需复核' },
+      { id: 'limit', title: '线上只读', color: 'rose', group: 'release' },
+      { id: 'rule', title: '先验证再交付', color: 'violet', group: 'release' },
+      { id: 'decision', title: '采用公开样例', color: 'indigo', group: 'release' },
+      { id: 'release', title: '发布', kind: 'group' },
+    ], '交付安排'),
+    '/tmp/repo/.map/maps/.notes/demo.md': '不应读取的备注',
+  })
+  await start($)
+  const restore = await status($, { restore: true })
+  const outline = mapOutline(restore)
+  expect(restore).toContain('｜节选）')
+  expect(outline).toMatch(/^示例图[\s\S]+交付安排/)
+  expect(outline).toMatch(/发布[^\n]+采用公开样例[^]*先验证再交付[^]*线上只读[^]*等待确认[^\n]+需复核[^]*正在联调[^]*列入计划[^]*已验[^\n]*\d/)
+  expect(outline).not.toMatch(/\brelease\b|不应读取的备注/)
+  expect([...outline].length).toBeLessThanOrEqual(1200)
+  expect(outline.split('\n').length).toBeLessThanOrEqual(24)
+
+  world.files[map] = canvas('详细示例图', Array.from({ length: 12 }, (_, i) => ({
+    id: `task-${i}`, title: `交付要求 ${i}`, summary: '复核😀'.repeat(100),
+    color: i < 6 ? 'indigo' : 'emerald',
+  })))
+  const detailed = await status($, { restore: true })
+  expect(detailed).toContain('｜节选）')
+  expect(mapOutline(detailed)).toMatch(/交付要求 0[^]*已验 \d+ 项折叠/)
+  expect([...mapOutline(detailed)].length).toBeLessThanOrEqual(1200)
+})
+
+test('SDK 活图输出仅保留画布摘要，清除绝对路径和内部哈希', async ($, on) => {
+  const map = '/tmp/repo/.map/maps/Demo.json'
+  const source = canvas('示例图 文件:/opt/example/private.txt', [{
+    id: 'task', title: '交付样例', summary: 'C:\\Example\\secret.md 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  }], '计划见 `D:\\Example Folder\\private.md`、\\\\ExampleShare\\folder\\secret.md 和 https://example.org/guide')
+  const { world } = setup(on, { [map]: source })
+  await start($)
+  const restore = await status($, { restore: true })
+  expect(mapOutline(restore)).toContain('交付样例')
+  expect(mapOutline(restore)).toContain('https://example.org/guide')
+  expect(restore).not.toMatch(/\/opt\/|ExampleShare|Example Folder|private\.md|C:\\Example|0123456789abcdef|\/tmp\/repo/)
+  expect(world.fsReads).toContain(map)
+})
+
+test('SDK 自定义入口只在缺件时回落技能入口，拒绝非法路径、链接和读取错误', async ($, on) => {
+  const fallback = `${SKILL}/SKILL.md`
+  const custom = `${SKILL}/entries/OLD.md`
+  const { world } = setup(on, { ...FILES })
+  const setEntry = (entryFile: string) => {
+    world.files[CONFIG_PATH] = JSON.stringify({ skillDir: SKILL, entryFile })
+  }
+  const restore = () => status($, { role: 'reviewer', restore: true })
+  await start($)
+  setEntry('entries/OLD.md')
+  expect(await restore()).toContain('入口（SKILL.md｜')
+  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain('入口原文第一句')
+  world.files[custom] = '自定义入口'
+  expect(await restore()).toContain('入口（entries/OLD.md｜')
+  world.readErrors[custom] = 'ENOENT'
+  expect(await restore()).toContain('入口（SKILL.md｜')
+  world.readErrors[custom] = 'EACCES: /tmp/ENOENT/OLD.md'
+  expect(await status($, { role: 'reviewer' })).toContain('无读取权限')
+  expect(await restore()).not.toContain('入口（')
+  delete world.readErrors[custom]
+  world.links.add(custom)
+  expect(await status($, { role: 'reviewer' })).toContain('路径不能经过链接')
+  expect(await restore()).not.toContain('入口（')
+  setEntry('../OLD.md')
+  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
+  setEntry('bad\0name.md')
+  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
+  setEntry('missing.md')
+  world.links.add(fallback)
+  expect(await restore()).not.toContain('入口（')
 })
 
 test('SDK 只注入会话显式绑定的文件，独立看板标记角色未绑', async ($, on) => {

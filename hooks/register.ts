@@ -1,7 +1,7 @@
 // 压缩开关：会话里的 Claude 调 compact 记下要求，插件用定时器代发一条带编号的
 // /compact（会话空下来才跑）；压缩钩子见到第一行编号对得上，就在结果末尾原样接上要求留下的话。
-// 目标、硬约束、角色与看板可常驻在系统提示末尾。
-// 只读用户指定的看板/角色文件、可选的 ~/.agents/compact-switch/config.json 和自己的 plugin.json，
+// 目标、硬约束、角色、看板与项目活图可常驻在系统提示末尾。
+// 只读绑定的文件、当前项目的画布、可选的 ~/.agents/compact-switch/config.json 和自己的 plugin.json，
 // 不写文件、不改设置、不给别的会话发消息、不起进程、不联网。
 //
 // 一条要求一个状态：waiting（记下了，还没代发）→ sent（已代发 /compact）→ compacting
@@ -83,9 +83,6 @@ const publicErrors = new Set<string>(Object.values(ERROR_TEXT))
  * 按会话存在 $.store 里的设置：插件重载、应用重启后还在。
  */
 type Saved = { goal?: string; constraints?: string[]; keep?: string; role?: string; board?: string; paused: boolean }
-
-const hasResident = (saved: Saved): boolean =>
-  saved.goal !== undefined || !!saved.constraints?.length || saved.role !== undefined || saved.board !== undefined
 
 const storeKey = (sessionId: string) => `session:${sessionId}`
 const isConstraint = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
@@ -234,12 +231,17 @@ function missingLines(parts: { label: string; isRead: boolean; note?: string }[]
     .map(part => `注意：${part.label}${part.note ? `（${part.note}）` : '读不到'}`)
 }
 
-/** 常驻段那几行：设了任一常驻项就列各部分的字数，都没设只说系统提示里那一行提示。 */
+async function sessionResident($: EngineInterface, saved: Saved, now: number, options?: { restore: true; keep: string }) {
+  const workspaceRoot = await $.session.root().catch(() => undefined)
+  return buildResident($, saved, now, { ...options, workspaceRoot })
+}
+
+/** 有常驻内容时列各部分的字数，否则报告通用提示。 */
 async function residentLines($: EngineInterface, saved: Saved, now: number, lead: string): Promise<string[]> {
-  if (!hasResident(saved)) {
+  const resident = await sessionResident($, saved, now)
+  if (resident.parts.length === 0) {
     return [`${lead}未设置常驻项，不常驻；组装系统提示时只在末尾放一行提示（${countChars(HINT)} 字）`]
   }
-  const resident = await buildResident($, saved, now)
   return [lead, ...describeParts(resident), ...missingLines(resident.parts)]
 }
 
@@ -605,7 +607,7 @@ export const register: Register = on => {
       const recovery = last?.recovery
       const pending = (await $.state.get(PENDING)).value
       const keep = recovery?.keep ?? saved.keep ?? (isKnown(pending) ? pending.keep : '')
-      const resident = await buildResident($, recovery ? recoverySettings(saved, recovery) : saved, now, { restore: true, keep })
+      const resident = await sessionResident($, recovery ? recoverySettings(saved, recovery) : saved, now, { restore: true, keep })
       return { result: [warning, resident.text, reminder(last)].filter(Boolean).join('\n\n') }
     }
     const lines = [warning, usageLine(usage)].filter(Boolean)
@@ -776,10 +778,10 @@ export const register: Register = on => {
       const last = await takeRecovery($)
       if (last?.recovery) saved = recoverySettings(saved, last.recovery)
       const note = reminder(last)
-      if (!hasResident(saved)) {
+      const resident = await sessionResident($, saved, now)
+      if (resident.parts.length === 0) {
         return { sections: [...sections, { id: HINT_ID, text: [HINT, note].filter(Boolean).join('\n\n'), scope: 'session' }] }
       }
-      const resident = await buildResident($, saved, now)
       return {
         sections: [...sections, { id: SECTION_ID, text: [resident.text, note].filter(Boolean).join('\n\n'), scope: 'session' }],
       }

@@ -1,4 +1,4 @@
-// 常驻段：目标、用户硬约束、进度看板顶与可选角色，每次现读拼成一段文字。
+// 常驻段：目标、用户硬约束、进度看板顶、项目活图与可选角色，每次现读拼成一段文字。
 // prompt.compose 把它加在系统提示末尾；compact、status 用它报字数。
 // 没有常驻项的会话只加一行简短通用提示（HINT）。
 import type { EngineInterface } from 'claude-code'
@@ -23,7 +23,7 @@ export const HINT =
 
 /** 单项常驻内容读取情况。 */
 export type ResidentPart = {
-  /** 核心目标 / 入口 / 角色卡 / 阶段单关 / 看板顶 */
+  /** 核心目标 / 入口 / 角色卡 / 阶段单关 / 看板顶 / 项目活图 */
   label: string
   /** 放进常驻段的原文字数（看板顶按截取后算）。 */
   chars: number
@@ -171,7 +171,7 @@ export function resolveSafeSubpath(root: string, rel: string): { path: string } 
     return { error: '配置路径须为相对子路径，不能使用绝对路径' }
   }
   const segs = trimmed.split(/[\\/]+/).filter(Boolean)
-  if (segs.length === 0 || segs.some(s => s === '.' || s === '..' || s.includes(':'))) {
+  if (segs.length === 0 || segs.some(s => s === '.' || s === '..' || /[:\0]/.test(s))) {
     return { error: '配置路径不能包含 .. 或非法路径段' }
   }
   const joined = joinPath(root, ...segs)
@@ -186,9 +186,11 @@ export function resolveSafeSubpath(root: string, rel: string): { path: string } 
 /** 宿主错误可能含文件路径或运行信息，只返回可公开的原因。 */
 const readFailure = (err: unknown): string => {
   const text = err instanceof Error ? err.message : String(err)
-  if (/ENOENT/.test(text)) return '文件不存在'
-  if (/EISDIR/.test(text)) return '路径是目录而非文件'
-  if (/EACCES|EPERM/.test(text)) return '无读取权限'
+  const code = /(?:^|[\s:])(ENOENT|EISDIR|ENOTDIR|EACCES|EPERM)(?=[:\s]|$)/.exec(text)?.[1]
+  if (code === 'ENOENT') return '文件不存在'
+  if (code === 'EISDIR') return '路径是目录而非文件'
+  if (code === 'ENOTDIR') return '路径不是目录'
+  if (code === 'EACCES' || code === 'EPERM') return '无读取权限'
   return '读取失败'
 }
 
@@ -265,16 +267,237 @@ function sourceVersion(bytes: Uint8Array): string {
 type WorkspaceFile = { text: string; version: string }
 type RoleFile = (WorkspaceFile & { displayName: string }) | { error: string }
 
-async function readWorkspaceFile($: EngineInterface, path: string): Promise<WorkspaceFile | { error: string }> {
+async function readBytes(
+  $: EngineInterface, path: string, maxBytes?: number,
+): Promise<Uint8Array | { error: string }> {
   if (path.includes('\0')) return { error: '路径不能包含空字符' }
   try {
     const got = await $.fs.read(path, { as: 'bytes' })
     if (typeof got?.base64 !== 'string') return { error: '不是文本' }
-    const bytes = Uint8Array.from(atob(got.base64), char => char.charCodeAt(0))
-    return { text: new TextDecoder().decode(bytes), version: sourceVersion(bytes) }
+    if (maxBytes !== undefined && got.base64.length > Math.ceil(maxBytes / 3) * 4) {
+      return { error: '文件超过大小限制' }
+    }
+    const decoded = atob(got.base64)
+    if (maxBytes !== undefined && decoded.length > maxBytes) return { error: '文件超过大小限制' }
+    return Uint8Array.from(decoded, char => char.charCodeAt(0))
   } catch (err) {
     return { error: readFailure(err) }
   }
+}
+
+async function readWorkspaceFile($: EngineInterface, path: string): Promise<WorkspaceFile | { error: string }> {
+  const bytes = await readBytes($, path)
+  if ('error' in bytes) return bytes
+  return { text: new TextDecoder().decode(bytes), version: sourceVersion(bytes) }
+}
+
+const MAP_BYTES = 256 * 1024
+const MAP_FILES = 32
+const MAP_CHARS = 1200
+const MAP_LINES = 24
+
+type MapNode = {
+  id: string
+  kind?: unknown
+  title?: unknown
+  summary?: unknown
+  group?: unknown
+  color?: unknown
+  badge?: unknown
+}
+
+type Canvas = {
+  shortPath: string
+  bytes: Uint8Array
+  title: string
+  summary?: unknown
+  nodes: MapNode[]
+}
+
+const boardStage = (text: string) => {
+  const firstLine = text.trimStart().split(/\r?\n/, 1)[0] ?? ''
+  return /(?:^|[^\p{L}\p{N}_])(grill|plan|doing|end)(?=阶段|关|[^\p{L}\p{N}_-]|$)/iu.exec(firstLine)?.[1]?.toLowerCase()
+}
+
+async function mapRoot(
+  $: EngineInterface, workspaceRoot: string | undefined, boardPath: string | undefined,
+): Promise<string | undefined> {
+  if (boardPath === undefined) return workspaceRoot || undefined
+
+  const path = boardPath.replaceAll('\\', '/')
+  const volume = /^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+\/|\/)/.exec(path)?.[0]
+  if (!volume) return undefined
+  const dirs: string[] = []
+  for (const name of path.slice(volume.length).split('/').slice(0, -1)) {
+    if (name === '' || name === '.') continue
+    if (name === '..') {
+      if (dirs.length === 0) continue
+      // Collapsing '..' has different meaning if a preceding directory is a link.
+      const current = await checkRootPath($, volume, joinPath(volume, ...dirs), 'dir')
+      if ('error' in current) return undefined
+      dirs.pop()
+    } else {
+      dirs.push(name)
+    }
+  }
+  const isWindows = volume !== '/'
+  const docs = dirs.findLastIndex(name => (isWindows ? name.toLowerCase() : name) === 'docs')
+  const names = docs < 0 ? dirs : dirs.slice(0, docs)
+  const root = names.length === 0 ? volume : joinPath(volume, ...names)
+
+  // The host's root is trusted. Check intermediate directories when a board
+  // binds a project below that root or in a separately opened project.
+  const workspace = workspaceRoot?.replaceAll('\\', '/').replace(/\/+$/, '')
+  const compare = (value: string) => isWindows ? value.toLowerCase() : value
+  if (workspace && compare(root.replace(/\/+$/, '')) === compare(workspace)) return workspaceRoot
+  const anchor = workspace && compare(root).startsWith(compare(workspace + '/')) ? workspace : volume
+  if (root === anchor) return root
+  const checked = await checkRootPath($, anchor, root, 'dir')
+  return 'path' in checked ? checked.path : undefined
+}
+
+function catalogName(name: string): boolean {
+  return name.trim() !== '' && !name.startsWith('.') && !/[. ]$/u.test(name) &&
+    !/[<>:"/\\|?*\u0000-\u001f]/u.test(name)
+}
+
+async function scanCanvases($: EngineInterface, root: string): Promise<Canvas[]> {
+  const catalog = await checkRootPath($, root, joinPath(root, '.map', 'maps'), 'dir')
+  if ('error' in catalog) return []
+  const canvases: Canvas[] = []
+  let scanned = 0
+
+  async function scan(dir: string, prefix = '') {
+    const entries = await $.fs.list(dir).catch(() => [])
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    for (const { name, kind, size, isLink } of entries) {
+      if (scanned === MAP_FILES) break
+      if (isLink !== false || !catalogName(name)) continue
+      const path = joinPath(dir, name)
+      if (kind === 'dir' && prefix === '') {
+        await scan(path, name + '/')
+      } else if (kind === 'file' && name.endsWith('.json') && catalogName(name.slice(0, -5))) {
+        scanned++
+        if (!Number.isSafeInteger(size) || size < 0 || size > MAP_BYTES) continue
+        const bytes = await readBytes($, path, MAP_BYTES)
+        if ('error' in bytes) continue
+        try {
+          const data = JSON.parse(new TextDecoder('utf-8').decode(bytes)) as Partial<Canvas> &
+            { schemaVersion?: unknown; edges?: unknown }
+          if (data?.schemaVersion === '3.0' && typeof data.title === 'string' && data.title.trim() &&
+              Array.isArray(data.edges) && Array.isArray(data.nodes) && data.nodes.length > 0 &&
+              data.nodes.every(node => typeof node?.id === 'string' && node.id !== '')) {
+            canvases.push({ shortPath: prefix + name, bytes, title: data.title, summary: data.summary, nodes: data.nodes })
+          }
+        } catch {
+          // A malformed canvas cannot take precedence over a usable one.
+        }
+      }
+    }
+  }
+  await scan(catalog.path)
+  return canvases
+}
+
+function chooseCanvas(canvases: Canvas[], boardText: string): Canvas | undefined {
+  const body = boardText.trimStart().split(/\r?\n/).slice(1).join('\n').replaceAll('\\', '/')
+  const stage = boardStage(boardText)
+  const basename = (canvas: Canvas) => canvas.shortPath.split('/').at(-1)!.slice(0, -5)
+
+  const mentions = (stem: string) => {
+    const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}_/·-])${escaped}(?:\\.json)?(?=$|[^\\p{L}\\p{N}_/·.-]|\\.(?=$|\\s))`, 'u')
+      .test(body)
+  }
+  const uniqueBest = (score: (canvas: Canvas) => number) => {
+    const scores = canvases.map(score)
+    const best = Math.max(0, ...scores)
+    return best > 0 && scores.indexOf(best) === scores.lastIndexOf(best)
+      ? canvases[scores.indexOf(best)]
+      : undefined
+  }
+
+  const named = uniqueBest(canvas => {
+    const stem = canvas.shortPath.slice(0, -5)
+    const catalogPath = '.map/maps/' + stem
+    if (mentions(catalogPath) || mentions('./' + catalogPath)) return 3
+    if (stem.includes('/') && mentions(stem)) return 2
+    return mentions(basename(canvas)) ? 1 : 0
+  })
+  if (named) return named
+  if (stage) {
+    const matching = uniqueBest(canvas => {
+      const name = basename(canvas).toLowerCase()
+      const inStage = canvas.shortPath.toLowerCase().startsWith(stage + '/')
+      const hasPrefix = name === stage || (name.startsWith(stage) && /^[·\s_-]/u.test(name.slice(stage.length)))
+      return inStage && hasPrefix ? 3 : hasPrefix ? 2 : inStage ? 1 : 0
+    })
+    if (matching) return matching
+  }
+  if (canvases.length === 1) return canvases[0]
+  const active = canvases.filter(canvas => basename(canvas) !== '总览')
+  return active.length === 1 ? active[0] : undefined
+}
+
+function safeMapText(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/(["'`])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '[路径已省略]')
+    .replace(
+      /(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’`<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’`<>()\[\]，。；、]+/giu,
+      (_match, url: string | undefined) => url ?? '[路径已省略]',
+    )
+    .replace(/\b(?:[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi, '[编号已省略]')
+    .replace(/[\s\u0000-\u001f\u007f]+/gu, ' ').trim()
+}
+
+const MAP_STATES = new Map([
+  ['indigo', { rank: 0, label: '定案' }],
+  ['violet', { rank: 1, label: '约束' }],
+  ['rose', { rank: 2, label: '约束' }],
+  ['amber', { rank: 3, label: '卡点' }],
+  ['blue', { rank: 4, label: '在途' }],
+  ['slate', { rank: 5, label: '待定' }],
+  ['emerald', { rank: 6, label: '已验' }],
+])
+
+function canvasOutline(canvas: Canvas) {
+  let complete = true
+  const brief = (value: unknown, limit: number) => {
+    const chars = [...safeMapText(value)]
+    if (chars.length <= limit) return chars.join('')
+    complete = false
+    return chars.slice(0, limit - 1).join('') + '…'
+  }
+  const lines = [brief(canvas.title, 100), brief(canvas.summary, 180)].filter(Boolean)
+  const groups = new Map(canvas.nodes.filter(node => node.kind === 'group')
+    .map(node => [node.id, node.title]))
+  const items = canvas.nodes.filter(node => node.kind !== 'group').flatMap(node => {
+    const title = brief(node.title, 80)
+    const summary = brief(node.summary, 120)
+    if (!title && !summary) return []
+    const state = MAP_STATES.get(String(node.color)) ?? MAP_STATES.get('slate')!
+    const group = typeof node.group === 'string' ? brief(groups.get(node.group), 32) : ''
+    const badge = brief(node.badge, 24)
+    const label = group ? `${group}｜${state.label}` : state.label
+    const content = [title, summary].filter(Boolean).join('：')
+    return [{ rank: state.rank, text: `- [${label}] ${content}${badge ? `（${badge}）` : ''}` }]
+  }).sort((a, b) => a.rank - b.rank)
+  const verifiedRank = MAP_STATES.get('emerald')!.rank
+  let verified = items.filter(item => item.rank === verifiedRank).length
+  const folded = (count: number) => `- 已验 ${count} 项折叠`
+  for (const item of items) {
+    const remaining = verified - Number(item.rank === verifiedRank)
+    const proposed = [...lines, item.text, ...(remaining > 0 ? [folded(remaining)] : [])]
+    if (proposed.length > MAP_LINES || countChars(proposed.join('\n')) > MAP_CHARS) {
+      complete = false
+      break
+    }
+    lines.push(item.text)
+    verified = remaining
+  }
+  if (verified > 0) lines.push(folded(verified))
+  return { text: lines.join('\n'), complete }
 }
 
 /** 读取可选的 `~/.agents/compact-switch/config.json`（兼容 UTF-8 BOM），不存在或格式不对时视为空配置。 */
@@ -352,20 +575,22 @@ async function probeGenericRole(
 }
 
 /**
- * 现读已配置的常驻项（goal / role / board），拼出常驻段。
+ * 现读已配置的常驻项与当前项目活图，拼出常驻段。
  * 任一文件读不到只在对应节写明原因，不抛错。
  */
 export async function buildResident(
   $: EngineInterface,
   config: ResidentConfig,
   now: number,
-  { restore = false, keep = '' } = {},
+  { restore = false, keep = '', workspaceRoot }: { restore?: boolean; keep?: string; workspaceRoot?: string | undefined } = {},
 ): Promise<Resident> {
   const parts: ResidentPart[] = []
   const blocks: string[] = []
   const workspaceBlocks: string[] = []
   const injected: string[] = []
   let roleRoot: string | undefined
+  let boardPath: string | undefined
+  let boardText = ''
   const role = config.role?.trim()
 
   const appendFile = (
@@ -434,7 +659,14 @@ export async function buildResident(
         const entryRel = fileCfg.entryFile !== undefined ? fileCfg.entryFile.trim() : 'SKILL.md'
         if (entryRel !== '') {
           const safeEntry = resolveSafeSubpath(root, entryRel)
-          recordLoaded('入口', 'error' in safeEntry ? safeEntry : await readRootFile($, root, safeEntry.path))
+          let entry = 'error' in safeEntry ? safeEntry : await readRootFile($, root, safeEntry.path)
+          const defaultEntry = joinPath(root, 'SKILL.md')
+          if ('path' in safeEntry && safeEntry.path !== defaultEntry &&
+              'error' in entry && entry.error === '文件不存在') {
+            const fallback = await readRootFile($, root, defaultEntry)
+            if ('text' in fallback) entry = fallback
+          }
+          recordLoaded('入口', entry)
         }
 
         const roleLabel = `角色卡 ${role}`
@@ -469,8 +701,10 @@ export async function buildResident(
       })
       if (!restore) workspaceBlocks.push(`――― 看板顶 ―――\n读不到：${got.error}`)
     } else {
+      boardPath = config.board
+      boardText = got.text
       const hasRoleCard = parts.some(part => part.isRead && part.label === `角色卡 ${role}`)
-      const firstLine = got.text.trimStart().split(/\r?\n/, 1)[0] ?? ''
+      const firstLine = boardText.trimStart().split(/\r?\n/, 1)[0] ?? ''
       const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1]
       if (hasRoleCard && roleRoot && role && stage) {
         const stagePath = joinPath(roleRoot, 'team', role, `${stage}.md`)
@@ -486,6 +720,16 @@ export async function buildResident(
         '看板顶', displayName, { text: top.text, version: got.version }, top.complete, top.chars,
         top.isCut ? `超过 ${BOARD_LIMIT} 字，已截断` : undefined,
       )
+    }
+  }
+
+  const project = await mapRoot($, workspaceRoot, boardPath)
+  if (project) {
+    const canvas = chooseCanvas(await scanCanvases($, project), boardText)
+    if (canvas) {
+      const outline = canvasOutline(canvas)
+      const displayName = canvas.shortPath.split('/').map(safeMapText).join('/')
+      appendFile('项目活图', displayName, { text: outline.text, version: sourceVersion(canvas.bytes) }, outline.complete)
     }
   }
 
@@ -507,7 +751,7 @@ async function checkRootPath(
 ): Promise<{ path: string } | { error: string }> {
   // list() exposes link metadata for every component below the configured root.
   const names = path.slice(joinPath(root, '').length).split(/[\\/]/)
-  const isWindows = /^[a-zA-Z]:(?:[\\/]|$)|^\\\\/.test(root)
+  const isWindows = /^[a-zA-Z]:(?:[\\/]|$)|^(?:\\\\|\/\/)/.test(root)
   let dir = root
   try {
     for (const [index, name] of names.entries()) {
