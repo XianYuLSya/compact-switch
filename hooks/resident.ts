@@ -8,6 +8,7 @@ export const TOOL_STATUS = 'mcp__compact-switch__status'
 export const BOARD_LIMIT = 1500
 export const CUT_NOTE = '（以下截断，原文见文件）'
 export const KEEP_MARK = '【压缩前要求原样保留的话】'
+export const isRoleName = (name: string): boolean => /^[A-Za-z0-9_-]+$/.test(name)
 
 /**
  * 未设置任何常驻项（goal / board / role）的会话，系统提示末尾只加这一行通用提示。
@@ -21,8 +22,6 @@ export const HINT =
 export type ResidentPart = {
   /** 核心目标 / 入口 / 角色卡 / 阶段单关 / 看板顶 */
   label: string
-  /** 读的文件路径；纯内存目标或未找到目录时为空。 */
-  path: string
   /** 放进常驻段的原文字数（看板顶按截取后算）。 */
   chars: number
   /** 是否成功纳入常驻段。 */
@@ -175,13 +174,13 @@ export function resolveSafeSubpath(root: string, rel: string): { path: string } 
   return { path: joined }
 }
 
-/** 读文件出错的原因，写短一点。 */
-const reason = (err: unknown): string => {
+/** 宿主错误可能含文件路径或运行信息，只返回可公开的原因。 */
+const readFailure = (err: unknown): string => {
   const text = err instanceof Error ? err.message : String(err)
   if (/ENOENT/.test(text)) return '文件不存在'
   if (/EISDIR/.test(text)) return '路径是目录而非文件'
   if (/EACCES|EPERM/.test(text)) return '无读取权限'
-  return text.replace(/^.*?\$\.fs\.read:\s*/, '')
+  return '读取失败'
 }
 
 async function readFile(
@@ -192,7 +191,7 @@ async function readFile(
     const got = await $.fs.read(path)
     return typeof got === 'string' ? { text: got.replace(/^\uFEFF/, '') } : { error: '不是文本' }
   } catch (err) {
-    return { error: reason(err) }
+    return { error: readFailure(err) }
   }
 }
 
@@ -242,18 +241,18 @@ async function probeGenericRole(
   $: EngineInterface,
   root: string,
   role: string,
-): Promise<{ path: string; got: { text: string } | { error: string } }> {
+): Promise<{ text: string } | { error: string }> {
   const candidates = [
     joinPath(root, 'roles', `${role}.md`),
     joinPath(root, 'team', role, 'ROLE.md'),
     joinPath(root, 'team', role, 'SKILL.md'),
     joinPath(root, 'team', role, '角色.md'),
   ]
-  let firstMiss: { path: string; got: { error: string } } | undefined
+  let firstMiss: { error: string } | undefined
   for (const candidate of candidates) {
     const got = await readRootFile($, root, candidate)
-    if (!('error' in got)) return { path: candidate, got }
-    if (firstMiss === undefined) firstMiss = { path: candidate, got }
+    if (!('error' in got)) return got
+    firstMiss ??= got
   }
   const teamRoleDir = joinPath(root, 'team', role)
   const entries = await checkRootPath($, root, teamRoleDir, 'dir')
@@ -265,10 +264,10 @@ async function probeGenericRole(
     const safeSingle = resolveSafeSubpath(root, `team/${role}/${mdFiles[0].name}`)
     if ('path' in safeSingle) {
       const got = await readRootFile($, root, safeSingle.path)
-      if (!('error' in got)) return { path: safeSingle.path, got }
+      if (!('error' in got)) return got
     }
   }
-  return firstMiss ?? { path: candidates[0]!, got: { error: '文件不存在' } }
+  return firstMiss ?? { error: '文件不存在' }
 }
 
 /**
@@ -287,13 +286,13 @@ export async function buildResident(
 
   if (config.goal) {
     const goalText = config.goal
-    parts.push({ label: '核心目标', path: '', chars: countChars(goalText), isRead: true })
+    parts.push({ label: '核心目标', chars: countChars(goalText), isRead: true })
     blocks.push(`【本会话不可丢失的总目标】\n${goalText}`)
   }
 
   if (config.constraints?.length) {
     const text = config.constraints.join('\n')
-    parts.push({ label: '用户硬约束与禁做项', path: '', chars: countChars(text), isRead: true })
+    parts.push({ label: '用户硬约束与禁做项', chars: countChars(text), isRead: true })
     blocks.push(`【用户硬约束与禁做项】\n${text}`)
   }
 
@@ -301,9 +300,9 @@ export async function buildResident(
 
   if (config.role !== undefined) {
     const cleanRole = config.role.trim()
-    if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
+    if (!isRoleName(cleanRole)) {
       const note = '角色名不合法（仅允许字母、数字、下划线或连字符）'
-      parts.push({ label: '角色卡', path: '', chars: 0, isRead: false, note })
+      parts.push({ label: '角色卡', chars: 0, isRead: false, note })
       if (!restore) blocks.push(`――― 角色卡 ―――\n读不到：${note}`)
     } else {
       // 引擎要求 $.env.get 写字面变量名，便于静态分析列出插件读取的环境变量
@@ -322,16 +321,15 @@ export async function buildResident(
           ? expandHome(cfgSkill, home)
           : undefined
 
-      const recordLoaded = (label: string, path: string, got: { text: string } | { error: string }) => {
+      const recordLoaded = (label: string, got: { text: string } | { error: string }) => {
         if ('error' in got) {
-          parts.push({ label, path, chars: 0, isRead: false, note: `读不到：${got.error}` })
-          const where = path ? `（${path}）` : ''
-          if (!restore) blocks.push(`――― ${label}${where} ―――\n读不到：${got.error}`)
+          parts.push({ label, chars: 0, isRead: false, note: `读不到：${got.error}` })
+          if (!restore) blocks.push(`――― ${label} ―――\n读不到：${got.error}`)
           return
         }
         const text = restore ? got.text : got.text.trimEnd()
-        parts.push({ label, path, chars: countChars(text), isRead: true })
-        blocks.push(`――― ${label}（${path}）―――\n${text}`)
+        parts.push({ label, chars: countChars(text), isRead: true })
+        blocks.push(`――― ${label} ―――\n${text}`)
       }
 
       if (root === undefined) {
@@ -339,48 +337,32 @@ export async function buildResident(
           home === undefined
             ? '找不到用户目录'
             : '未配置角色目录（请设 COMPACT_SWITCH_SKILL_DIR 或 ~/.agents/compact-switch/config.json）'
-        parts.push({ label: `角色卡 ${cleanRole}`, path: '', chars: 0, isRead: false, note })
+        parts.push({ label: `角色卡 ${cleanRole}`, chars: 0, isRead: false, note })
         if (!restore) blocks.push(`――― 角色卡 ${cleanRole} ―――\n读不到：${note}`)
       } else {
         roleRoot = root
         const entryRel = fileCfg.entryFile !== undefined ? fileCfg.entryFile.trim() : 'SKILL.md'
         if (entryRel !== '') {
           const safeEntry = resolveSafeSubpath(root, entryRel)
-          if ('error' in safeEntry) {
-            recordLoaded('入口', '', safeEntry)
-          } else {
-            recordLoaded('入口', safeEntry.path, await readRootFile($, root, safeEntry.path))
-          }
+          recordLoaded('入口', 'error' in safeEntry ? safeEntry : await readRootFile($, root, safeEntry.path))
         }
 
         const roleLabel = `角色卡 ${cleanRole}`
-        if (envPattern !== undefined) {
-          const safeRole = resolveSafeSubpath(root, envPattern.replaceAll('{role}', cleanRole))
-          if ('error' in safeRole) {
-            recordLoaded(roleLabel, '', safeRole)
-          } else {
-            recordLoaded(roleLabel, safeRole.path, await readRootFile($, root, safeRole.path))
-          }
-        } else if (cfgPattern !== undefined) {
-          const safePat = resolveSafeSubpath(root, cfgPattern.replaceAll('{role}', cleanRole))
+        const pattern = envPattern ?? cfgPattern
+        if (pattern !== undefined) {
+          const safePat = resolveSafeSubpath(root, pattern.replaceAll('{role}', cleanRole))
           if ('error' in safePat) {
-            recordLoaded(roleLabel, '', safePat)
+            recordLoaded(roleLabel, safePat)
           } else {
-            const patGot = await readRootFile($, root, safePat.path)
-            if (!('error' in patGot) || envSkill === undefined) {
-              recordLoaded(roleLabel, safePat.path, patGot)
-            } else {
+            let patGot = await readRootFile($, root, safePat.path)
+            if ('error' in patGot && envPattern === undefined && envSkill !== undefined) {
               const probed = await probeGenericRole($, root, cleanRole)
-              if (!('error' in probed.got)) {
-                recordLoaded(roleLabel, probed.path, probed.got)
-              } else {
-                recordLoaded(roleLabel, safePat.path, patGot)
-              }
+              if ('text' in probed) patGot = probed
             }
+            recordLoaded(roleLabel, patGot)
           }
         } else {
-          const probed = await probeGenericRole($, root, cleanRole)
-          recordLoaded(roleLabel, probed.path, probed.got)
+          recordLoaded(roleLabel, await probeGenericRole($, root, cleanRole))
         }
       }
     }
@@ -391,35 +373,33 @@ export async function buildResident(
     if ('error' in got) {
       parts.push({
         label: '看板顶',
-        path: config.board,
         chars: 0,
         isRead: false,
         note: `读不到：${got.error}`,
       })
-      if (!restore) blocks.push(`――― 看板顶（${config.board}）―――\n读不到：${got.error}`)
+      if (!restore) blocks.push(`――― 看板顶 ―――\n读不到：${got.error}`)
     } else {
       const role = config.role?.trim()
-      const rolePath = parts.find(part => part.isRead && part.label === `角色卡 ${role}`)?.path
+      const hasRoleCard = parts.some(part => part.isRead && part.label === `角色卡 ${role}`)
       const firstLine = got.text.trimStart().split(/\r?\n/, 1)[0] ?? ''
       const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1]
-      if (rolePath && roleRoot && role && stage) {
+      if (hasRoleCard && roleRoot && role && stage) {
         const stagePath = joinPath(roleRoot, 'team', role, `${stage}.md`)
         const stageFile = await readRootFile($, roleRoot, stagePath)
         if ('text' in stageFile && stageFile.text.trim()) {
           const label = `阶段单关 ${role}/${stage}`
-          parts.push({ label, path: stagePath, chars: countChars(stageFile.text), isRead: true })
-          blocks.push(`――― ${label}（${stagePath}）―――\n${stageFile.text}`)
+          parts.push({ label, chars: countChars(stageFile.text), isRead: true })
+          blocks.push(`――― ${label} ―――\n${stageFile.text}`)
         }
       }
       const top = boardTop(got.text)
       parts.push({
         label: '看板顶',
-        path: config.board,
         chars: top.chars,
         isRead: true,
         ...(top.isCut ? { note: `超过 ${BOARD_LIMIT} 字，已截断` } : {}),
       })
-      blocks.push(`――― 看板顶（${config.board}）―――\n${top.text}`)
+      blocks.push(`――― 看板顶 ―――\n${top.text}`)
     }
   }
 
@@ -455,7 +435,7 @@ async function checkRootPath($: EngineInterface, root: string, path: string, lea
       dir = joinPath(dir, entry.name)
     }
   } catch (err) {
-    return { error: reason(err) }
+    return { error: readFailure(err) }
   }
 }
 
@@ -467,9 +447,8 @@ async function readRootFile($: EngineInterface, root: string, path: string) {
 /** 各常驻项的字数一行一份，加合计。 */
 export function describeParts(resident: Resident): string[] {
   const lines = resident.parts.map(part => {
-    const where = part.path ? `（${part.path}）` : ''
     const note = part.note ? `，${part.note}` : ''
-    return `- ${part.label}${where}：${part.chars.toLocaleString('en-US')} 字${note}`
+    return `- ${part.label}：${part.chars.toLocaleString('en-US')} 字${note}`
   })
   lines.push(`- 常驻段合计（含说明行）：${resident.total.toLocaleString('en-US')} 字`)
   return lines
