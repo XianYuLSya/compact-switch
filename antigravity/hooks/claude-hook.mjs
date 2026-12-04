@@ -37,11 +37,11 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
   const stage = env.COMPACT_SWITCH_CLAUDE_STAGE;
   const request = env.COMPACT_SWITCH_CLAUDE_RECOVERY_TICKET;
   const nativeProbe = stage === 'compact';
-  const transcript = event === 'PreCompact' || event === 'SessionEnd' ? undefined :
+  const transcript = event === 'PreCompact' ? undefined :
     inspectHostTranscript({ host: 'claude', conversationId: id, cwd, explicitPath: transcriptPath, env });
   const hard = transcript && contextWatermark(transcript.latestContextTokens, 'claude', undefined, env).hard;
   const canQueue = !stage && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1' &&
-    (event === 'Stop' || hard && hasStopHook(env)) && boundTrace(id, cwd, transcriptPath, env) &&
+    (event === 'Stop' || event === 'SessionEnd' || hard && hasStopHook(env)) && boundTrace(id, cwd, transcriptPath, env) &&
     compactExecutableAvailable(resolveClaudeExecutable(env), env);
   let worker;
 
@@ -61,16 +61,27 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
         state.claudeLaunch.turn = { id: randomUUID() };
         return {};
       }
-      if (!turn || (event === 'SessionEnd' && !turn.stoppedAt)) return;
-      if (event === 'SessionEnd') { turn.ended = true; return {}; }
+      if (!turn) return;
       if (payload.stop_hook_active === true || stage || state.claudeLaunch.closed) return;
       const input = bindClaudeTurnInput(turn, transcript);
-      const ended = input && (transcript.lastAssistant?.stepIndex > input.stepIndex ||
-        transcript.terminalStepIndex > input.stepIndex);
-      if (!ended || transcript.lastCancelledStepIndex > input.stepIndex ||
+      if (!input || transcript.lastCancelledStepIndex > input.stepIndex ||
           transcript.lastCompactStepIndex > (turn.compactStep ?? -1)) return;
+      const stopped = event === 'Stop';
+      const observedAt = stopped ? Date.now() : turn.stoppedAt ||
+        (turn.stopObservation?.stepIndex === input.stepIndex && turn.stopObservation?.id === input.id &&
+          turn.stopObservation.at);
+      if (!observedAt) return;
+      const ended = transcript.lastAssistant?.stepIndex > input.stepIndex || transcript.terminalStepIndex > input.stepIndex;
+      if (!ended) {
+        // The host can flush the last assistant and duration after its only Stop.
+        if (!stopped || turn.stopObservation) return;
+        turn.stopObservation = { stepIndex: input.stepIndex, id: input.id, at: observedAt };
+        return {};
+      }
       turn.inputStepIndex = input.stepIndex;
-      turn.stoppedAt ||= Date.now();
+      turn.stoppedAt ||= observedAt;
+      if (!stopped) turn.ended = true;
+      delete turn.stopObservation;
       const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id }, env);
       if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused ||
         (!pending && !hard)) return {};
@@ -114,6 +125,8 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
 
     const boundary = transcript.compactBoundary;
     const clean = deliveryMatches && stage === 'clean' && event === 'UserPromptSubmit';
+    const historicalBoundary = boundary && transcript.lastCompletedClaudeInputStepIndex > transcript.lastCompactStepIndex;
+    if (historicalBoundary) state.lastClaudeRecoveryBoundary = boundary;
     const recovered = boundary && boundary !== state.lastClaudeRecoveryBoundary &&
       (event === 'UserPromptSubmit' || payload.source === 'compact');
     const promptSubmit = event === 'UserPromptSubmit';
