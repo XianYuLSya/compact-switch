@@ -246,6 +246,15 @@ test('native hooks and Codex restore recover a map from the host workspace witho
   const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'codex'] });
   const restore = await runtime.handleToolCall('compact_switch_status', { restore: true });
   assert.match(restore.content[0].text, /项目活图（focus\.json｜[\s\S]*Workspace milestone/);
+  const cli = command => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), command, '--host', 'codex'],
+    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  assert.equal(cli('restore').trimEnd(), restore.content[0].text);
+  assert.equal(JSON.parse(cli('status')).residentChars, [...restore.content[0].text].length);
+  const job = core.issueAppCompactJob({ conversationId: 'app-session', state: { keep: 'Continue' },
+    env, workspaceRoot: cwd });
+  const prompt = core.buildAppHandoverPrompt({ job });
+  assert.match(prompt, /项目活图（focus\.json｜[\s\S]*Workspace milestone/);
+  assert.equal(prompt.includes(cwd), false);
 });
 
 test('running stdio server reloads core, runtime, and card changes without a restart', { timeout: 12000 }, async t => {
