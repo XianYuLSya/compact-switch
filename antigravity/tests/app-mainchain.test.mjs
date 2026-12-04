@@ -1193,7 +1193,7 @@ test('integrated fallback creates an empty successor and sends task text only af
   let successor;
   const creates = [];
   const taskWrites = [];
-  const compactWrites = [];
+  const compactRequests = [];
   const updates = [];
   const server = http.createServer(async (req, res) => {
     const parts = [];
@@ -1223,8 +1223,10 @@ test('integrated fallback creates an empty successor and sends task text only af
         successor.state.runState = running;
       } else {
         assert.equal(body.cascadeId, owned);
-        compactWrites.push(body);
-        f.user(owned, '/compact');
+        compactRequests.push(body);
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'resource_exhausted' }));
+        return;
       }
       res.end('{}');
     } else if (method === 'UpdateConversation') {
@@ -1256,7 +1258,9 @@ test('integrated fallback creates an empty successor and sends task text only af
   assert.equal(finished.phase, 'completed', finished.reason);
   assert.equal(finished.newConversationId, target);
   assert.equal(finished.resumeAttempt, undefined);
-  assert.equal(compactWrites.length, 2);
+  assert.equal(compactRequests.length, 2);
+  const sourceTrace = core.readAppCompactTranscript({ conversationId: owned, env: f.env });
+  assert.equal(sourceTrace.explicitInputs.some(input => input.text === '/compact'), false);
   assert.equal(creates.length, 1);
   assert.equal(creates[0].projectId, projectId);
   assert.equal(creates[0].model, 'flash_lite');

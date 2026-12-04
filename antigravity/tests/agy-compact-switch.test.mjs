@@ -1384,10 +1384,21 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const agyRequest = JSON.parse(fs.readFileSync(path.join(agyTurn, 'compact-switch-request.json'), 'utf8'));
   assert.equal(agyRequest.sessionId, 'own-agy');
   assert.deepEqual(agyRequest.recovery, { goal: '', keep: '隔离的 agy 留言', roleCard: '' });
-  const cli = JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
-    { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000, windowsHide: true }));
-  assert.equal(cli.conversationId, 'own-agy');
+  for (const [id, model, input_tokens] of [['own-agy', 'own-model', 64000], ['foreign', 'foreign-model', 310000]]) {
+    const trace = core.resolveTranscriptCandidates(id, undefined, agyEnv)[0];
+    fs.mkdirSync(path.dirname(trace), { recursive: true });
+    fs.writeFileSync(trace, JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL',
+      status: 'DONE', model, input_tokens }) + '\n');
+  }
+  const cliStdout = execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
+    { cwd: workspace, env: agyEnv, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const cli = JSON.parse(cliStdout);
+  assert.equal(cli.model, 'own-model');
+  assert.equal(cli.contextTokens, 64000);
   assert.equal(cli.hasKeep, true);
+  assert.doesNotMatch(cliStdout, /conversationId|own-agy|foreign/);
+  assert.equal(loadSessionState('own-agy', agyEnv).keep, '隔离的 agy 留言');
+  assert.equal(loadSessionState('foreign', agyEnv).keep, undefined);
 
   const unavailableEnv = { ...agyEnv, FUTUREAIDE_TURN_DIR: path.join(dir, 'missing') };
   const unavailable = createMcpRuntime(core, { env: unavailableEnv, cwd: workspace, argv: [] });
@@ -2564,54 +2575,47 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
       'utf8'
     );
 
-    // 1) Direct `node compact-cli.mjs status` omitting `--id` (only `ANTIGRAVITY_CONVERSATION_ID` in env)
+    const cliEnv = {
+      ...fixtureEnv,
+      PATH: `${inst.binDir}${path.delimiter}${process.env.PATH || ''}`,
+      USERPROFILE: cjkHome,
+      HOME: cjkHome,
+      COMPACT_SWITCH_AGY_DIR: path.join(cjkHome, 'state'),
+      ANTIGRAVITY_CONVERSATION_ID: envConvId,
+    };
+    const storedKeep = 'keep from the environment-selected session';
+    core.saveSessionState(envConvId, { keep: storedKeep }, cliEnv);
+    const assertStatus = stdout => {
+      const status = JSON.parse(stdout);
+      assert.equal(status.ok, true);
+      assert.equal(status.version, '1.4.0');
+      assert.equal(status.model, 'gemini-4-carbon-high');
+      assert.equal(status.contextTokens, 160500);
+      assert.equal(status.hasKeep, true);
+      assert.doesNotMatch(stdout, /conversationId|env-conv-no-flag/);
+    };
+
+    // Exercise each entry point without --id, using the same transcript and persisted state.
     const cliStdout = execFileSync(
       process.execPath,
       [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'status'],
-      {
-        cwd: baseTmp,
-        env: {
-          ...fixtureEnv,
-          USERPROFILE: cjkHome,
-          HOME: cjkHome,
-          COMPACT_SWITCH_AGY_DIR: path.join(cjkHome, 'state'),
-          ANTIGRAVITY_CONVERSATION_ID: envConvId,
-        },
-        encoding: 'utf8',
-        windowsHide: true,
-      }
+      { cwd: baseTmp, env: cliEnv, encoding: 'utf8', windowsHide: true, timeout: 5000 }
     );
-    const cliParsed = JSON.parse(cliStdout);
-    assert.equal(cliParsed.conversationId, envConvId);
-    assert.equal(cliParsed.model, 'gemini-4-carbon-high', 'compact-cli without --id must read model from env transcript');
-    assert.equal(cliParsed.contextTokens, 160500, 'compact-cli without --id must read contextTokens > 0');
+    assertStatus(cliStdout);
 
-    // 2) Execute compact-switch.cmd through real cmd.exe via PATH omitting `--id` with CJK USERPROFILE!
     if (process.platform === 'win32') {
-      const stdout = execFileSync(
+      assertStatus(execFileSync(
         process.env.ComSpec || 'cmd.exe',
         ['/d', '/c', 'compact-switch.cmd', 'status'],
-        {
-          cwd: baseTmp,
-          env: {
-            ...fixtureEnv,
-            PATH: `${inst.binDir}${path.delimiter}${process.env.PATH || ''}`,
-            USERPROFILE: cjkHome,
-            HOME: cjkHome,
-            COMPACT_SWITCH_AGY_DIR: path.join(cjkHome, 'state'),
-            ANTIGRAVITY_CONVERSATION_ID: envConvId,
-          },
-          encoding: 'utf8',
-          windowsHide: true,
-        }
-      );
-      const parsedOut = JSON.parse(stdout);
-      assert.equal(parsedOut.ok, true);
-      assert.equal(parsedOut.version, '1.4.0');
-      assert.equal(parsedOut.conversationId, envConvId);
-      assert.equal(parsedOut.model, 'gemini-4-carbon-high');
-      assert.equal(parsedOut.contextTokens, 160500);
+        { cwd: baseTmp, env: cliEnv, encoding: 'utf8', windowsHide: true, timeout: 5000 }
+      ));
+      assertStatus(execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', inst.ps1ShimPath, 'status'],
+        { cwd: baseTmp, env: cliEnv, encoding: 'utf8', windowsHide: true, timeout: 5000 }
+      ));
     }
+    assert.equal(loadSessionState(envConvId, cliEnv).keep, storedKeep);
 
     // Verify RefreshMcpServers hot-reload call
     const refreshOk = await refreshAntigravityMcpServer({

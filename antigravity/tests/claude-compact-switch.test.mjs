@@ -24,17 +24,51 @@ const writeJson = (file, value) => {
   fs.writeFileSync(file, JSON.stringify(value));
 };
 
-function sandbox(t) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'compact-switch-claude-'));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+function sandbox(t, { trackWorkers = false } = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-c-'));
   const home = path.join(base, 'home');
   const cwd = path.join(base, 'cwd');
   fs.mkdirSync(cwd);
-  return { base, home, cwd, env: {
+  const env = {
     USERPROFILE: home, HOME: home, COMPACT_SWITCH_CLI_POLL_MS: '5', COMPACT_SWITCH_CLI_MAX_POLLS: '8',
     COMPACT_SWITCH_CLAUDE_EXE: fileURLToPath(new URL('fixtures/claude-cli.mjs', import.meta.url)),
     COMPACT_SWITCH_TEST_CALLS: path.join(base, 'cli.jsonl'),
-  } };
+  };
+  const workerLog = path.join(base, 'workers.jsonl');
+  const workers = () => fs.existsSync(workerLog)
+    ? fs.readFileSync(workerLog, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : [];
+  if (trackWorkers) {
+    const observe = path.join(base, 'observe-worker.mjs');
+    fs.writeFileSync(observe, `
+      import { appendFileSync } from 'node:fs';
+      import { basename } from 'node:path';
+      if (basename(process.argv[1] || '') === 'cli-auto-compact.mjs') {
+        const ticket = process.argv[process.argv.indexOf('--ticket') + 1];
+        appendFileSync(process.env.FIXTURE_WORKERS, JSON.stringify({ ticket, pid: process.pid }) + '\\n');
+      }
+    `);
+    env.NODE_OPTIONS = `--import=${pathToFileURL(observe).href}`;
+    env.FIXTURE_WORKERS = workerLog;
+  }
+  t.after(async () => {
+    // A detached worker can report its result before Windows releases its working directory.
+    const running = () => workers().some(({ pid }) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        if (error.code === 'ESRCH') return false;
+        throw error;
+      }
+    });
+    const deadline = Date.now() + 5000;
+    while (trackWorkers && running() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    if (trackWorkers) assert.equal(running(), false, 'Detached fixture worker still running after completion');
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+  });
+  return { base, home, cwd, env, workers };
 }
 
 function session(box, id = randomUUID(), { delayedInput = false } = {}) {
@@ -422,7 +456,7 @@ test('Claude distinguishes consecutive identical prompts before and after transc
 });
 
 test('installed Claude hooks launch one interactive waiter after an early Stop and dispatch after its tail', async t => {
-  const box = sandbox(t);
+  const box = sandbox(t, { trackWorkers: true });
   Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '320',
     COMPACT_SWITCH_CLI_POLL_MS: '15' });
   const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
@@ -476,10 +510,11 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
   usage();
   a.append({ type: 'system', subtype: 'turn_duration' });
   const end = Date.now() + 8000;
-  while (a.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < end) {
+  while (!a.load().pendingCompact.reportStatus && Date.now() < end) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  assert.equal(a.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  const finished = a.load().pendingCompact;
+  assert.equal(finished.reportStatus, 'cli_claude_resume_continued', finished.reportDetail ?? 'No worker report');
   assert.equal(a.load().pendingCompact.idleTrigger, 'claude_turn_done');
   assert.equal(a.load().pendingCompact.ticket, waiter.ticket);
   const calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
@@ -502,10 +537,11 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
   invoke('Stop', {}, box.env, b);
   assert.ok(b.load().pendingCompact.createdAtMs > endedAt);
   const stopDeadline = Date.now() + 8000;
-  while (b.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < stopDeadline) {
+  while (!b.load().pendingCompact.reportStatus && Date.now() < stopDeadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  assert.equal(b.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  const stopped = b.load().pendingCompact;
+  assert.equal(stopped.reportStatus, 'cli_claude_resume_continued', stopped.reportDetail ?? 'No worker report');
   assert.equal(fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').length, 4);
 
   for (const reentry of ['no native tail', 'new native input']) await t.test(reentry, async () => {
@@ -537,21 +573,13 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
 });
 
 test('Claude reentry keeps the Stop waiter when an earlier turn is interrupted', async t => {
-  const box = sandbox(t);
+  const box = sandbox(t, { trackWorkers: true });
   const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
   const hook = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
-  const observe = path.join(box.base, 'observe-worker.mjs');
-  fs.writeFileSync(observe, `
-    import { appendFileSync } from 'node:fs';
-    import { basename } from 'node:path';
-    if (basename(process.argv[1] || '') === 'cli-auto-compact.mjs') {
-      appendFileSync(process.env.FIXTURE_WORKERS, process.argv[process.argv.indexOf('--ticket') + 1] + '\\n');
-    }
-  `);
   for (const mode of ['duplicate Stop', 'explicit compact', 'current turn interruption']) await t.test(mode, async () => {
+    const launchesBefore = box.workers().length;
     const c = session(box, randomUUID(), { delayedInput: true });
-    const env = { ...box.env, NODE_OPTIONS: `--import=${pathToFileURL(observe).href}`,
-      FIXTURE_WORKERS: path.join(box.base, `${c.id}-workers`),
+    const env = { ...box.env,
       COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_TEST_CALLS: path.join(box.base, `${c.id}-calls`),
       COMPACT_SWITCH_CLI_MAX_POLLS: '200', COMPACT_SWITCH_CLI_POLL_MS: '15' };
     const invoke = (event, fields) => JSON.parse(execFileSync(process.execPath, [hook], {
@@ -597,17 +625,17 @@ test('Claude reentry keeps the Stop waiter when an earlier turn is interrupted',
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       const pending = c.load().pendingCompact;
-      if (current ? pending.idleTrigger === 'invalidated' : pending.reportStatus === 'cli_claude_resume_continued') break;
+      if (pending.reportStatus || (current && pending.idleTrigger === 'invalidated')) break;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
     const finished = c.load().pendingCompact;
     assert.equal(finished.ticket, original.ticket);
     assert.equal(finished.idleTrigger, current ? 'invalidated' : 'claude_turn_done');
-    assert.deepEqual(fs.readFileSync(env.FIXTURE_WORKERS, 'utf8').trim().split('\n'), [original.ticket]);
+    assert.deepEqual(box.workers().slice(launchesBefore).map(worker => worker.ticket), [original.ticket]);
     if (current) {
       assert.equal(fs.existsSync(env.COMPACT_SWITCH_TEST_CALLS), false);
     } else {
-      assert.equal(finished.reportStatus, 'cli_claude_resume_continued');
+      assert.equal(finished.reportStatus, 'cli_claude_resume_continued', finished.reportDetail ?? 'No worker report');
       const calls = fs.readFileSync(env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
       assert.deepEqual(calls.map(call => call.stage), ['compact', 'resume']);
       if (mode === 'explicit compact') assert.match(calls[1].injected, /仍遵守原话/);
