@@ -3209,7 +3209,10 @@ test('root README stays concise as the single README and documents unified insta
   const readme = fs.readFileSync(path.join(ROOT, '..', 'README.md'), 'utf8');
   assert.equal(fs.existsSync(path.join(ROOT, 'README.md')), false);
   assert.match(readme, /Antigravity \/ Codex \/ Claude Code 通用/);
-  assert.match(readme, /旧记录无用时，只存目标与后续所需并压缩/);
+  assert.match(readme, /高水位[^。\n]*未自动受理[^。\n]*自调 MCP `compact_switch_compact` 或独立 Claude SDK `mcp__compact-switch__compact`/);
+  assert.match(readme, /初次设置或用户明确变更时更新 `goal` 与 `constraints`/);
+  assert.match(readme, /压后或受管换窗恢复时，硬约束随目标恢复/);
+  assert.match(readme, /Antigravity App 卡片排队后先显示等待[^。\n]*核实原生 `CHECKPOINT` 落盘或新会话接力后显示绿色成功/);
   assert.match(readme, /node compact-switch\/antigravity\/install\.mjs/);
   assert.match(readme, /node --test "antigravity\/tests\/\*\.test\.mjs"/);
 });

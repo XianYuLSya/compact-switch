@@ -121,8 +121,9 @@ test('Claude resident discovery and stage lookup both reject the same real off-r
   const engine = {
     env: { get: async name => env[name] },
     fs: {
-      read: async file => {
+      read: async (file, options) => {
         accesses.push(file);
+        if (options?.as === 'bytes') return { base64: fs.readFileSync(file).toString('base64') };
         return fs.readFileSync(file, 'utf8');
       },
       list: async dir => {
