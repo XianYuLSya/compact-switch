@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_ARCHIVED_HANDOVERS,
   PLUGIN_VERSION,
   buildResidentPayload,
+  applyRecoverySnapshot,
   claimCodexRecovery,
   contextWatermark,
   detectHost,
@@ -13,6 +14,7 @@ import {
   highContextWarning,
   inspectHostTranscript,
   isFutureAideManagedCli,
+  isSafeConversationId,
   loadSessionState,
   normalizeHandoverCleanupOptions,
   normalizeConstraints,
@@ -64,6 +66,11 @@ const initialId = managed ? turn.sessionId : opts.id ||
     ? process.env.CODEX_THREAD_ID?.trim()
     : process.env.ANTIGRAVITY_CONVERSATION_ID?.trim());
 
+if (initialId && !isSafeConversationId(initialId)) {
+  process.stderr.write('Invalid session ID. Check --id or run inside a supported session.\n');
+  process.exit(1);
+}
+
 const transcript = inspectHostTranscript({
   host,
   conversationId: initialId || undefined,
@@ -100,7 +107,7 @@ if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal =
 if (opts.role) {
   const cleanRole = String(opts.role).trim();
   if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
-    process.stderr.write(`Invalid --role "${cleanRole}" (only letters, digits, _ and - allowed).\n`);
+    process.stderr.write('Invalid --role. Use letters, digits, underscores or hyphens.\n');
     process.exit(1);
   }
   state.role = cleanRole;
@@ -120,7 +127,12 @@ if (opts.keep !== undefined) {
   shouldSave = true;
 }
 if (opts.constraints !== undefined) {
-  state.constraints = normalizeConstraints(opts.constraints);
+  try { state.constraints = normalizeConstraints(opts.constraints); }
+  catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    process.stderr.write(`${error.message}\n`);
+    process.exit(1);
+  }
   shouldSave = true;
 }
 if (shouldSave) {
@@ -146,8 +158,8 @@ if (
 
 const warning = highContextWarning(transcript.latestContextTokens, host, transcript.contextWindowTokens);
 if (opts.cmd === 'restore' || opts.restore) {
-  const resident = buildResidentPayload(state, process.env, { restore: true, transcript });
-  const reminder = host === 'codex' ? claimCodexRecovery(convId, process.env, transcript) : '';
+  const { snapshot, reminder } = host === 'codex' ? claimCodexRecovery(convId, process.env, transcript) : {};
+  const resident = buildResidentPayload(applyRecoverySnapshot(state, snapshot), process.env, { restore: true, transcript });
   const text = [highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens),
     resident.text, reminder].filter(Boolean).join('\n\n');
   if (text) process.stdout.write(`${text}\n`);
@@ -159,13 +171,12 @@ if (opts.cmd === 'restore' || opts.restore) {
         ok: true,
         version: PLUGIN_VERSION,
         host,
-        conversationId: convId,
         model: transcript.model ?? null,
         contextTokens: transcript.latestContextTokens,
         contextWindowTokens: contextWatermark(transcript.latestContextTokens, host, transcript.contextWindowTokens).window ?? null,
         peakContextTokens: Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0),
         role: resolveSessionRole(state, process.env) ?? null,
-        board: state.board ?? null,
+        hasBoard: Boolean(state.board),
         goal: state.goal || state.autoGoal || null,
         ...(state.constraints !== undefined && { constraints: state.constraints }),
         hasKeep: Boolean(state.keep),
@@ -194,6 +205,6 @@ if (opts.cmd === 'restore' || opts.restore) {
   });
   process.stdout.write(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
 } else {
-  process.stderr.write(`Unknown command: ${opts.cmd} (expected status | save | restore | handover)\n`);
+  process.stderr.write('Unknown command. Use status, save, restore or handover.\n');
   process.exit(1);
 }

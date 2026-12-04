@@ -597,6 +597,48 @@ test('Codex reads both window events, and restore claims each confirmed checkpoi
   assert.match(await status(), /26\.0万\/20万，130%，余 0\.0万/);
 });
 
+test('Codex MCP and CLI restore share a single frozen recovery for the dispatched checkpoint', async t => {
+  const home = testDirectory(t, 'cs-codex-frozen-');
+  const id = 'codex-frozen-thread';
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'), CODEX_THREAD_ID: id };
+  const file = path.join(env.CODEX_HOME, 'sessions', `rollout-${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const append = (type, payload) => fs.appendFileSync(file, `${JSON.stringify({ type, payload })}\n`);
+  const event = (type, payload) => append('event_msg', { type, ...payload });
+  const runtime = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
+  const mcp = async () => (await runtime.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
+  const cli = async () => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), 'restore', '--host', 'codex'],
+    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const state = () => loadSessionState(id, env, 'codex');
+  const view = () => inspectCodexTranscript({ env, cwd: home, threadId: id });
+  append('session_meta', { id, cwd: home });
+  for (const [index, [first, second]] of [[mcp, cli], [cli, mcp], [mcp, cli], [cli, mcp]].entries()) {
+    const turn_id = `turn-${index}`;
+    event('task_started', { turn_id });
+    event('user_message', { turn_id, message: 'source turn' });
+    const before = Object.assign(state(), { goal: 'frozen goal', keep: 'frozen keep', constraints: ['frozen rule'] });
+    const pending = armPendingCompactTicket({ host: 'codex', state: before, transcript: view(), env });
+    saveSessionState(id, before, env, 'codex');
+    event('task_complete', { turn_id });
+    const consume = args => consumePendingCompactTicket({ ...args, host: 'codex', conversationId: id,
+      ticket: pending.ticket, cwd: home, env });
+    assert.equal(consume().status, 'ready');
+    if (index !== 3) assert.equal(consume({ action: 'report', reportStatus: 'cli_codex_queued' }).status, 'recorded');
+    await runtime.handleToolCall('compact_switch_status', { goal: 'new goal', keep: 'new keep', constraints: ['new rule'] });
+    if (index === 2) event('user_message', { turn_id: 'different-turn', message: 'manual next work' });
+    append('compacted', { id: `checkpoint-${index}` });
+    const firstText = await first();
+    if (index < 2) {
+      assert.match(firstText, /frozen goal[\s\S]*frozen rule[\s\S]*frozen keep/);
+      assert.doesNotMatch(firstText, /new goal|new keep|new rule/);
+    } else {
+      assert.match(firstText, /new goal[\s\S]*new rule[\s\S]*new keep/);
+      assert.doesNotMatch(firstText, /frozen goal|frozen keep|frozen rule/);
+    }
+    assert.match(await second(), /new goal[\s\S]*new rule[\s\S]*new keep/);
+  }
+});
+
 test('native CLI PreInvocation launches one worker and waits for its own final response', async t => {
   const home = testDirectory(t, 'cs-native-cli-');
   const id = 'native-cli';
@@ -608,8 +650,10 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   const trace = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
   fs.mkdirSync(path.dirname(trace), { recursive: true });
   const append = row => fs.appendFileSync(trace, `${JSON.stringify({ conversation_id: id, ...row })}\n`);
-  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'seed', turn_id: 'turn-a' });
-  append({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000, tool_calls: [{}] });
+  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'earlier work', turn_id: 'earlier' });
+  append({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'seed', turn_id: 'turn-a' });
+  append({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a',
+    input_tokens: 256000, tool_calls: [{}] });
   const payload = { conversation_id: id, transcript_path: trace, cwd: home };
   const hook = body => new Promise((resolve, reject) => {
     const proc = execFile(process.execPath, [path.join(ROOT, 'hooks', 'hook-runner.mjs'), '--event', 'PreInvocation'],
@@ -627,11 +671,15 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   const initial = loadSessionState(id, env).pendingCompact;
   assert.equal(initial.snapshot.keep, '');
   const runtime = createMcpRuntime(core, { env: { ...env, ANTIGRAVITY_CONVERSATION_ID: id }, cwd: home });
-  await runtime.handleToolCall('compact_switch_status', { keep: 'updated before send', constraints: ['hold this'] });
+  await runtime.handleToolCall('compact_switch_status', { goal: 'original goal', keep: 'updated before send', constraints: ['hold this'] });
   assert.equal(loadSessionState(id, env).pendingCompact.ticket, initial.ticket);
   assert.equal(loadSessionState(id, env).pendingCompact.snapshot.keep, 'updated before send');
   assert.equal(fs.existsSync(calls), false);
-  append({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
+  append({ step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'earlier' });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(fs.existsSync(calls), false);
+  assert.equal(loadSessionState(id, env).pendingCompact.consumedAt, null);
+  append({ step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'turn-a' });
   const deadline = Date.now() + 10000;
   while (loadSessionState(id, env).pendingCompact?.reportStatus !== 'cli_agy_sent' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -645,6 +693,48 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
   const [call, ...duplicates] = fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(call.slice(0, 3), ['--conversation', id, '-p']);
   assert.equal(duplicates.length, 0);
+  await runtime.handleToolCall('compact_switch_status', { goal: 'next goal', keep: 'next keep', constraints: ['next rule'] });
+  append({ step_index: 5, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' });
+  const restored = (await hook(payload)).injectSteps[0].systemMessage.systemMessage;
+  for (const value of ['original goal', 'updated before send', 'hold this']) assert.ok(restored.includes(value));
+  assert.doesNotMatch(restored, /next goal|next keep|next rule/);
+  assert.deepEqual(await hook(payload), {});
+  const resident = (await runtime.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
+  for (const value of ['next goal', 'next keep', 'next rule']) assert.ok(resident.includes(value));
+});
+
+test('low hard water never admits work during a running checkpoint or from another turn’s readings', t => {
+  const home = testDirectory(t, 'cs-low-hard-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
+  const config = path.join(home, '.agents', 'compact-switch', 'config.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, JSON.stringify({ contextWindowTokens: { antigravity: 200000 } }));
+  for (const endpoint of ['antigravity', 'antigravity-cli']) {
+    for (const state of ['running-checkpoint', 'running-after-late-response', 'previous-turn', 'unknown-turn']) {
+      const id = `${endpoint}-${state}`;
+      const trace = path.join(home, '.gemini', endpoint, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+      fs.mkdirSync(path.dirname(trace), { recursive: true });
+      const input = { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'current', turn_id: 'now' };
+      const meter = { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 175000,
+        turn_id: state.startsWith('running-') ? 'now' : 'old' };
+      const checkpoint = { type: 'CHECKPOINT', source: 'SYSTEM', status: 'RUNNING' };
+      const late = { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', turn_id: 'old' };
+      const rows = {
+        'running-checkpoint': [input, meter, checkpoint],
+        'running-after-late-response': [input, meter, checkpoint, late],
+        'previous-turn': [meter, input],
+        'unknown-turn': [input, meter],
+      }[state];
+      fs.writeFileSync(trace, rows.map((row, step_index) => JSON.stringify({ ...row, step_index })).join('\n') + '\n');
+      const result = execFileSync(process.execPath, [path.join(ROOT, 'hooks', 'hook-runner.mjs'), '--event', 'PreInvocation'],
+        { input: JSON.stringify({ conversation_id: id, transcript_path: trace, cwd: home }), env, windowsHide: true,
+          timeout: 6000, encoding: 'utf8' });
+      assert.doesNotMatch(result, /本轮结束自动压缩/);
+      const saved = loadSessionState(id, env);
+      assert.equal(saved.pendingCompact, undefined);
+      assert.equal(saved.lastAutomaticCompactTurn, undefined);
+    }
+  }
 });
 
 test('Codex CLI status and save expose high water in JSON and restore prints it first', t => {
@@ -680,6 +770,30 @@ test('Codex CLI status and save expose high water in JSON and restore prints it 
   assert.equal(compacted.peakContextTokens, 180001);
   assert.equal(compacted.highWatermarkWarning, undefined);
   assert.equal(cli('restore'), recovery);
+});
+
+test('CLI status, save and argument errors omit generated paths and session IDs', t => {
+  const home = testDirectory(t, 'cs-cli-visible-');
+  const id = 'private-session-marker';
+  const board = path.join(home, 'generated-board.md');
+  fs.writeFileSync(board, '# Archived board');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, ANTIGRAVITY_CONVERSATION_ID: id };
+  const cli = (...args) => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), ...args],
+    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const original = path.join(home, 'verbatim-user-text.txt');
+  const saved = JSON.parse(cli('save', '--board', board, '--goal', original, '--keep', original));
+  assert.equal(saved.goal, original);
+  assert.equal(saved.hasBoard, true);
+  assert.equal(saved.conversationId, undefined);
+  assert.equal(saved.board, undefined);
+  const status = cli('status');
+  assert.ok(!status.includes(id) && !status.includes('generated-board.md'));
+  const restored = cli('restore');
+  assert.ok(restored.includes(original) && restored.includes('# Archived board') && !restored.includes(board));
+  for (const args of [['save', '--constraint'], ['save', '--role', home], ['status', '--id', home], [home]]) {
+    assert.throws(() => cli(...args), error => error.status === 1 && error.stderr &&
+      !error.stderr.includes(home) && !/Error:|\n\s+at /.test(error.stderr));
+  }
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {
@@ -928,7 +1042,7 @@ test('resident and managed recovery prepend a custom entry and skip the default 
     const resident = buildResidentPayload({}, env);
     assert.deepEqual(resident.parts.map(({ label, path, ok }) => [label, path, ok]),
       expected.map(([label, file]) => [label, file, true]), entryFile);
-    assert.equal(resident.text, expected.map(([label, file, body]) => `――― ${label}（${file}）―――\n${body}`).join('\n\n'), entryFile);
+    assert.equal(resident.text, expected.map(([label, , body]) => `――― ${label}―――\n${body}`).join('\n\n'), entryFile);
 
     const runtime = createMcpRuntime(core, { env, cwd: home, argv: [] });
     const reply = await runtime.handleToolCall('compact_switch_compact', { keep: '下一步' });
@@ -954,9 +1068,17 @@ test('role, board and paused status writes return only the save acknowledgement'
   }
   const recovery = await status({ role: 'boss', restore: true });
   assert.match(recovery.content[0].text, /角色卡原文[\s\S]*看板原文/);
+  assert.ok(!recovery.content[0].text.includes(board) && !recovery.content[0].text.includes(card));
+  const retained = loadSessionState('default-session', env);
+  retained.lastInjectedReason = 'private-recovery-marker';
+  retained.compactionCount = 3;
+  saveSessionState('default-session', retained, env);
   const diagnosis = await status({ goal: '排障目标', keep: '排障快照', paused: true, diagnose: true });
   assert.match(diagnosis.content[0].text, /守护状态：已暂停/);
   assert.match(diagnosis.content[0].text, /锁定总目标：排障目标/);
+  assert.ok(!diagnosis.content[0].text.includes(board));
+  assert.match(diagnosis.content[0].text, /已拦截恢复压缩次数：3/);
+  assert.doesNotMatch(diagnosis.content[0].text, /会话：|上次原因|private-recovery-marker/);
 });
 
 test('Antigravity recovery and Codex restore mount the current role stage between the role and board', async t => {
@@ -974,8 +1096,8 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
     fs.writeFileSync(path.join(dir, '角色.md'), `角色 ${role}`);
   }
   fs.writeFileSync(entry, '入口');
-  const block = (label, file, text) => `――― ${label}（${file}）―――\n${text}`;
-  const roleBlock = role => block(`角色卡 ${role}`, path.join(skillDir, 'team', role, '角色.md'), `角色 ${role}`);
+  const block = (label, text) => `――― ${label}―――\n${text}`;
+  const roleBlock = role => block(`角色卡 ${role}`, `角色 ${role}`);
   const fixtures = [
     ['boss', 'doing', '# 当前处于施工-doing阶段', 'antigravity'],
     ['planner-lead', 'end', '**当前处于交付-end阶段**', 'codex'],
@@ -988,8 +1110,8 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
     fs.writeFileSync(stagePath, stageText);
     fs.writeFileSync(board, `  \r\n\r\n${title}\r\n正文`);
     const expected = [
-      block('入口', entry, '入口'), roleBlock(role),
-      block(`阶段单关 ${role}/${stage}`, stagePath, stageText), block('看板顶', board, `  \n\n${title}\n正文`),
+      block('入口', '入口'), roleBlock(role),
+      block(`阶段单关 ${role}/${stage}`, stageText), block('看板顶', `  \n\n${title}\n正文`),
     ].join('\n\n');
     const state = { role, board };
     if (host === 'antigravity') {
@@ -2124,6 +2246,8 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.equal(responses[9].result.structuredContent.status, 'already_consumed');
     assert.equal(responses[10].result.isError, true);
     assert.match(responses[10].result.content[0].text, /绝对路径/);
+    assert.ok(!responses[10].result.content[0].text.includes(tmp));
+    assert.doesNotMatch(responses[10].result.content[0].text, /nonexistent|\n\s+at /);
 
     const exited = new Promise((resolve) => child.once('exit', resolve));
     child.stdin.end();

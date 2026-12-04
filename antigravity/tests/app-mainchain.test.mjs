@@ -905,7 +905,7 @@ test('the installed HTTP adapter reconciles delayed compact and resume writes', 
     f.model(owned);
     const waiting = kind === 'compact' ? 'waiting_for_checkpoint' : 'waiting_for_resume_input';
     await until(() => f.job().reason === waiting, 11500);
-    await sleep(100);
+    await sleep(kind === 'compact' ? 700 : 100);
     assert.equal(posts[kind], 1);
     assert.equal(modelStarts, 0);
     lateDelivery();
@@ -926,8 +926,7 @@ test('a late source checkpoint cannot switch a fallback already in progress to s
     getConversation: async () => ({ id: owned, state: { runState: idle } }),
     sendCompact: async () => {
       compacts++;
-      if (compacts === 1) f.user(owned, '/compact');
-      throw Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+      throw Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
     },
     resumeInNewConversation: async () => {
       handovers++;
@@ -944,6 +943,7 @@ test('a late source checkpoint cannot switch a fallback already in progress to s
   f.model(owned);
   await until(() => handovers > 0);
   assert.equal(compacts, 2);
+  f.user(owned, '/compact');
   f.checkpoint(owned);
   await sleep(100);
   assert.deepEqual(purposes, []);
@@ -1594,7 +1594,7 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   const h = await fixtureHost(f);
   const trace = id => path.join(f.homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
   const heavy = id => f.add(id, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000,
-    tool_calls: [{ name: 'work' }] });
+    ...(id === owned && { turn_id: 'current' }), tool_calls: [{ name: 'work' }] });
   const hook = (id, env = f.env) => new Promise((resolve, reject) => {
     const isolated = { SystemRoot: process.env.SystemRoot, ...env, CLAUDE_CONFIG_DIR: f.homeDir,
       APPDATA: f.homeDir, LOCALAPPDATA: f.homeDir, TEMP: f.homeDir, TMP: f.homeDir };
@@ -1622,8 +1622,7 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
     assert.doesNotMatch(await hook(owned) ?? '', /换窗提醒/);
   }
   assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 0);
-  f.user(owned, 'seed');
-  f.model(owned);
+  f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'seed', turn_id: 'current' });
   heavy(owned);
   h.source.state.runState = running;
   assert.match(await hook(owned), /本轮结束自动压缩/);
@@ -1652,15 +1651,21 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
     h.reply(response, 200, {});
   };
   h.source.state.runState = idle;
-  f.model(owned);
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', turn_id: 'previous' });
+  await until(() => f.job().reason === 'waiting_for_final_response');
+  assert.equal(compactWrites, 0);
+  f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', turn_id: 'current' });
   try { await until(() => heldResponse); } catch (error) {
     throw new Error(`Compact dispatch did not arrive (${f.job().phase}, ${f.job().reason}; ${h.calls.map(call => call.method)})`, { cause: error });
   }
   assert.ok(f.job().frozenAtMs);
   await f.runtime.handleToolCall('compact_switch_status', { keep: 'next recovery', constraints: [] }, request(owned), ui);
-  f.checkpoint(owned);
   assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 2);
   h.reply(heldResponse, 200, {});
+  await until(() => f.job().compactAttempt?.outcome === 'submitted');
+  await sleep(timing.quietMs + 180);
+  assert.equal(compactWrites, 1);
+  f.checkpoint(owned);
   await until(() => ['resume', 'completed'].includes(f.job().phase));
   const recovery = await hook(owned);
   assert.match(recovery, /【用户硬约束与禁做项】\n  原样约束  /);
@@ -1672,6 +1677,47 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   assert.equal(compactWrites, 1);
   assert.equal(core.loadSessionState(owned, f.env).keep, 'next recovery');
   assert.deepEqual(core.loadSessionState(owned, f.env).constraints, []);
+});
+
+test('App final authorization refusal thaws an unsent compact attempt for the next status update', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  const enabled = fs.readFileSync(f.config);
+  const snapshots = [];
+  let refused = false;
+  f.seed(owned);
+  h.source.state.runState = running;
+  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+    if (!items[0].text) {
+      snapshots.push(f.job().state);
+      f.user(owned, '/compact');
+      f.checkpoint(owned);
+    } else {
+      f.user(owned, items[0].text);
+      f.model(owned);
+    }
+    h.reply(response, 200, {});
+  };
+  f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 5000 }, sendCompact: async key => {
+    if (!refused) { refused = true; f.disable(); }
+    return core.sendAppCompact(key);
+  } });
+  assert.equal((await f.compact(owned, { keep: 'old keep', constraints: ['old rule'] })).content[0].text, queued);
+  f.model(owned);
+  h.source.state.runState = idle;
+  await until(() => refused && f.job().compactAttempt === null);
+  const originalTicket = f.job().ticket;
+  assert.equal(snapshots.length, 0);
+  assert.equal(f.job().frozenAtMs, undefined);
+  await f.runtime.handleToolCall('compact_switch_status', { goal: 'new goal', keep: 'new keep',
+    constraints: ['new rule'] }, request(owned), ui);
+  fs.writeFileSync(f.config, enabled);
+  await until(() => f.job().phase === 'completed');
+  assert.equal(f.job().ticket, originalTicket);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].goal, 'new goal');
+  assert.equal(snapshots[0].keep, 'new keep');
+  assert.deepEqual(snapshots[0].constraints, ['new rule']);
 });
 
 test('RPC IDLE is insufficient while the latest native planner is still running', async t => {

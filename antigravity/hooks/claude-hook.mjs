@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  armPendingCompactTicket, buildResidentPayload, claimCompactionReminder, compactExecutableAvailable, contextWatermark,
+  armPendingCompactTicket, bindClaudeTurnInput, buildResidentPayload, claimCompactionReminder, compactExecutableAvailable, contextWatermark,
   hasDispatchedCompact, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
   recordConfirmedCompactions, resolveClaudeExecutable, resolveClaudeTranscriptPath, resolveHomeDir, reusableCompactTicket,
   sameClaudePath, settleCompactWorker, startClaudeTurn, updateClaudeSessionState,
@@ -64,17 +64,18 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       if (!turn || (event === 'SessionEnd' && !turn.stoppedAt)) return;
       if (event === 'SessionEnd') { turn.ended = true; return {}; }
       if (payload.stop_hook_active === true || stage || state.claudeLaunch.closed) return;
+      const input = bindClaudeTurnInput(turn, transcript);
+      const ended = input && (transcript.lastAssistant?.stepIndex > input.stepIndex ||
+        transcript.terminalStepIndex > input.stepIndex);
+      if (!ended || transcript.lastCancelledStepIndex > input.stepIndex ||
+          transcript.lastCompactStepIndex > (turn.compactStep ?? -1)) return;
+      turn.inputStepIndex = input.stepIndex;
       turn.stoppedAt ||= Date.now();
-      const input = transcript.lastClaudeInput;
       const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id }, env);
-      const sameInput = input?.signature && input.signature === turn.promptSignature &&
-        input.stepIndex > (turn.beforeInputStep ?? -1);
       if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused ||
-        (!pending && !hard) || (input && input.stepIndex > (turn.beforeInputStep ?? -1) && !sameInput) ||
-        (transcript.lastCancelledStepIndex > (input?.stepIndex ?? -1)) ||
-        (transcript.lastCompactStepIndex > (turn.compactStep ?? -1))) return {};
+        (!pending && !hard)) return {};
       if (pending && (pending.consumedAt || pending.workerState !== 'deferred')) return {};
-      if (!pending && (!sameInput || !(transcript.lastTokenStepIndex > input.stepIndex) ||
+      if (!pending && (!(transcript.lastTokenStepIndex > input.stepIndex) ||
         hasDispatchedCompact(state, transcript, env))) return {};
       state.keep ??= '';
       const claimed = pending ?? armPendingCompactTicket({ host: 'claude', state, transcript: {
@@ -98,9 +99,16 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
     if (event === 'UserPromptSubmit') {
       const prompt = payload.prompt;
       if (typeof prompt !== 'string' || !prompt.trim()) return {};
-      state.claudeLaunch.turn = startClaudeTurn(prompt);
-      Object.assign(state.claudeLaunch.turn, { beforeInputStep: transcript.lastClaudeInput?.stepIndex ?? -1,
-        compactStep: transcript.lastCompactStepIndex, noAutomaticCompact: Boolean(stage) || /^\s*\//.test(prompt) });
+      const previous = state.claudeLaunch.turn;
+      const turn = startClaudeTurn(prompt);
+      const input = transcript.lastClaudeInput;
+      const flushedInput = input?.signature === turn.promptSignature &&
+        input.stepIndex > (previous?.inputStepIndex ?? previous?.beforeInputStep ?? -1) &&
+        transcript.lastClaudeAssistantStepIndex === undefined && transcript.terminalStepIndex < input.stepIndex &&
+        !bindClaudeTurnInput(previous, transcript);
+      state.claudeLaunch.turn = { ...turn, beforeInputStep: input?.stepIndex ?? -1,
+        ...(flushedInput && { inputStepIndex: input.stepIndex }), compactStep: transcript.lastCompactStepIndex,
+        noAutomaticCompact: Boolean(stage) || /^\s*\//.test(prompt) };
       if (!prompt.startsWith('/')) state.autoGoal ||= transcript.firstUserRequest || prompt;
     }
 
@@ -126,7 +134,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       pending.workerState = 'deferred';
       accepted = true;
     }
-    const newlyConfirmed = recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
+    recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
     let text;
     let reminder;
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
@@ -137,7 +145,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       if (recovered) {
         state.lastClaudeRecoveryBoundary = boundary;
         state.compactionCount += 1;
-        reminder = claimCompactionReminder(state, newlyConfirmed?.id === boundary ? newlyConfirmed : undefined);
+        reminder = claimCompactionReminder(state, { id: boundary });
       }
       if (text || clean) {
         if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
