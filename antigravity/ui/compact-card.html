@@ -477,17 +477,20 @@ container holding the app. Specify either width or maxWidth, and either height o
     const current = ++generation;
     render('waiting', '等待本轮结束并核实 CHECKPOINT 落盘…');
     const deadline = Date.now() + 45 * 60_000;
+    let landed = false;
     while (data.ticket && data.conversationId && card.getHostCapabilities()?.serverTools && Date.now() < deadline) {
       try {
         const response = await callTicket(data, { action: 'poll_app_job' }, { timeout: 5000 });
         if (current !== generation) return;
         const result = response?.isError ? undefined : response?.structuredContent;
         if (result?.status === 'confirmed') {
-          render('success', result.outcome === 'handover' ? '已确认换新会话接力' : '已确认压缩落盘（CHECKPOINT）');
-          return;
+          landed = true;
+          render('success', result.outcome === 'handover' ? '已确认换新会话接力' : '已确认压缩落盘（CHECKPOINT）',
+            result.terminal ? '' : '正在核实续跑结果');
+          if (result.terminal) return;
         }
         if (result?.status === 'not_applied') {
-          render('warning', result.landed ? '压缩已落盘，续跑未完成' : '压缩未生效（未落盘 CHECKPOINT）', result.reason);
+          render('warning', result.landed || landed ? '压缩已落盘，续跑未完成' : '压缩未生效（未落盘 CHECKPOINT）', result.reason);
           return;
         }
       } catch {
@@ -496,7 +499,7 @@ container holding the app. Specify either width or maxWidth, and either height o
       await new Promise(resolve => setTimeout(resolve, 1000));
       if (current !== generation) return;
     }
-    render('warning', '未能核实 CHECKPOINT 落盘');
+    render('warning', landed ? '压缩已落盘，未能核实续跑结果' : '未能核实 CHECKPOINT 落盘');
   }
 
   card.ontoolinput = event => {

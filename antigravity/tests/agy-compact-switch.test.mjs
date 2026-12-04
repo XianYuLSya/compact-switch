@@ -683,7 +683,8 @@ test('native CLI PreInvocation launches one worker and waits for its own final r
     proc.stdin.end(JSON.stringify(body));
   });
   const mismatch = await hook({ ...payload, sessionId: 'another' });
-  assert.match(mismatch.injectSteps[0].systemMessage.systemMessage, /当前步骤收口后立即/);
+  assert.deepEqual(mismatch, {});
+  assert.equal(fs.existsSync(core.sessionFilePath(id, env)), false);
   assert.equal(loadSessionState(id, env).pendingCompact, undefined);
   const outcomes = await Promise.all([hook(payload), hook(payload)]);
   const accepted = outcomes.flatMap(result => result.injectSteps ?? []);
@@ -2772,7 +2773,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   }
 });
 
-test('MCP card copies manual /compact, starts explicit handover or Codex compact once, and blocks history replay', async () => {
+test('MCP card copies manual /compact, starts explicit handover or Codex compact once, and blocks history replay', async t => {
   const html = fs.readFileSync(path.join(ROOT, 'ui', 'compact-card.html'), 'utf8');
   const scriptCode = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
 
@@ -2967,10 +2968,10 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
   }
 
   for (const outcome of [
-    { status: 'confirmed', outcome: 'checkpoint', title: '已确认压缩落盘（CHECKPOINT）' },
-    { status: 'confirmed', outcome: 'handover', title: '已确认换新会话接力' },
-    { status: 'not_applied', reason: '本轮结束前收到新消息打断', title: '压缩未生效（未落盘 CHECKPOINT）' },
-    { status: 'not_applied', landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未完成' },
+    { status: 'confirmed', terminal: true, outcome: 'checkpoint', title: '已确认压缩落盘（CHECKPOINT）' },
+    { status: 'confirmed', terminal: true, outcome: 'handover', title: '已确认换新会话接力' },
+    { status: 'not_applied', terminal: true, reason: '本轮结束前收到新消息打断', title: '压缩未生效（未落盘 CHECKPOINT）' },
+    { status: 'not_applied', terminal: true, landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未完成' },
   ]) {
     const { title, ...result } = outcome;
     let complete;
@@ -3007,6 +3008,57 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     if (result.reason) assert.ok(app.cardRoot.textContent.includes(result.reason));
     assert.doesNotMatch(app.cardRoot.textContent, /fixture-ticket|fixture-session/);
   }
+
+  const appHome = testDirectory(t, 'cs-card-app-');
+  const appEnv = { HOME: appHome, USERPROFILE: appHome };
+  const appId = 'fixture-session';
+  const trace = path.join(appHome, '.gemini', 'antigravity', 'brain', appId, '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(trace), { recursive: true });
+  const append = row => fs.appendFileSync(trace, JSON.stringify({ conversation_id: appId, status: 'DONE', ...row }) + '\n');
+  append({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'task' });
+  const job = core.issueAppCompactJob({ conversationId: appId, state: { keep: 'resume instructions' },
+    transcript: core.readAppCompactTranscript({ conversationId: appId, env: appEnv }), env: appEnv });
+  const key = { conversationId: appId, ticket: job.ticket, env: appEnv };
+  const appRuntime = createMcpRuntime(core, { env: appEnv });
+  let appPolls = 0;
+  let cancelAppJob;
+  const cancellation = new Promise(resolve => { cancelAppJob = resolve; });
+  const app = mountSimulatedCard({
+    onServerTool: async ({ name, arguments: args }) => {
+      appPolls += 1;
+      if (appPolls === 2) {
+        assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+          phase: 'compact', compactAttempt: { count: 1, watermark: 0, outcome: 'submitted' },
+        }) }).status, 'ok');
+        append({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '/compact', turn_id: 'compact-turn' });
+        append({ step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', turn_id: 'compact-turn' });
+      }
+      if (appPolls === 3) await cancellation;
+      return appRuntime.handleToolCall(name, args, undefined, { clientSupportsMcpUi: true });
+    },
+  });
+  const waitForCard = async condition => {
+    const deadline = Date.now() + 2500;
+    while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(condition());
+  };
+  await new Promise(resolve => setTimeout(resolve, 40));
+  app.deliverToIframe({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: {
+    content: [{ type: 'text', text: queuedReply }],
+    _meta: { [COMPACT_CARD_RESULT_META]: { cardAction: 'app_auto_compact', appStatus: 'queued',
+      ticket: job.ticket, conversationId: appId } },
+  } });
+  await waitForCard(() => app.cardRoot.className.includes('tone-success'));
+  assert.match(app.cardRoot.textContent, /已确认压缩落盘.*正在核实续跑结果/);
+  await waitForCard(() => appPolls === 3);
+  assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+    checkpointStepIndex: 2, phase: 'cancelled', reason: 'user_intervened', finishedAtMs: Date.now(),
+  }) }).status, 'ok');
+  cancelAppJob();
+  await waitForCard(() => app.cardRoot.className.includes('tone-warning'));
+  assert.match(app.cardRoot.textContent, /压缩已落盘，续跑未完成.*用户在续跑完成前接手/);
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  assert.equal(appPolls, 3);
 
   // An explicit handover polls for the final response and sends target:new once.
   let pollCount = 0;

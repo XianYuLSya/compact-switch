@@ -1013,10 +1013,14 @@ function withCurrentAppJob({ conversationId, ticket, env }, run) {
 
 export function cancelUnsentAppCompact({ conversationId, ticket, transcript, env, nowMs }) {
   const input = transcript?.complete && transcript.lastExplicitInput;
-  if (!input || /^(?:REJECTED|CANCELLED|CANCELED)$/.test(input.status)) return false;
+  if (!input) return false;
   const result = withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
-    if (job.finishedAtMs !== undefined || job.phase !== 'compact' || job.compactAttempt || job.createIntent ||
-        job.newConversationId || job.checkpointStepIndex !== undefined ||
+    const writeStarted = job.compactAttempt || job.resumeAttempt || job.sourceWakeAttempt ||
+      job.createIntent || job.targetAttempt || job.newConversationId || job.verifiedLegacyTargetId ||
+      job.sourceTitleAttempt || (job.executionConversationId && job.executionConversationId !== conversationId) ||
+      Object.values(job.deliveryIssued ?? {}).some(count => count > 0);
+    if (job.finishedAtMs !== undefined || !['pending', 'waiting', 'compact'].includes(job.phase) ||
+        writeStarted || job.checkpointStepIndex !== undefined ||
         input.stepIndex <= Math.max(job.sourceInputStepIndex ?? -1, job.armedAtStepIndex ?? -1)) return;
     save({ ...job, phase: 'cancelled', reason: 'user_intervened',
       finishedAtMs: nowMs, lastCheckedAtMs: nowMs, updatedAtMs: nowMs, nextCheckAtMs: null, quiet: null });
@@ -1026,49 +1030,52 @@ export function cancelUnsentAppCompact({ conversationId, ticket, transcript, env
 }
 
 const appCompactFailurePhases = new Set(['cancelled', 'failed', 'expired']);
+const rejectedAppInput = step => /^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status);
 
 function appCheckpointAfter(job, transcript) {
   if (!transcript.complete) return false;
-  const steps = transcript.steps.filter(step => step.stepIndex > job.armedAtStepIndex &&
-    (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs));
-  const checkpoint = step => step.type === 'CHECKPOINT' && step.source === 'SYSTEM' && step.status === 'DONE';
-  if (job.checkpointStepIndex !== undefined) {
-    return steps.some(step => step.stepIndex === job.checkpointStepIndex && checkpoint(step));
+  const afterArm = step => step.stepIndex > job.armedAtStepIndex &&
+    (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs);
+  const checkpoint = step => afterArm(step) && step.type === 'CHECKPOINT' && step.source === 'SYSTEM' && step.status === 'DONE' &&
+    (job.checkpointStepIndex === undefined || step.stepIndex === job.checkpointStepIndex);
+  if (job.checkpointStepIndex !== undefined && !job.compactAttempt) {
+    // Stored journals may retain the verified index without the send attempt.
+    return transcript.steps.some(checkpoint);
   }
-  const inputs = steps.filter(step => step.isTurnInput && !step.backgroundRestart &&
-    !/^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status));
+  const inputs = transcript.steps.filter(step => afterArm(step) && step.isTurnInput && !step.backgroundRestart && !rejectedAppInput(step));
   const recognized = new Set();
   for (const attempt of appDeliveryAttempts(job.compactAttempt)) {
-    const input = inputs.find(step => !recognized.has(step.stepIndex) && step.text === '/compact' &&
+    if (['not_sent', 'rejected'].includes(attempt.outcome)) continue;
+    const input = inputs.find(step => !recognized.has(step) && step.text === '/compact' &&
       step.stepIndex > attempt.watermark && (attempt.through === undefined || step.stepIndex <= attempt.through));
-    if (input) recognized.add(input.stepIndex);
+    if (input) recognized.add(input);
   }
-  const nextInput = inputs.find(step => !recognized.has(step.stepIndex));
-  return steps.some(step => checkpoint(step) && (!nextInput || step.stepIndex < nextInput.stepIndex) &&
-    [...recognized].some(index => index < step.stepIndex));
+  const nextInput = inputs.find(step => !recognized.has(step));
+  return [...recognized].some(input => readAppCompactTurn(transcript, input).steps.some(step =>
+    checkpoint(step) && (!nextInput || step.stepIndex < nextInput.stepIndex)));
 }
 
 export function pollAppCompactJob({ conversationId, ticket, env = process.env, nowMs = Date.now() }) {
   if (!isAppConversationId(conversationId) || typeof ticket !== 'string' || !APP_JOB_ID_RE.test(ticket)) {
-    return { status: 'not_applied', reason: 'ticket_unknown' };
+    return { status: 'not_applied', terminal: true, reason: 'ticket_unknown' };
   }
   return withSessionRoute(conversationId, env, 'antigravity', () => {
     const job = readAppJobTicket(appJobPaths(conversationId, env), conversationId, ticket);
-    if (!job) return { status: 'not_applied', reason: 'ticket_unknown' };
+    if (!job) return { status: 'not_applied', terminal: true, reason: 'ticket_unknown' };
     const current = readAppCompactJob({ conversationId, ticket, env });
     const latest = job.finishedAtMs === undefined ? expireAppAdmission(job, nowMs, {}) : job;
-    if (latest.phase === 'completed' && isAppConversationId(latest.newConversationId) &&
-        latest.newConversationId !== conversationId) return { status: 'confirmed', outcome: 'handover' };
     const failed = appCompactFailurePhases.has(latest.phase);
-    const terminal = latest.finishedAtMs !== undefined || failed;
-    // A closed or replaced ticket needs its own recorded checkpoint. A new
+    const terminal = latest.finishedAtMs !== undefined || latest.phase === 'completed' || failed || !current;
+    if (latest.phase === 'completed' && isAppConversationId(latest.newConversationId) &&
+        latest.newConversationId !== conversationId) return { status: 'confirmed', terminal, outcome: 'handover' };
+    // A replaced ticket needs its own recorded checkpoint. A new
     // ticket may already have added later rows to the same native transcript.
     const landed = (job.checkpointStepIndex !== undefined || current) &&
       appCheckpointAfter(job, readAppCompactTranscript({ conversationId, env }));
-    if (landed && !failed) return { status: 'confirmed', outcome: 'checkpoint' };
-    if (terminal || !current) return { status: 'not_applied',
+    if (landed && !failed) return { status: 'confirmed', terminal, outcome: 'checkpoint' };
+    if (terminal) return { status: 'not_applied', terminal,
       reason: failed && latest.reason || (!current ? 'superseded' : 'checkpoint_missing'), ...(landed && { landed }) };
-    return { status: 'waiting' };
+    return { status: 'waiting', terminal };
   });
 }
 
@@ -2025,20 +2032,28 @@ export function inspectTranscript(conversationId, explicitPath, env = process.en
   return inspectAntigravityTranscript(resolveTranscriptCandidates(conversationId, explicitPath, env));
 }
 
-export function resolveNativeHookTranscript(payload, conversationId, env) {
+const rejectedNativeHook = Symbol('rejected native hook');
+
+function inspectNativeHookTranscript(payload, conversationId, env) {
   if (!isAppConversationId(conversationId)) return;
   const present = value => value !== undefined && value !== null && value !== '';
   const paths = [payload.transcript_path, payload.transcriptPath].filter(present);
   const artifacts = [payload.artifact_directory_path, payload.artifactDirectoryPath].filter(present);
-  if ([...paths, ...artifacts].some(file => typeof file !== 'string' || file.includes('\0') || !path.isAbsolute(file))) return;
+  if ([...paths, ...artifacts].some(file => typeof file !== 'string' || file.includes('\0'))) {
+    return rejectedNativeHook;
+  }
   const same = (a, b) => normalizePathKey(a) === normalizePathKey(b);
-  if (paths.some(file => !same(file, paths[0])) || artifacts.some(file => !same(file, artifacts[0]))) return;
+  if (paths.some(file => !same(file, paths[0])) || artifacts.some(file => !same(file, artifacts[0]))) return rejectedNativeHook;
   const ids = [payload.conversationId, payload.conversation_id, payload.sessionId, payload.session_id]
     .filter(present);
-  if (ids.some(id => !isAppConversationId(id) || normalizePathKey(id) !== normalizePathKey(conversationId))) return;
+  if (ids.some(id => !isAppConversationId(id) || normalizePathKey(id) !== normalizePathKey(conversationId))) return rejectedNativeHook;
+  const explicit = paths.length > 0 || artifacts.length > 0;
+  const nativeHint = artifacts.length > 0 ||
+    paths.some(file => /[\\/]\.gemini[\\/]antigravity(?:-cli)?[\\/]brain[\\/]/i.test(normalizePathKey(file)));
+  if (nativeHint && [...paths, ...artifacts].some(file => !path.isAbsolute(file))) return rejectedNativeHook;
   const home = path.resolve(resolveHomeDir(env));
   let realHome;
-  try { realHome = fs.realpathSync(home); } catch { return; }
+  try { realHome = fs.realpathSync(home); } catch { return nativeHint ? rejectedNativeHook : undefined; }
   const bound = file => same(fs.realpathSync(file), path.join(realHome, path.relative(home, file)));
   const matches = [];
   for (const endpoint of ['antigravity', 'antigravity-cli']) {
@@ -2048,25 +2063,41 @@ export function resolveNativeHookTranscript(payload, conversationId, env) {
     const full = path.join(logs, 'transcript_full.jsonl');
     if (paths.some(hint => !same(hint, file) && !same(hint, full)) ||
         artifacts.some(hint => !same(hint, artifact))) continue;
+    const fullHint = paths.some(hint => same(hint, full));
     try {
-      if (!bound(file) || !isRegularFile(file) || artifacts.some(hint => !bound(hint))) continue;
-      if (paths.some(hint => same(hint, full))) {
-        if (!bound(logs)) continue;
+      if (artifacts.some(hint => !bound(hint))) return rejectedNativeHook;
+      if (fullHint) {
+        if (!bound(logs)) return rejectedNativeHook;
         // lstat distinguishes an absent leaf from a dangling link. Only the
         // canonical transcript is read, even when the hint is a regular file.
         const entry = fs.lstatSync(full, { throwIfNoEntry: false });
-        if (entry && (!entry.isFile() || !bound(full))) continue;
+        if (entry && (!entry.isFile() || !bound(full))) return rejectedNativeHook;
       }
-      matches.push({ endpoint, file });
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+        if (explicit) return fullHint ? rejectedNativeHook : { fallbackPath: file };
+        continue;
+      }
+      if (!bound(file) || !isRegularFile(file)) {
+        if (explicit) return rejectedNativeHook;
+        continue;
+      }
+      matches.push({ endpoint, file, fullHint });
     } catch {
-      // A missing or redirected transcript is not native evidence.
+      if (explicit) return rejectedNativeHook;
     }
   }
+  if (matches.length > 1) return rejectedNativeHook;
   if (matches.length === 1) {
-    const { endpoint, file } = matches[0];
+    const { endpoint, file, fullHint } = matches[0];
     const transcript = inspectAntigravityTranscript([file], { conversationId, afterStepIndex: -1 });
-    if (transcript.complete) return { endpoint, transcript };
+    if (transcript.complete) return { native: { endpoint, transcript } };
+    return fullHint ? rejectedNativeHook : explicit ? { fallbackPath: file } : undefined;
   }
+  if (nativeHint) return rejectedNativeHook;
+}
+
+export function resolveNativeHookTranscript(payload, conversationId, env) {
+  return inspectNativeHookTranscript(payload, conversationId, env)?.native;
 }
 
 function appTranscriptPath(conversationId, env) {
@@ -2117,8 +2148,7 @@ export function readAppCompactTranscript({ conversationId, afterStepIndex = -1, 
 export function readAppCompactTurn(transcript, input) {
   // Summary rows are part of the turn. Other native inputs are boundaries
   // even when they have no user-visible request text.
-  const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex &&
-    !/^(?:REJECTED|CANCELLED|CANCELED)$/.test(step.status));
+  const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex && !rejectedAppInput(step));
   const otherTurnIds = !input.turnId && new Set(transcript.steps.filter(step =>
     step.turnId && (step.stepIndex < input.stepIndex || (step.isTurnInput && step.stepIndex !== input.stepIndex)))
     .map(step => step.turnId));
@@ -2150,7 +2180,7 @@ export function automaticAgyTurnStep(transcript, input, stepIndex) {
 
   // An untagged planner row can be attributed by position once the
   // preceding explicit turn is closed and the current input is contiguous.
-  const previous = transcript.explicitInputs.findLast(row => row.stepIndex < input.stepIndex);
+  const previous = transcript.explicitInputs.findLast(row => row.stepIndex < input.stepIndex && !rejectedAppInput(row));
   if (previous && !readAppCompactTurn(transcript, previous).steps.some(row =>
     (row.status === 'DONE' && (row.type === 'CHECKPOINT' ||
       (row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE' && !row.hasToolCalls))) ||
@@ -2459,7 +2489,7 @@ function inspectAntigravityTranscript(candidates, native) {
       conversationId: native.conversationId, complete, steps,
       explicitInputs: steps.filter(step => step.text !== undefined),
       firstExplicitInput: explicit[0],
-      lastExplicitInput: explicit.at(-1),
+      lastExplicitInput: explicit.findLast(step => !rejectedAppInput(step)),
     };
   }
 
@@ -4093,11 +4123,15 @@ export function evaluateHookPayload(payload = {}, env = process.env, nowMs = Dat
       env.ANTIGRAVITY_CONVERSATION_ID].find(isSafeConversationId);
   if (!conversationId) return {};
 
-  let state = loadSessionState(conversationId, env, 'antigravity');
+  const resolved = managed ? undefined : inspectNativeHookTranscript(payload, conversationId, env);
+  if (resolved === rejectedNativeHook) return {};
+  const state = loadSessionState(conversationId, env, 'antigravity');
   if (state.paused) return {};
 
-  const native = managed ? undefined : resolveNativeHookTranscript(payload, conversationId, env);
-  const transcript = native?.transcript ?? inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env);
+  const native = resolved?.native;
+  const transcript = native?.transcript ?? (resolved?.fallbackPath ?
+    inspectAntigravityTranscript([resolved.fallbackPath]) :
+    inspectTranscript(conversationId, !managed || pathId === conversationId ? transcriptPath : undefined, env));
 
   // Keep the first request as a fallback for compactions without a saved goal or keep.
   const lastInput = payload.lastUserInput ?? payload.last_user_input;

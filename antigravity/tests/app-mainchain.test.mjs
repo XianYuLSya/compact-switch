@@ -197,15 +197,37 @@ test('native hook accepts real App variants and resolves explicit endpoints amid
   assert.equal(resolve(realPayload).transcript.path, canonical);
   fs.writeFileSync(full, 'invalid full alias contents');
   assert.equal(resolve({ transcriptPath: full }).transcript.path, canonical);
-  core.evaluateHookPayload({ ...realPayload, conversationId: '', sessionId: null }, f.env);
-  assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 1);
-
   fs.mkdirSync(path.dirname(cliPath), { recursive: true });
-  fs.copyFileSync(canonical, cliPath);
-  assert.equal(resolve({ conversationId: owned, artifactDirectoryPath: '', transcript_path: null }), undefined);
+  fs.writeFileSync(cliPath, fs.readFileSync(canonical, 'utf8').replace('first user request', 'CLI goal'));
+  const stateFile = core.sessionFilePath(owned, f.env);
+  const readFile = fs.readFileSync;
+  const reads = t.mock.method(fs, 'readFileSync', (...args) => readFile(...args));
+  const blocked = [
+    { conversationId: owned, artifactDirectoryPath: '', transcript_path: null },
+    { artifactDirectoryPath: artifact, artifact_directory_path: cliArtifact },
+    { artifactDirectoryPath: artifact, transcriptPath: cliPath },
+  ];
+  for (const payload of blocked) {
+    assert.equal(resolve(payload), undefined);
+    assert.deepEqual(core.evaluateHookPayload({ hookEventName: 'PreInvocation', ...payload }, f.env), {});
+    assert.equal(fs.existsSync(stateFile), false);
+  }
+  assert.ok(!reads.mock.calls.some(call => [canonical, cliPath].includes(call.arguments[0])));
+  reads.mock.restore();
+
+  fs.unlinkSync(full);
+  assert.throws(() => fs.lstatSync(full), { code: 'ENOENT' });
   assert.equal(resolve(realPayload).endpoint, 'antigravity');
   assert.equal(resolve({ transcript_path: full }).endpoint, 'antigravity');
   assert.equal(resolve({ transcriptPath: cliPath, artifact_directory_path: cliArtifact }).endpoint, 'antigravity-cli');
+  core.evaluateHookPayload({ hookEventName: 'PreInvocation', session_id: '', transcript_path: full }, f.env);
+  assert.equal(core.loadSessionState(owned, f.env).autoGoal, 'first user request');
+  assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 1);
+  const legacy = path.join(f.homeDir, 'legacy.jsonl');
+  fs.writeFileSync(legacy, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'legacy goal' }) + '\n');
+  core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId: 'legacy',
+    transcriptPath: path.relative(process.cwd(), legacy) }, f.env);
+  assert.equal(core.loadSessionState('legacy', f.env).autoGoal, 'legacy goal');
   for (const conflict of [
     { ...realPayload, session_id: 'another-session' },
     { ...realPayload, transcript_path: cliPath },
@@ -241,23 +263,34 @@ function acceptedUnsentAppTicket(f) {
 
 const pollAppCard = (f, ticket, conversationId = owned) => f.runtime.handleToolCall('compact_switch_consume_ticket',
   { action: 'poll_app_job', conversationId, ticket }, request(owned), ui).then(reply => reply.structuredContent);
+const appCardWaiting = { status: 'waiting', terminal: false };
 
 test('manual and App hard-water requests both replace an unsent previous-turn ticket', async t => {
-  for (const automatic of [false, true]) await t.test(automatic ? 'automatic' : 'manual', async t => {
+  const cases = ['pending', 'waiting', 'compact'].flatMap(phase => [false, true].map(automatic => ({ phase, automatic })));
+  for (const { phase, automatic } of cases) await t.test(`${automatic ? 'automatic' : 'manual'} from ${phase}`, async t => {
     const f = await fixture(t);
     const h = await fixtureHost(f);
     h.source.state.runState = running;
     f.seed(owned);
-    const prior = acceptedUnsentAppTicket(f);
-    assert.deepEqual(await pollAppCard(f, prior.job.ticket), { status: 'waiting' });
+    const worker = f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 6000 } });
+    let prior;
+    if (phase === 'waiting') {
+      assert.equal((await f.compact(owned)).content[0].text, queued);
+      prior = await until(() => f.job()?.phase === 'waiting' && f.job());
+    } else {
+      prior = phase === 'pending' ? issueWithoutReceipt(f) : acceptedUnsentAppTicket(f).job;
+    }
+    assert.deepEqual(await pollAppCard(f, prior.ticket), appCardWaiting);
     f.user(owned, 'new turn');
     f.checkpoint(owned);
-    assert.deepEqual(await pollAppCard(f, prior.job.ticket), { status: 'waiting' });
+    assert.deepEqual(await pollAppCard(f, prior.ticket), appCardWaiting);
     core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned }, f.env);
-    f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
+    const validInput = f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
     f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 312000,
       turn_id: 'new-turn', tool_calls: [{ name: 'work' }] });
-    const worker = f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 6000 } });
+    f.user(owned, 'refused replay', 'REJECTED');
+    f.user(owned, 'cancelled replay', 'CANCELLED');
+    assert.equal(f.job().phase, phase);
     if (automatic) {
       let candidate;
       core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned, session_id: '' }, f.env, Date.now(),
@@ -272,9 +305,10 @@ test('manual and App hard-water requests both replace an unsent previous-turn ti
           conversationId: owned, ticket: f.job().ticket } } });
     }
     const latest = f.job();
-    assert.notEqual(latest.ticket, prior.job.ticket);
-    assert.equal(read(journalFile(f, prior.job)).reason, 'user_intervened');
-    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'waiting' });
+    assert.notEqual(latest.ticket, prior.ticket);
+    assert.equal(latest.sourceInputStepIndex, validInput);
+    assert.equal(read(journalFile(f, prior)).reason, 'user_intervened');
+    assert.deepEqual(await pollAppCard(f, latest.ticket), appCardWaiting);
     const key = { conversationId: owned, ticket: latest.ticket, env: f.env, owner: worker.owner };
     assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
       compactAttempt: { count: 1, watermark: latest.armedAtStepIndex, outcome: 'submitted' },
@@ -282,20 +316,84 @@ test('manual and App hard-water requests both replace an unsent previous-turn ti
     f.user(owned, '/compact');
     f.add(owned, { source: 'MODEL', type: 'CHECKPOINT', status: 'DONE' });
     f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'RUNNING' });
-    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'waiting' });
+    assert.deepEqual(await pollAppCard(f, latest.ticket), appCardWaiting);
     const checkpointStepIndex = f.checkpoint(owned);
-    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'confirmed', outcome: 'checkpoint' });
-    assert.deepEqual(await pollAppCard(f, prior.job.ticket),
-      { status: 'not_applied', reason: '本轮结束前收到新消息打断' });
-    assert.deepEqual(await pollAppCard(f, latest.ticket, 'other'), { status: 'not_applied', reason: '未找到对应工作单' });
+    assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'confirmed', terminal: false, outcome: 'checkpoint' });
+    assert.deepEqual(await pollAppCard(f, prior.ticket),
+      { status: 'not_applied', terminal: true, reason: '本轮结束前收到新消息打断' });
+    assert.deepEqual(await pollAppCard(f, latest.ticket, 'other'), { status: 'not_applied', terminal: true, reason: '未找到对应工作单' });
     await assert.rejects(f.runtime.handleToolCall('compact_switch_consume_ticket',
       { action: 'poll_app_job', conversationId: owned, ticket: latest.ticket }, request(owned)), /Unknown tool/);
     assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
       checkpointStepIndex, phase: 'failed', reason: 'user_intervened', finishedAtMs: Date.now(),
     }) }).status, 'ok');
     assert.deepEqual(await pollAppCard(f, latest.ticket),
-      { status: 'not_applied', reason: '用户在续跑完成前接手', landed: true });
+      { status: 'not_applied', terminal: true, reason: '用户在续跑完成前接手', landed: true });
   });
+});
+
+test('App ticket takeover preserves journals with a send or handover already in progress', async t => {
+  for (const fields of [
+    { compactAttempt: { count: 1, watermark: 1, outcome: 'submitted' } },
+    { resumeAttempt: { count: 1 } },
+    { sourceWakeAttempt: { count: 1 } },
+    { createIntent: { stage: 'ready' } },
+    { targetAttempt: { count: 1 } },
+    { executionConversationId: 'target-in-progress' },
+    { deliveryIssued: { resume: 1 } },
+  ]) await t.test(Object.keys(fields)[0], async t => {
+    const f = await fixture(t);
+    const host = await fixtureHost(f);
+    host.source.state.runState = running;
+    f.seed(owned);
+    const { job } = acceptedUnsentAppTicket(f);
+    const file = journalFile(f, job);
+    core.writeJsonAtomically(file, { ...read(file), ...fields });
+    f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
+    f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 312000,
+      turn_id: 'new-turn', tool_calls: [{ name: 'work' }] });
+    f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 6000 } });
+    let candidate;
+    core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned }, f.env, Date.now(),
+      { onHardWater: value => { candidate = value; } });
+    assert.ok(candidate);
+    assert.equal(await f.runtime.requestAutomaticAppCompact(candidate), false);
+    const reply = await f.compact(owned);
+    assert.equal(reply._meta?.['compact-switch/card-result']?.ticket, job.ticket);
+    assert.equal(f.job().ticket, job.ticket);
+    assert.equal(f.job().finishedAtMs, undefined);
+    for (const [key, value] of Object.entries(fields)) assert.deepEqual(f.job()[key], value);
+  });
+});
+
+test('App card requires checkpoint attribution to a sent compact attempt', async t => {
+  for (const scenario of ['foreign turn', 'missing step', 'rejected send', 'unsent attempt', 'same turn across a gap']) {
+    await t.test(scenario, async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      const { job, key, owner } = acceptedUnsentAppTicket(f);
+      const outcome = scenario === 'rejected send' ? 'rejected' : scenario === 'unsent attempt' ? 'not_sent' : 'submitted';
+      const update = patch => core.updateAppCompactJob({ ...key, owner, update: () => patch });
+      update({ compactAttempt: { count: 1, watermark: job.armedAtStepIndex, outcome } });
+      const input = f.add(owned, { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '/compact', turn_id: 'compact-turn' });
+      const gap = scenario === 'missing step' || scenario === 'same turn across a gap';
+      const turn = scenario === 'foreign turn' ? 'other-turn' : scenario === 'missing step' ? undefined : 'compact-turn';
+      const checkpoint = input + (gap ? 2 : 1);
+      f.add(owned, { step_index: checkpoint, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', turn_id: turn });
+      const observed = await pollAppCard(f, job.ticket);
+      if (scenario === 'same turn across a gap') {
+        assert.deepEqual(observed, { status: 'confirmed', terminal: false, outcome: 'checkpoint' });
+      } else {
+        assert.deepEqual(observed, appCardWaiting);
+        update({ checkpointStepIndex: checkpoint });
+        assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+        if (scenario === 'missing step') {
+          f.add(owned, { step_index: input + 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'new user input' });
+          assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+        }
+      }
+    });
+  }
 });
 
 test('an accepted App miss is reported once across PreInvocation and status and cleared by a newer checkpoint', async t => {
@@ -1440,14 +1538,17 @@ test('an abandoned unconfirmed receipt expires without a task write', async t =>
   f.seed(owned);
   const job = issueWithoutReceipt(f);
   f.model(owned);
+  const receiptDeadlineMs = 250;
+  let now = job.createdAtMs;
   let writes = 0;
   f.start({
-    timing: { ...timing, receiptDeadlineMs: 250 },
+    timing: { ...timing, receiptDeadlineMs, nowMs: () => now },
     getConversation: async () => ({ id: owned, state: { runState: idle } }),
     sendCompact: async () => { writes++; return { status: 'ok' }; },
   });
   await until(() => f.job().acceptedAtMs !== undefined);
   assert.equal(f.job().receiptConfirmedAtMs, undefined);
+  now += receiptDeadlineMs;
   await until(() => f.job().finishedAtMs !== undefined);
   assert.equal(f.job().ticket, job.ticket);
   assert.equal(f.job().reason, 'receipt_expired');

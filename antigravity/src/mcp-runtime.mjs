@@ -785,10 +785,10 @@ export function createMcpRuntime(core, {
         let result;
         try {
           result = fromMeta && fromMeta !== args.conversationId
-            ? { status: 'not_applied', reason: 'ticket_unknown' }
+            ? { status: 'not_applied', terminal: true, reason: 'ticket_unknown' }
             : core.pollAppCompactJob({ conversationId: args.conversationId, ticket: args.ticket, env, nowMs: appNow() });
         } catch {
-          result = { status: 'waiting' };
+          result = { status: 'waiting', terminal: false };
         }
         if (result.reason) result.reason = core.appCompactUnappliedReason(result.reason, result.landed);
         return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };

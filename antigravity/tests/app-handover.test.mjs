@@ -280,10 +280,10 @@ test('automatic App handover delivers the role, stage and board exactly once on 
     f.reply(response, {});
   };
   await reachTarget(f);
-  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'waiting' });
+  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'waiting', terminal: false });
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
   core.updateAppCompactJob({ ...f.key, owner: f.owner, update: () => ({ phase: 'completed', finishedAtMs: Date.now() }) });
-  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'confirmed', outcome: 'handover' });
+  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'confirmed', terminal: true, outcome: 'handover' });
   assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
 });
 
