@@ -41,7 +41,7 @@ const MAIN_ONLY = '压缩开关的工具只在主对话里用，子代理调用�
 const SEND_DELAY_MS = 500
 const HIGH_CONTEXT_TOKENS = 140_000
 const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
-const QUEUED = '已排队压缩，请结束本轮'
+const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const SAVED = '已保存'
 const PHASES: readonly CompactSwitchPhase[] = ['waiting', 'sent', 'compacting']
@@ -347,7 +347,7 @@ export const register: Register = on => {
     loadedVersion = pluginVersion($)
     await $.tool.register({
       name: 'compact',
-      description: '保存后续所需信息并排队压缩',
+      description: '保存后续所需信息并自动压缩',
       inputSchema: COMPACT_SCHEMA,
     })
     await $.tool.register({

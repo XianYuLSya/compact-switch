@@ -13,7 +13,7 @@ import test from 'node:test';
 import * as core from '../src/core.mjs';
 import { installAntigravityAppPlugin } from '../install.mjs';
 
-const queued = '已排队压缩，请结束本轮';
+const queued = '停止后自动压缩续跑';
 const unavailable = '暂不可用，继续工作稍后再试';
 const idle = 'RUN_STATE_IDLE';
 const running = 'RUN_STATE_RUNNING';

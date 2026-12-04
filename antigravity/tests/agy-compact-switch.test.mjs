@@ -45,7 +45,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR)$)/i.test(key)));
 const highContextNotice = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
-const queuedReply = '已排队压缩，请结束本轮';
+const queuedReply = '停止后自动压缩续跑';
 const unavailableReply = '暂不可用，继续工作稍后再试';
 const assertWireReply = (result, text) => {
   const { _meta, ...modelVisible } = result;
@@ -121,7 +121,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
     },
     {
       name: 'compact_switch_compact',
-      description: '保存后续所需信息并排队压缩',
+      description: '保存后续所需信息并自动压缩续跑',
       inputSchema: {
         type: 'object',
         properties: {

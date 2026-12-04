@@ -6,7 +6,7 @@
 
 任务推进中，前期排查、试错和讨论的过程一旦走完，留着只会白占上下文、干扰后续判断；但直接 `/compact` 又容易把总目标、关键红线和下一步安排压丢。
 
-`compact-switch` 提供 **不超过 20 字的技能说明** 和 **两个工具**。手头步骤做完且旧记录已无用时，Agent 保存目标与后续所需信息，调用压缩并结束本轮。后台完成 `/compact` 后，下一轮会收到保存的原文。
+`compact-switch` 提供 **不超过 20 字的技能说明** 和 **两个工具**。手头步骤做完且旧记录已无用时，Agent 调用压缩工具保存目标与后续所需信息。停止后，MCP 入口自动压缩并续跑，Claude SDK 独立插件自动压缩。压缩后的会话会收到保存的原文。
 
 ## Agent 看到的全部内容
 
@@ -14,7 +14,8 @@
 | --- | --- | --- |
 | `SKILL.md` | `旧记录无用时，只存目标与后续所需并压缩` | — |
 | `compact_switch_status({ goal?, keep?, restore? })` | `保存或取回目标与后续所需信息` | `已保存` / 原样内容 |
-| `compact_switch_compact({ keep?, goal? })` | `保存后续所需信息并排队压缩` | `已排队压缩，请结束本轮` |
+| MCP `compact_switch_compact({ keep?, goal? })` | `保存后续所需信息并自动压缩续跑` | `停止后自动压缩续跑` |
+| Claude SDK `compact({ keep?, goal? })` | `保存后续所需信息并自动压缩` | `停止后自动压缩` |
 
 Antigravity 和 Codex 的提醒阈值为 180,000 Token，Claude Code 为 140,000 Token。Antigravity `PreInvocation` 和 Claude Code `UserPromptSubmit` 首次过线提醒一次，水位较上次提醒每增加 60,000 Token 再提醒一次。回到阈值或完成压缩后，下一次过线重新提醒。状态查询和 Claude 会话提示按当前用量判断。
 

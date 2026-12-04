@@ -329,7 +329,7 @@ test('installed Claude MCP replies to empty compact with saved progress and refu
   exact(await call('compact_switch_compact', {}), unavailable);
   assert.equal(a.load().pendingCompact, undefined);
   exact(await call('compact_switch_status', { goal, keep }), '已保存');
-  exact(await call('compact_switch_compact', {}), '已排队压缩，请结束本轮');
+  exact(await call('compact_switch_compact', {}), '停止后自动压缩续跑');
   assert.equal(a.load().goal, goal);
   assert.equal(a.load().keep, keep);
   assert.equal(b.load().keep, undefined);

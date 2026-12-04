@@ -15,7 +15,7 @@ const SKILL = `${HOME}/.agents/skills/team-kit`
 const CONFIG_PATH = `${HOME}/.agents/compact-switch/config.json`
 const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
-const QUEUED = '已排队压缩，请结束本轮'
+const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
 const HIGH_CONTEXT_NOTICE = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
 const LEAD =
@@ -390,7 +390,7 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
   const goalSchema = { type: 'string', description: '总目标，空串清除' }
   expect(published).toEqual({
     compact: {
-      description: '保存后续所需信息并排队压缩',
+      description: '保存后续所需信息并自动压缩',
       properties: {
         keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
         goal: goalSchema,

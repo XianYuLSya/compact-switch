@@ -10,7 +10,7 @@ export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 export const COMPACT_CARD_RESULT_META = 'compact-switch/card-result';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
-const queued = '已排队压缩，请结束本轮';
+const queued = '停止后自动压缩续跑';
 const unavailable = '暂不可用，继续工作稍后再试';
 const saved = '已保存';
 const unsaved = '未保存';
@@ -243,7 +243,7 @@ const MODEL_TOOLS = [
   },
   {
     name: 'compact_switch_compact',
-    description: '保存后续所需信息并排队压缩',
+    description: '保存后续所需信息并自动压缩续跑',
     inputSchema: {
       type: 'object',
       properties: {
