@@ -856,7 +856,7 @@ export function createMcpRuntime(core, {
       result.newConversationId = null;
       result.cleanupOld = handoverCleanup.cleanupOld;
       result.maxArchived = handoverCleanup.maxArchived;
-      if (pending) return reply(queued);
+      if (pending) return reply('停止后自动换新续跑');
       if (hasLs) {
         try {
           const res = await performProactiveHandover({
@@ -872,7 +872,7 @@ export function createMcpRuntime(core, {
           result.newConversationId = res.newConversationId || null;
           result.model = res.model || null;
           result.title = res.title || null;
-          return reply(result.newConversationId ? queued : unavailable);
+          return reply(result.newConversationId ? '已换新续跑' : unavailable);
         } catch {
           return reply(unavailable);
         }

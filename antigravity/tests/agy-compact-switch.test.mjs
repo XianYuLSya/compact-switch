@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -1905,7 +1905,7 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     await waitCount(7);
     assert.equal(responses[5].result.structuredContent.status, 'recorded');
     assert.equal(responses[6].result._meta.ui.resourceUri, listedRes[0].uri);
-    assertWireReply(responses[6].result, queuedReply);
+    assertWireReply(responses[6].result, '停止后自动换新续跑');
     const sc = responses[6].result._meta[COMPACT_CARD_RESULT_META];
     assert.equal(sc.mode, 'handover');
     assert.equal(sc.cardAction, 'auto_handover_new');
@@ -2105,6 +2105,20 @@ test('performProactiveHandover inherits transcript.model, derives <baseName> <se
     assert.equal(autoInheritedState.goal, undefined);
     assert.equal(autoInheritedState.autoGoal, autoGoal);
     assert.doesNotMatch(JSON.stringify(createCalls2[0].body), /源会话首条请求/);
+
+    const wire = await new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [path.join(ROOT, 'src', 'mcp-server.mjs'), '--host', 'antigravity'], {
+        cwd: tmp, env, windowsHide: true, timeout: 5000,
+      }, (err, stdout) => {
+        if (err) reject(err);
+        else resolve(stdout);
+      });
+      child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: 'compact_switch_compact', _meta: { 'antigravity.google/conversation_id': 'orig-conv-3' },
+        arguments: { handover: true, keep: state.keep },
+      } }) + '\n');
+    });
+    assertWireReply(JSON.parse(wire).result, '已换新续跑');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
