@@ -3020,6 +3020,8 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     transcript: core.readAppCompactTranscript({ conversationId: appId, env: appEnv }), env: appEnv });
   const key = { conversationId: appId, ticket: job.ticket, env: appEnv };
   const appRuntime = createMcpRuntime(core, { env: appEnv });
+  const checkpoint = { step_index: 3, type: 'CHECKPOINT', source: 'SYSTEM', turn_id: 'compact-turn' };
+  let traceBeforeIntermediate;
   let appPolls = 0;
   let cancelAppJob;
   const cancellation = new Promise(resolve => { cancelAppJob = resolve; });
@@ -3031,9 +3033,18 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
           phase: 'compact', compactAttempt: { count: 1, watermark: 0, outcome: 'submitted' },
         }) }).status, 'ok');
         append({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '/compact', turn_id: 'compact-turn' });
-        append({ step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', turn_id: 'compact-turn' });
+        traceBeforeIntermediate = fs.readFileSync(trace, 'utf8');
+        append({ step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', turn_id: 'compact-turn' });
+        append(checkpoint);
       }
-      if (appPolls === 3) await cancellation;
+      if (appPolls === 3) {
+        assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+          checkpointStepIndex: checkpoint.step_index,
+        }) }).status, 'ok');
+        fs.writeFileSync(trace, traceBeforeIntermediate);
+        append(checkpoint);
+      }
+      if (appPolls === 4) await cancellation;
       return appRuntime.handleToolCall(name, args, undefined, { clientSupportsMcpUi: true });
     },
   });
@@ -3050,15 +3061,17 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
   } });
   await waitForCard(() => app.cardRoot.className.includes('tone-success'));
   assert.match(app.cardRoot.textContent, /已确认压缩落盘.*正在核实续跑结果/);
-  await waitForCard(() => appPolls === 3);
+  await waitForCard(() => app.cardRoot.className.includes('tone-waiting'));
+  assert.match(app.cardRoot.textContent, /等待本轮结束并核实 CHECKPOINT 落盘/);
+  await waitForCard(() => appPolls === 4);
   assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
-    checkpointStepIndex: 2, phase: 'cancelled', reason: 'user_intervened', finishedAtMs: Date.now(),
+    phase: 'cancelled', reason: 'user_intervened', finishedAtMs: Date.now(),
   }) }).status, 'ok');
   cancelAppJob();
   await waitForCard(() => app.cardRoot.className.includes('tone-warning'));
-  assert.match(app.cardRoot.textContent, /压缩已落盘，续跑未完成.*用户在续跑完成前接手/);
+  assert.match(app.cardRoot.textContent, /压缩未生效（未落盘 CHECKPOINT）.*本轮结束前收到新消息打断/);
   await new Promise(resolve => setTimeout(resolve, 1100));
-  assert.equal(appPolls, 3);
+  assert.equal(appPolls, 4);
 
   // An explicit handover polls for the final response and sends target:new once.
   let pollCount = 0;

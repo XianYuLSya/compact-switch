@@ -1038,21 +1038,27 @@ function appCheckpointAfter(job, transcript) {
     (job.armedAtStepIndex >= 0 || step.timestampMs >= job.createdAtMs);
   const checkpoint = step => afterArm(step) && step.type === 'CHECKPOINT' && step.source === 'SYSTEM' && step.status === 'DONE' &&
     (job.checkpointStepIndex === undefined || step.stepIndex === job.checkpointStepIndex);
-  if (job.checkpointStepIndex !== undefined && !job.compactAttempt) {
-    // Stored journals may retain the verified index without the send attempt.
-    return transcript.steps.some(checkpoint);
-  }
   const inputs = transcript.steps.filter(step => afterArm(step) && step.isTurnInput && !step.backgroundRestart && !rejectedAppInput(step));
-  const recognized = new Set();
-  for (const attempt of appDeliveryAttempts(job.compactAttempt)) {
+  // An older journal can retain the checkpoint index alone. Recheck the span from arming.
+  const attempts = !job.compactAttempt && job.checkpointStepIndex !== undefined ? [{}] : appDeliveryAttempts(job.compactAttempt);
+  const recognized = new Map();
+  for (const attempt of attempts) {
     if (['not_sent', 'rejected'].includes(attempt.outcome)) continue;
+    const watermark = attempt.watermark ?? job.armedAtStepIndex;
+    let contiguousThrough = watermark;
+    for (const step of transcript.steps) {
+      if (step.stepIndex <= watermark) continue;
+      if (step.stepIndex !== contiguousThrough + 1) break;
+      contiguousThrough = step.stepIndex;
+    }
     const input = inputs.find(step => !recognized.has(step) && step.text === '/compact' &&
-      step.stepIndex > attempt.watermark && (attempt.through === undefined || step.stepIndex <= attempt.through));
-    if (input) recognized.add(input);
+      step.stepIndex > watermark && step.stepIndex <= contiguousThrough &&
+      (attempt.through === undefined || step.stepIndex <= attempt.through));
+    if (input) recognized.set(input, contiguousThrough);
   }
   const nextInput = inputs.find(step => !recognized.has(step));
-  return [...recognized].some(input => readAppCompactTurn(transcript, input).steps.some(step =>
-    checkpoint(step) && (!nextInput || step.stepIndex < nextInput.stepIndex)));
+  return [...recognized].some(([input, contiguousThrough]) => readAppCompactTurn(transcript, input).steps.some(step =>
+    step.stepIndex <= contiguousThrough && checkpoint(step) && (!nextInput || step.stepIndex < nextInput.stepIndex)));
 }
 
 export function pollAppCompactJob({ conversationId, ticket, env = process.env, nowMs = Date.now() }) {
@@ -2074,24 +2080,30 @@ function inspectNativeHookTranscript(payload, conversationId, env) {
         if (entry && (!entry.isFile() || !bound(full))) return rejectedNativeHook;
       }
       if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+        // A redirected ancestor is still detectable when the canonical leaf is absent.
+        for (let parent = logs; parent !== home; parent = path.dirname(parent)) {
+          if (!fs.lstatSync(parent, { throwIfNoEntry: false })) continue;
+          if (!bound(parent)) return rejectedNativeHook;
+          break;
+        }
         if (explicit) return fullHint ? rejectedNativeHook : { fallbackPath: file };
         continue;
       }
       if (!bound(file) || !isRegularFile(file)) {
-        if (explicit) return rejectedNativeHook;
-        continue;
+        return rejectedNativeHook;
       }
       matches.push({ endpoint, file, fullHint });
     } catch {
-      if (explicit) return rejectedNativeHook;
+      return rejectedNativeHook;
     }
   }
   if (matches.length > 1) return rejectedNativeHook;
   if (matches.length === 1) {
     const { endpoint, file, fullHint } = matches[0];
     const transcript = inspectAntigravityTranscript([file], { conversationId, afterStepIndex: -1 });
+    if (transcript.foreignConversation) return rejectedNativeHook;
     if (transcript.complete) return { native: { endpoint, transcript } };
-    return fullHint ? rejectedNativeHook : explicit ? { fallbackPath: file } : undefined;
+    return fullHint ? rejectedNativeHook : { fallbackPath: file };
   }
   if (nativeHint) return rejectedNativeHook;
 }
@@ -2312,6 +2324,7 @@ function inspectAntigravityTranscript(candidates, native) {
   const lifecycleEvents = [];
   const nativeSteps = native && new Map();
   let complete = true;
+  let foreignConversation = false;
   let firstExplicitInput;
 
   for (const [lineIndex, line] of lines.entries()) {
@@ -2340,9 +2353,9 @@ function inspectAntigravityTranscript(candidates, native) {
       typeof entry.content === 'string' && appBackgroundRestart.test(entry.content);
 
     if (nativeSteps) {
-      const rowId = entry.conversation_id ?? entry.conversationId;
-      if ((rowId !== undefined && rowId !== native.conversationId) ||
-        !Number.isSafeInteger(entry.step_index) || entry.step_index < 0 || !typeStr) {
+      const foreignRow = [entry.conversation_id, entry.conversationId].some(id => id != null && id !== native.conversationId);
+      foreignConversation ||= foreignRow;
+      if (foreignRow || !Number.isSafeInteger(entry.step_index) || entry.step_index < 0 || !typeStr) {
         complete = false;
         continue;
       }
@@ -2487,6 +2500,7 @@ function inspectAntigravityTranscript(candidates, native) {
     terminalCreatedAtMs = terminal?.timestampMs ?? 0;
     nativeEvidence = {
       conversationId: native.conversationId, complete, steps,
+      ...(foreignConversation && { foreignConversation }),
       explicitInputs: steps.filter(step => step.text !== undefined),
       firstExplicitInput: explicit[0],
       lastExplicitInput: explicit.findLast(step => !rejectedAppInput(step)),

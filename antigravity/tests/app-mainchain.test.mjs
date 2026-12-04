@@ -241,12 +241,46 @@ test('native hook accepts real App variants and resolves explicit endpoints amid
   assert.equal(resolve({ transcriptPath: cliPath }), undefined);
   assert.equal(resolve(realPayload).endpoint, 'antigravity');
 
+  fs.unlinkSync(cliPath);
+  fs.unlinkSync(stateFile);
+  const originalTranscript = fs.readFileSync(canonical, 'utf8');
+  const preInvocation = payload => core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId: owned,
+    ...payload }, f.env);
+  const idePath = cliPath.replace('antigravity-cli', 'antigravity-ide');
+  fs.mkdirSync(path.dirname(idePath), { recursive: true });
+  fs.copyFileSync(legacy, idePath);
+  const assertRejected = (payload, expectedCanonicalReads) => {
+    const reads = t.mock.method(fs, 'readFileSync', (...args) => readFile(...args));
+    try {
+      assert.deepEqual(preInvocation(payload), {});
+      const paths = reads.mock.calls.map(call => call.arguments[0]);
+      assert.equal(paths.filter(file => file === canonical).length, expectedCanonicalReads);
+      assert.ok(!paths.includes(idePath));
+      assert.ok(!paths.includes(stateFile));
+      assert.equal(fs.existsSync(stateFile), false);
+    } finally {
+      reads.mock.restore();
+    }
+  };
+  for (const foreignRow of [{ conversation_id: 'other-session' }, { conversation_id: owned, conversationId: 'other-session' }]) {
+    fs.writeFileSync(canonical, originalTranscript + JSON.stringify({ ...foreignRow, step_index: 2,
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'foreign goal' }) + '\n');
+    for (const payload of [{}, { transcriptPath: canonical }]) assertRejected(payload, 1);
+  }
+  fs.copyFileSync(legacy, canonical);
+  preInvocation({ transcriptPath: canonical });
+  assert.equal(core.loadSessionState(owned, f.env).autoGoal, 'legacy goal');
+  fs.unlinkSync(stateFile);
+
   const external = path.join(f.homeDir, 'redirected-artifact');
   fs.renameSync(artifact, external);
   fs.symlinkSync(external, artifact, process.platform === 'win32' ? 'junction' : 'dir');
   assert.equal(resolve(realPayload), undefined);
   assert.equal(resolve({ transcriptPath: canonical }), undefined);
   assert.equal(core.readAppCompactTranscript({ conversationId: owned, env: f.env }).complete, false);
+  assertRejected({}, 0);
+  fs.unlinkSync(path.join(external, path.relative(artifact, canonical)));
+  assertRejected({}, 0);
 });
 
 function acceptedUnsentAppTicket(f) {
@@ -264,6 +298,40 @@ function acceptedUnsentAppTicket(f) {
 const pollAppCard = (f, ticket, conversationId = owned) => f.runtime.handleToolCall('compact_switch_consume_ticket',
   { action: 'poll_app_job', conversationId, ticket }, request(owned), ui).then(reply => reply.structuredContent);
 const appCardWaiting = { status: 'waiting', terminal: false };
+
+test('App card waits for contiguous evidence from the send watermark through the checkpoint', async t => {
+  for (const evidence of ['send watermark', 'attempt without watermark', 'recorded checkpoint only']) {
+    for (const gap of ['before input', 'after input']) await t.test(`${evidence}, gap ${gap}`, async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      const { job, key, owner } = acceptedUnsentAppTicket(f);
+      const addModel = index => f.add(owned, { step_index: index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE' });
+      const watermark = evidence === 'send watermark' ? job.armedAtStepIndex + 2 : job.armedAtStepIndex;
+      if (evidence === 'send watermark') addModel(watermark);
+      const inputIndex = watermark + (gap === 'before input' ? 2 : 1);
+      const checkpoint = watermark + 3;
+      const update = patch => assert.equal(core.updateAppCompactJob({ ...key, owner, update: () => patch }).status, 'ok');
+      if (evidence === 'recorded checkpoint only') {
+        update({ checkpointStepIndex: checkpoint });
+      } else {
+        update({ compactAttempt: { count: 1, outcome: 'submitted',
+          ...(evidence === 'send watermark' && { watermark }) } });
+      }
+      f.add(owned, { step_index: checkpoint, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', turn_id: 'compact-turn' });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+      f.add(owned, { step_index: inputIndex, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+        content: '/compact', turn_id: 'compact-turn' });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+      update({ checkpointStepIndex: checkpoint });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+      addModel(gap === 'before input' ? watermark + 1 : inputIndex + 1);
+      addModel(checkpoint + 2);
+      assert.deepEqual(await pollAppCard(f, job.ticket), { status: 'confirmed', terminal: false, outcome: 'checkpoint' });
+      update({ checkpointStepIndex: checkpoint + 1 });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+    });
+  }
+});
 
 test('manual and App hard-water requests both replace an unsent previous-turn ticket', async t => {
   const cases = ['pending', 'waiting', 'compact'].flatMap(phase => [false, true].map(automatic => ({ phase, automatic })));
@@ -367,7 +435,7 @@ test('App ticket takeover preserves journals with a send or handover already in 
 });
 
 test('App card requires checkpoint attribution to a sent compact attempt', async t => {
-  for (const scenario of ['foreign turn', 'missing step', 'rejected send', 'unsent attempt', 'same turn across a gap']) {
+  for (const scenario of ['foreign turn', 'missing step', 'rejected send', 'unsent attempt']) {
     await t.test(scenario, async t => {
       const f = await fixture(t);
       f.seed(owned);
@@ -376,21 +444,16 @@ test('App card requires checkpoint attribution to a sent compact attempt', async
       const update = patch => core.updateAppCompactJob({ ...key, owner, update: () => patch });
       update({ compactAttempt: { count: 1, watermark: job.armedAtStepIndex, outcome } });
       const input = f.add(owned, { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: '/compact', turn_id: 'compact-turn' });
-      const gap = scenario === 'missing step' || scenario === 'same turn across a gap';
+      const gap = scenario === 'missing step';
       const turn = scenario === 'foreign turn' ? 'other-turn' : scenario === 'missing step' ? undefined : 'compact-turn';
       const checkpoint = input + (gap ? 2 : 1);
       f.add(owned, { step_index: checkpoint, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', turn_id: turn });
-      const observed = await pollAppCard(f, job.ticket);
-      if (scenario === 'same turn across a gap') {
-        assert.deepEqual(observed, { status: 'confirmed', terminal: false, outcome: 'checkpoint' });
-      } else {
-        assert.deepEqual(observed, appCardWaiting);
-        update({ checkpointStepIndex: checkpoint });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+      update({ checkpointStepIndex: checkpoint });
+      assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
+      if (gap) {
+        f.add(owned, { step_index: input + 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'new user input' });
         assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
-        if (scenario === 'missing step') {
-          f.add(owned, { step_index: input + 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'new user input' });
-          assert.deepEqual(await pollAppCard(f, job.ticket), appCardWaiting);
-        }
       }
     });
   }

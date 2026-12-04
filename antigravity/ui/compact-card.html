@@ -475,7 +475,8 @@ container holding the app. Specify either width or maxWidth, and either height o
 
   async function pollAppJob(data) {
     const current = ++generation;
-    render('waiting', '等待本轮结束并核实 CHECKPOINT 落盘…');
+    const waiting = '等待本轮结束并核实 CHECKPOINT 落盘…';
+    render('waiting', waiting);
     const deadline = Date.now() + 45 * 60_000;
     let landed = false;
     while (data.ticket && data.conversationId && card.getHostCapabilities()?.serverTools && Date.now() < deadline) {
@@ -490,8 +491,12 @@ container holding the app. Specify either width or maxWidth, and either height o
           if (result.terminal) return;
         }
         if (result?.status === 'not_applied') {
-          render('warning', result.landed || landed ? '压缩已落盘，续跑未完成' : '压缩未生效（未落盘 CHECKPOINT）', result.reason);
+          render('warning', result.landed ? '压缩已落盘，续跑未完成' : '压缩未生效（未落盘 CHECKPOINT）', result.reason);
           return;
+        }
+        if (result?.status === 'waiting' && landed) {
+          landed = false;
+          render('waiting', waiting);
         }
       } catch {
         if (current !== generation) return;
