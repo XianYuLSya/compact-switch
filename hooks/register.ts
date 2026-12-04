@@ -19,6 +19,7 @@ import type {
 import {
   HINT,
   KEEP_MARK,
+  TOOL_COMPACT,
   buildResident,
   countChars,
   describeParts,
@@ -43,6 +44,7 @@ const HINT_ID = 'compact-switch:hint'
 export const tagOf = (id: string) => `[compact-switch:${id}]`
 /** 指令第一行整行是编号标签，才算本插件的那次。 */
 const TAG_LINE = /^\[compact-switch:([^\]\s]+)\]$/
+const PRIVATE_TAG = /\[compact-switch:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\](?:\r?\n)?/gi
 /** 给写摘要的模型看的说明，接在编号那一行后面、keep 前面。 */
 export const INSTRUCTIONS_LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
@@ -161,7 +163,7 @@ async function remember(
   }
   if (input.board !== undefined) {
     const board = typeof input.board === 'string' ? input.board.trim() : ''
-    if (board === '') return { problem: 'board 要写看板或进度文件的路径（如 docs/STATUS.md）。' }
+    if (board === '' || board.includes('\0')) return { problem: 'board 要写看板或进度文件的路径（如 docs/STATUS.md）。' }
     saved.board = isAbsolute(board) ? board : joinPath(await $.session.root(), board)
     isChanged = true
   }
@@ -211,8 +213,8 @@ function watermarkNotice(reading: Watermark): string {
   const wan = (n: number) => (n / 10_000).toFixed(1)
   const metric = `（${wan(tokens)}万/${wan(window).replace(/\.0$/, '')}万，${percent(tokens, window)}%，余 ${wan(Math.max(0, window - tokens))}万）`
   return level === 'hard'
-    ? `上下文超线${metric}：当前步骤收口后立即写 keep 调 compact 压缩。`
-    : `上下文偏高${metric}：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。`
+    ? `上下文超线${metric}：当前步骤收口后立即写 keep 自调 ${TOOL_COMPACT} 压缩，禁让用户执行 /compact。`
+    : `上下文偏高${metric}：手头这步做完后，只把后续所需写入 keep 自调 ${TOOL_COMPACT} 压缩，禁让用户执行 /compact；没做完别压。`
 }
 
 function roleStatus({ role }: Saved): string {
@@ -455,10 +457,15 @@ async function recover($: EngineInterface): Promise<void> {
   if (cleared.isSet) await recordError($, ERROR_TEXT.interrupted)
 }
 
+const GOAL_SCHEMA = {
+  type: 'string',
+  description: '总目标，仅用户改时更新，空串清除',
+}
+
 const CONSTRAINTS_SCHEMA = {
   type: 'array',
   items: { type: 'string' },
-  description: '硬约束/禁做项，空数组清除',
+  description: '硬约束，仅用户改时更新，空数组清除',
 }
 
 const COMPACT_SCHEMA = {
@@ -468,10 +475,7 @@ const COMPACT_SCHEMA = {
       type: 'string',
       description: '后续要用的关键信息，省略用已存',
     },
-    goal: {
-      type: 'string',
-      description: '总目标，空串清除',
-    },
+    goal: GOAL_SCHEMA,
     constraints: CONSTRAINTS_SCHEMA,
   },
 }
@@ -479,10 +483,7 @@ const COMPACT_SCHEMA = {
 const STATUS_SCHEMA = {
   type: 'object',
   properties: {
-    goal: {
-      type: 'string',
-      description: '总目标，空串清除',
-    },
+    goal: GOAL_SCHEMA,
     constraints: CONSTRAINTS_SCHEMA,
     keep: {
       type: 'string',
@@ -673,10 +674,12 @@ export const register: Register = on => {
   // 认领后：被跳过、抛错都清掉同一编号并记下；成功后再查暂停、带版本清掉要求，
   // 两样都成才接原话。无标签的主会话压缩只有不与待发要求竞争时才补接已存原话。
   on('session.compact', async ($, e, next) => {
-    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const instructions = e.instructions ?? ''
+    const modelInstructions = instructions.replace(PRIVATE_TAG, '')
+    const modelEvent = modelInstructions === instructions ? e : { ...e, instructions: modelInstructions }
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(modelEvent)
 
     let claimed: { version: number; held: CompactSwitchPending } | undefined
-    const instructions = e.instructions ?? ''
     const tagged = TAG_LINE.exec(instructions.split(/\r?\n/, 1)[0]?.trim() ?? '')?.[1]
     const hasTag = instructions.includes('[compact-switch:')
     const before = hasTag ? undefined : await $.state.get(PENDING).catch(() => undefined)
@@ -693,7 +696,7 @@ export const register: Register = on => {
     let result: Awaited<ReturnType<typeof next>>
     try {
       const bodyAt = instructions.indexOf('\n') + 1
-      result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : e)
+      result = await next(claimed ? { ...e, instructions: bodyAt ? instructions.slice(bodyAt) : '' } : modelEvent)
     } catch (err) {
       if (claimed) {
         await recordError($, ERROR_TEXT.compactFailed).catch(() => undefined)

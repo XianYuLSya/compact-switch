@@ -17,7 +17,7 @@ const COMPACT = 'mcp__compact-switch__compact'
 const STATUS = 'mcp__compact-switch__status'
 const QUEUED = '停止后自动压缩'
 const UNAVAILABLE = '暂不可用，继续工作稍后再试'
-const HIGH_CONTEXT_NOTICE = '上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。'
+const HIGH_CONTEXT_NOTICE = `上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续所需写入 keep 自调 ${COMPACT} 压缩，禁让用户执行 /compact；没做完别压。`
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
@@ -35,6 +35,7 @@ type Queued = { args: string; finish: (text: string) => void }
 type World = {
   tools: { name: string; description: string; inputSchema: { properties: Record<string, { description: string; type: string }> } }[]
   files: Record<string, string>
+  fileBytes: Record<string, Uint8Array>
   readErrors: Record<string, string>
   links: Set<string>
   /** 插件代发的 /compact 的参数（每代发一次记一条）。 */
@@ -83,6 +84,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   const world: World = {
     tools: [],
     files: { ...files },
+    fileBytes: {},
     readErrors: {},
     links: new Set(),
     commands: [],
@@ -146,14 +148,18 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
   on('fs.read', (_, e) => {
     const want = normTestPath(e.path)
     if (world.readErrors[want]) return { deny: world.readErrors[want] }
-    const keys = Object.keys(world.files)
+    const keys = Object.keys({ ...world.files, ...world.fileBytes })
     const key = keys.find(k => normTestPath(k) === want) ??
       (options.caseInsensitiveReads ? keys.find(k => normTestPath(k).toLowerCase() === want.toLowerCase()) : undefined)
     const text =
       key === undefined
         ? want.endsWith('/.claude-plugin/plugin.json') ? world.manifest : undefined
         : world.files[key]
-    return text === undefined ? { deny: `ENOENT: ${e.path}` } : { value: text }
+    const bytes = key === undefined ? undefined : world.fileBytes[key]
+    if (bytes === undefined && text === undefined) return { deny: `ENOENT: ${e.path}` }
+    if (e.as !== 'bytes') return { value: text ?? new TextDecoder().decode(bytes) }
+    const source = bytes ?? new TextEncoder().encode(text)
+    return { value: { base64: btoa(Array.from(source, byte => String.fromCharCode(byte)).join('')) } }
   })
   on('fs.list', (_, e) => {
     const dir = normTestPath(e.path ?? '').replace(/\/+$/, '')
@@ -304,6 +310,12 @@ const command = (args: string) => ({
 const status = async ($: Engine, input: Record<string, unknown> = {}) =>
   textOf(await $.tool.call({ tool: STATUS, ...input }))
 
+async function versionOf(source: string | Uint8Array) {
+  const bytes = typeof source === 'string' ? new TextEncoder().encode(source) : source
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  return Array.from(hash.slice(0, 4), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 /**
  * 替宿主做“重载丢掉旧定时器”：在插件上面一层，每次 session.start（测试用它扮演重载）
  * 记一代；定时器等到点时，代数已经变了就拒掉，旧定时器的回调就不跑。
@@ -413,8 +425,8 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
   const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => [
     name, { description, properties: inputSchema.properties },
   ]))
-  const goalSchema = { type: 'string', description: '总目标，空串清除' }
-  const constraintSchema = { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' }
+  const goalSchema = { type: 'string', description: '总目标，仅用户改时更新，空串清除' }
+  const constraintSchema = { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' }
   expect(published).toEqual({
     compact: {
       description: '保存后续所需信息并自动压缩',
@@ -434,10 +446,11 @@ test('Claude 只公布精简参数，status 原样保存和恢复，换新不可
       },
     },
   })
-  for (const [name, descriptionLengths] of Object.entries({ compact: [13, 15, 8, 13], status: [16, 8, 13, 9, 7] })) {
+  for (const [name, descriptionLengths] of Object.entries({ compact: [13, 15, 16, 17], status: [16, 16, 17, 9, 7] })) {
     const tool = published[name]!
     const descriptions = [tool.description, ...Object.values(tool.properties).map(property => property.description)]
     expect(descriptions.map(description => [...description].length)).toEqual(descriptionLengths)
+    expect(descriptions.every(description => [...description].length <= 20)).toBe(true)
   }
 
   const goal = '  原样目标 😀\r\n\t第二行  '
@@ -533,9 +546,10 @@ test('整条路：调工具 → 定时器代发带编号的 /compact → 压缩�
   // 同一编号只接一次：要求已清，再来一次同样的压缩原样放过
   const again = await runCompact($, args)
   expect(again.messages?.length).toBe(1)
+  expect(world.compactInstructions.at(-1)).toBe(`${LEAD}原话ABC\n第二行`)
 })
 
-test('编号不对、不在第一行、系统自动、用户手动的压缩原样放过；off 排在前面也放过', async ($, on) => {
+test('未认领的压缩不接保存原话，摘要模型不收到内部编号', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '不该被接上' })
@@ -551,8 +565,12 @@ test('编号不对、不在第一行、系统自动、用户手动的压缩原�
   // 系统自动、用户手动（不带编号）
   expect((await runCompact($, undefined, 'auto')).messages?.length).toBe(1)
   expect((await runCompact($, '用户写的')).messages?.length).toBe(1)
+  expect(world.compactInstructions.at(-1)).toBe('用户写的')
+  await $.session.compact({ trigger: 'precompute', messages: INPUT, instructions: args })
+  expect(world.compactInstructions.at(-1)).toBe(`${LEAD}不该被接上`)
   // 编号不在第一行不算
   expect((await runCompact($, `说明\n${args.split('\n')[0]}`)).messages?.length).toBe(1)
+  expect(world.compactInstructions.at(-1)).toBe('说明\n')
   // 别的压缩不拿来推断：这条仍是“已代发，结果未确认”
   const midway = await status($)
   expect(midway).toContain('已代发，结果未确认')
@@ -561,6 +579,7 @@ test('编号不对、不在第一行、系统自动、用户手动的压缩原�
   // 用户的 off 排在代发的 /compact 前面跑：要求已清，压缩原样放过
   const { result } = await runQueued($, world, clock, { before: () => $.command.run(command('off')) })
   expect(result?.messages?.map(m => m.text)).toEqual(['摘要'])
+  expect(world.compactInstructions.at(-1)).toBe(`${LEAD}不该被接上`)
   const now = await status($)
   expect(now).not.toContain('已接上原话')
   expect(now).toContain('待压的要求：无')
@@ -762,7 +781,7 @@ test('status 报加载时的版本和安装方式，detail 只用本地估算', 
   expect(world.breakdowns).not.toContain('full')
 })
 
-test('普通 status、常驻提示与恢复只显示通用标题，正文里的用户路径原样保留', async ($, on) => {
+test('普通 status、常驻提示与恢复隐藏宿主路径和会话键，正文里的用户路径原样保留', async ($, on) => {
   const sessionId = 'session-fixture-e393'
   const board = '/tmp/repo/docs/REPORT.md'
   const role = `${SKILL}/team/reviewer/ROLE.md`
@@ -787,9 +806,9 @@ test('普通 status、常驻提示与恢复只显示通用标题，正文里的�
   expect(ordinary).toContain('- 角色卡 reviewer：')
   expect(ordinary).toContain('- 阶段单关 reviewer/doing：')
   for (const output of [composed, restored]) {
-    expect(output).toContain('――― 角色卡 reviewer ―――\n审查卡原文')
-    expect(output).toContain('――― 阶段单关 reviewer/doing ―――\n阶段原话')
-    expect(output).toContain(`――― 看板顶 ―――\n${boardText}`)
+    expect(output).toMatch(/――― 角色卡 reviewer（team\/reviewer\/ROLE\.md｜版本 [a-f0-9]{8}｜完整）―――\n审查卡原文/)
+    expect(output).toMatch(/――― 阶段单关 reviewer\/doing（team\/reviewer\/doing\.md｜版本 [a-f0-9]{8}｜完整）―――\n阶段原话/)
+    expect(output).toContain(`――― 看板顶（REPORT.md｜版本 ${await versionOf(boardText)}｜完整）―――\n${boardText}`)
   }
 
   const goal = `  核对 ${board}  `
@@ -821,6 +840,70 @@ test('文件读取失败保留看板和角色提示，宿主错误详情不进�
       expect(output).not.toContain(value)
     }
   }
+})
+
+test('常驻与恢复按源字节标版本，清单只列成功注入的逻辑文件名', async ($, on) => {
+  const board = '/tmp/repo/docs/REPORT.md'
+  const entry = '\uFEFF入口 😀\r\n第二行 \r\n'
+  const role = '卡'.repeat(30) + '\r\n'
+  const stage = `${SKILL}/team/reviewer/doing.md`
+  const stageBytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0xff, 0x0d, 0x0a)
+  const boardText = '# 项目-doing阶段\r\n展开正文\r\n# 历史\r\n只在全文件指纹里'
+  const { world } = setup(on, {
+    ...FILES,
+    [`${SKILL}/SKILL.md`]: entry,
+    [`${SKILL}/team/reviewer/ROLE.md`]: role,
+    [stage]: '由字节夹具提供',
+    [board]: boardText,
+  })
+  world.fileBytes[stage] = stageBytes
+  await start($)
+  await status($, { role: 'reviewer', board })
+  const composed = (await $.prompt.compose(compose)).sections.at(-1)?.text ?? ''
+  const restored = await status($, { restore: true })
+  const list = '【已原样注入文件清单】角色：reviewer｜' + [
+    `入口（SKILL.md，版本 ${await versionOf(entry)}，完整）`,
+    `角色卡 reviewer（team/reviewer/ROLE.md，版本 ${await versionOf(role)}，完整）`,
+    `阶段单关 reviewer/doing（team/reviewer/doing.md，版本 ${await versionOf(stageBytes)}，完整）`,
+    `看板顶（REPORT.md，版本 ${await versionOf(boardText)}，节选）`,
+  ].join('；')
+  for (const output of [composed, restored]) {
+    expect(output.split('\n')).toContain(list)
+    expect(output.indexOf(list)).toBeLessThan(output.indexOf('――― 入口（'))
+    expect(output).toContain(`――― 入口（SKILL.md｜版本 ${await versionOf(entry)}｜完整）―――\n${entry.slice(1)}`)
+    expect(output).toContain(`――― 阶段单关 reviewer/doing（team/reviewer/doing.md｜版本 ${await versionOf(stageBytes)}｜完整）―――\n\uFFFD\r\n`)
+    expect(output).toContain('# 项目-doing阶段\r\n展开正文')
+    expect(output).not.toMatch(/\/tmp\/|只在全文件指纹里/)
+  }
+  world.files[board] = boardText.replace('只在全文件指纹里', '只改未注入部分')
+  expect(await status($, { restore: true })).toContain(`看板顶（REPORT.md｜版本 ${await versionOf(world.files[board]!)}｜节选）`)
+
+  world.readErrors[`${SKILL}/SKILL.md`] = 'ENOENT'
+  const partial = await status($, { restore: true })
+  expect(partial).toContain('【已原样注入文件清单】角色：reviewer｜角色卡 reviewer')
+  expect(partial).not.toContain('入口（')
+})
+
+test('SDK 只注入会话显式绑定的文件，独立看板标记角色未绑', async ($, on) => {
+  const board = '/tmp/repo/docs/STATUS.md'
+  const bossBoard = '/tmp/repo/private/MASTER.md'
+  const text = '# 当前阶段\r\n仍需保留原文 \r\n'
+  setup(on, { ...FILES, [board]: text, [bossBoard]: '总索引正文' }, {
+    env: {
+      COMPACT_SWITCH_ROLE: 'boss',
+      COMPACT_SWITCH_BOARD: bossBoard,
+      FUTUREAIDE_CALLER_BOARD: bossBoard,
+    },
+  })
+  await start($)
+  await status($, { goal: '会话目标' })
+  expect(await status($, { restore: true })).toBe(`${GOAL_MARK}\n会话目标`)
+  expect(textOf(await $.tool.call({ tool: STATUS, board: '坏\0路径' }))).toContain('deny:board')
+  await status($, { board })
+  const restored = await status($, { restore: true })
+  expect(restored).toContain(`【已原样注入文件清单】角色：未绑｜看板顶（STATUS.md，版本 ${await versionOf(text)}，完整）`)
+  expect(restored).toContain(`――― 看板顶（STATUS.md｜版本 ${await versionOf(text)}｜完整）―――\n${text}`)
+  expect(restored).not.toMatch(/总索引正文|MASTER\.md|角色卡|阶段单关/)
 })
 
 test('失败诊断保留故障阶段，屏蔽宿主拒绝、跳过、命令输出及旧错误详情', async ($, on) => {
@@ -919,7 +1002,7 @@ test('SDK 水位使用原生窗口和整数硬线，配置小窗优先且提示�
   world.contextTokens = 200_000
   expect(await current()).toContain('上下文偏高（20.0万/50万，40%，余 30.0万）')
   world.contextTokens = 200_001
-  const hard = '上下文超线（20.0万/50万，40%，余 30.0万）：当前步骤收口后立即写 keep 调 compact 压缩。'
+  const hard = `上下文超线（20.0万/50万，40%，余 30.0万）：当前步骤收口后立即写 keep 自调 ${COMPACT} 压缩，禁让用户执行 /compact。`
   expect(await current()).toContain(hard)
   expect(await current()).not.toContain('上下文超线')
   expect((await status($)).split('\n')[0]).toBe(hard)
@@ -1141,7 +1224,8 @@ test('独立设置 goal 或独立设置 board（均不设 role）也能组装常
   expect(hint?.scope).toBe('session')
   const line = hint?.text ?? ''
   expect(line).toContain('ToolSearch 载入 mcp__compact-switch__status')
-  expect(line).toContain('旧记录无用时，只存目标与后续所需并压缩')
+  expect(line).toContain(`或 ${COMPACT}。做完这步且旧记录无用时，只写 keep，自调压缩工具，禁让用户执行 /compact。`)
+  expect(line).toContain('goal 和 constraints 仅初设或用户明确变更时更新。')
   expect(/\b(?:board|role)\b/.test(line)).toBe(false)
   expect(line.includes('\n')).toBe(false)
   expect([...line].length).toBeLessThan(160)
@@ -1223,9 +1307,9 @@ test('恢复时在角色卡与看板顶之间挂载当前阶段单关，缺文�
     const text = await status($, { restore: true, role, board })
     const rolePath = `${SKILL}/team/${role}/ROLE.md`
     expect(text.endsWith([
-      `――― 角色卡 ${role} ―――\n${world.files[rolePath]}`,
-      `――― 阶段单关 ${role}/${stage} ―――\n${stageText}`,
-      `――― 看板顶 ―――\n\n \t\n${title}`,
+      `――― 角色卡 ${role}（team/${role}/ROLE.md｜版本 ${await versionOf(world.files[rolePath]!)}｜完整）―――\n${world.files[rolePath]}`,
+      `――― 阶段单关 ${role}/${stage}（team/${role}/${stage}.md｜版本 ${await versionOf(stageText)}｜完整）―――\n${stageText}`,
+      `――― 看板顶（索引.md｜版本 ${await versionOf(world.files[board]!)}｜完整）―――\n\n \t\n${title}`,
     ].join('\n\n'))).toBe(true)
   }
   world.files[board] = '# 当前处于项目-doing阶段'
@@ -1369,6 +1453,7 @@ test('看板超长截断，字数只算原文；文件缺失不出错；暂停�
   await $.tool.call({ tool: STATUS, board: 'LONG.md' })
   text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
   expect(text).toContain('（以下截断，原文见文件）')
+  expect(text).toContain(`看板顶（LONG.md｜版本 ${await versionOf(long)}｜节选）`)
   expect(text).toContain('字'.repeat(1490))
   expect(text).not.toContain('字'.repeat(1501))
   const now = await status($)
