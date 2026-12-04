@@ -2050,10 +2050,13 @@ export function resolveNativeHookTranscript(payload, conversationId, env) {
         artifacts.some(hint => !same(hint, artifact))) continue;
     try {
       if (!bound(file) || !isRegularFile(file) || artifacts.some(hint => !bound(hint))) continue;
-      // The full transcript name is a host hint. If present on disk it must
-      // stay in the same logs directory, and only the canonical file is read.
-      if (paths.some(hint => same(hint, full) && fs.lstatSync(hint, { throwIfNoEntry: false }) &&
-          (!bound(hint) || !isRegularFile(hint)))) continue;
+      if (paths.some(hint => same(hint, full))) {
+        if (!bound(logs)) continue;
+        // lstat distinguishes an absent leaf from a dangling link. Only the
+        // canonical transcript is read, even when the hint is a regular file.
+        const entry = fs.lstatSync(full, { throwIfNoEntry: false });
+        if (entry && (!entry.isFile() || !bound(full))) continue;
+      }
       matches.push({ endpoint, file });
     } catch {
       // A missing or redirected transcript is not native evidence.

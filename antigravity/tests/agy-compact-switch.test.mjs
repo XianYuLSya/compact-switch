@@ -817,6 +817,49 @@ test('CLI dispatched recovery uses frozen content for the first summary and only
   });
 });
 
+test('native transcript_full hint requires a bound logs directory and an absent or regular leaf', t => {
+  const home = testDirectory(t, 'cs-full-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
+  const id = 'full-hint';
+  const logs = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs');
+  const canonical = path.join(logs, 'transcript.jsonl');
+  const full = path.join(logs, 'transcript_full.jsonl');
+  const row = JSON.stringify({ conversation_id: id, step_index: 0, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' }) + '\n';
+  const resolve = () => core.resolveNativeHookTranscript({ conversation_id: id, transcript_path: full }, id, env);
+  fs.mkdirSync(logs, { recursive: true });
+  fs.writeFileSync(canonical, row);
+
+  assert.throws(() => fs.lstatSync(full), { code: 'ENOENT' });
+  assert.equal(resolve()?.transcript.path, canonical);
+  fs.writeFileSync(full, 'Only the canonical transcript is parsed.\n');
+  assert.ok(fs.lstatSync(full).isFile());
+  assert.equal(resolve()?.transcript.path, canonical);
+  fs.unlinkSync(full);
+
+  fs.mkdirSync(full);
+  assert.equal(resolve(), undefined);
+  fs.rmdirSync(full);
+  const outside = path.join(home, 'outside-logs');
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, full, linkType);
+  assert.equal(fs.realpathSync(full), fs.realpathSync(outside));
+  assert.equal(resolve(), undefined);
+  fs.rmdirSync(outside);
+  assert.ok(fs.lstatSync(full).isSymbolicLink());
+  assert.throws(() => fs.realpathSync(full), { code: 'ENOENT' });
+  assert.equal(resolve(), undefined);
+  fs.rmSync(full);
+
+  fs.writeFileSync(canonical, row + '{');
+  assert.equal(resolve(), undefined);
+  fs.writeFileSync(canonical, row);
+  fs.renameSync(logs, outside);
+  fs.symlinkSync(outside, logs, linkType);
+  assert.throws(() => fs.lstatSync(full), { code: 'ENOENT' });
+  assert.equal(resolve(), undefined);
+});
+
 test('low hard water never admits work during a running checkpoint or from another turn’s readings', t => {
   const home = testDirectory(t, 'cs-low-hard-');
   const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
