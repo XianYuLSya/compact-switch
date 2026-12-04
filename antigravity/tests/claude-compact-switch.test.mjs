@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -17,7 +17,7 @@ import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
 const keep = '  原样\r\n下一步 🧪\n ';
 const goal = ' 原始目标\n逐字保留 ';
-const highContextNotice = '上下文偏高：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
+const highContextNotice = '上下文偏高（14.0万/100万，14%，余 86.0万）：手头这步做完后，只把后续要用的信息写入 keep 调 compact；没做完别压。';
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const writeJson = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -258,10 +258,12 @@ test('Claude UserPromptSubmit warns above 140k and on a further 60k, then resets
   assert.deepEqual(submit(), {});
   usage(200000);
   assert.deepEqual(submit(), {});
-  assert.equal((await status()).split('\n')[0], highContextNotice);
-  assert.equal((await status({ diagnose: true })).split('\n')[0], highContextNotice);
+  const at200k = core.highContextWarning(200000, 'claude', undefined, box.env);
+  assert.equal((await status()).split('\n')[0], at200k);
+  assert.equal((await status({ diagnose: true })).split('\n')[0], at200k);
   usage(200001);
-  assert.deepEqual(submit(), warning);
+  assert.equal(submit().hookSpecificOutput.additionalContext,
+    '上下文超线（20.0万/100万，20%，余 80.0万）：当前步骤收口后立即写 keep 调 compact 压缩。');
   assert.deepEqual(submit(), {});
   usage(140000);
   assert.deepEqual(submit(), {});
@@ -387,6 +389,90 @@ test('Claude print mode releases a ticket armed before its bound input reaches t
   assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).status, 'waiting');
   a.hook('SessionEnd', { reason: 'other' });
   assert.equal(core.consumePendingCompactTicket({ ...a.args, ticket }).idleTrigger, 'claude_turn_done');
+});
+
+test('installed Claude hooks queue after the new prompt and claim an already flushed Stop once', async t => {
+  const box = sandbox(t);
+  Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '150',
+    COMPACT_SWITCH_CLI_POLL_MS: '15' });
+  const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
+  const entry = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
+  const a = session(box);
+  const invoke = (event, fields, env = box.env, source = a) => JSON.parse(execFileSync(process.execPath, [entry], {
+    env, cwd: box.cwd, input: JSON.stringify({ hook_event_name: event, session_id: source.id, cwd: box.cwd,
+      transcript_path: source.args.transcriptPath, ...fields }), encoding: 'utf8', timeout: 5000, windowsHide: true,
+  }));
+  const usage = () => a.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
+  usage();
+  const previous = a.load().claudeLaunch.turn.id;
+  const disabled = invoke('UserPromptSubmit', { prompt: 'disabled' }, { ...box.env, COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1' });
+  assert.match(disabled.hookSpecificOutput.additionalContext, /当前步骤收口后立即/);
+  assert.equal(a.load().pendingCompact, undefined);
+  const queued = invoke('UserPromptSubmit', { prompt: 'this turn' });
+  assert.match(queued.hookSpecificOutput.additionalContext, /本轮结束自动压缩/);
+  const ticket = a.load().pendingCompact;
+  assert.equal(ticket.armedTurnId, a.load().claudeLaunch.turn.id);
+  assert.notEqual(ticket.armedTurnId, previous);
+  assert.equal(ticket.snapshot.keep, '');
+  const mcp = createMcpRuntime(core, { argv: ['--host', 'claude'], cwd: box.cwd,
+    env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id } });
+  await mcp.handleToolCall('compact_switch_status', { keep, constraints: [' 约束 🧪 '] });
+  const reused = await mcp.handleToolCall('compact_switch_compact', {});
+  assert.equal(reused.content[0].text, '停止后自动压缩续跑');
+  assert.equal(a.load().pendingCompact.ticket, ticket.ticket);
+  assert.equal(fs.existsSync(box.env.COMPACT_SWITCH_TEST_CALLS), false);
+  a.append({ type: 'user', message: { content: 'this turn' } });
+  usage();
+  a.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(Date.now() - 10).toISOString() });
+  invoke('Stop', { stop_hook_active: true });
+  assert.equal(a.load().pendingCompact.workerState, 'deferred');
+  invoke('Stop');
+  invoke('Stop');
+  const end = Date.now() + 4500;
+  while (a.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < end) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(a.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  const calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[0].argv.at(-1), /restore: true/);
+  assert.match(calls[1].injected, /【用户硬约束与禁做项】\n 约束 🧪 /);
+  assert.equal(calls[1].repeated, undefined);
+
+  const b = session(box);
+  assert.deepEqual(invoke('UserPromptSubmit', { prompt: 'crossed late' }, box.env, b), {});
+  assert.equal(b.load().pendingCompact, undefined);
+  b.append({ type: 'user', message: { content: 'crossed late' } });
+  b.append({ type: 'assistant', message: { usage: { input_tokens: 210000 }, stop_reason: 'end_turn' } });
+  const endedAt = Date.now() - 20;
+  b.append({ type: 'system', subtype: 'turn_duration', timestamp: new Date(endedAt).toISOString() });
+  invoke('Stop', {}, box.env, b);
+  assert.ok(b.load().pendingCompact.createdAtMs > endedAt);
+  const stopDeadline = Date.now() + 4500;
+  while (b.load().pendingCompact.reportStatus !== 'cli_claude_resume_continued' && Date.now() < stopDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(b.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  assert.equal(fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').length, 4);
+});
+
+test('Claude counts native boundaries once and shows reminders only on recovery', t => {
+  const box = sandbox(t);
+  const a = session(box);
+  const state = a.load();
+  state.constraints = ['约束保持原样'];
+  state.keep = keep;
+  core.saveSessionState(a.id, state, box.env, 'claude');
+  for (let count = 1; count <= 4; count++) {
+    const uuid = randomUUID();
+    a.append({ type: 'system', subtype: 'compact_boundary', uuid });
+    const result = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput.additionalContext;
+    assert.match(result, /【用户硬约束与禁做项】\n约束保持原样/);
+    assert.equal(result.includes(`【换窗提醒】本会话已累计压缩 ${count} 次`), count >= 3);
+    a.append({ type: 'system', subtype: 'compact_boundary', uuid });
+    assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'next' }), {});
+    assert.equal(a.load().confirmedCompactionCount, count);
+  }
 });
 
 for (const native of [true, false]) {

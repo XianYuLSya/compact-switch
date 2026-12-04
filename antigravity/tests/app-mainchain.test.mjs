@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -354,8 +354,9 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   };
   f.seed(owned);
   f.seed(other);
-  const first = f.start({ getConversation: run(owned), sendCompact, sendResume });
-  const second = f.start({ getConversation: run(other), sendCompact, sendResume });
+  const workerTiming = { ...timing, anomalyBudgetMs: 8000 };
+  const first = f.start({ getConversation: run(owned), sendCompact, sendResume, timing: workerTiming });
+  const second = f.start({ getConversation: run(other), sendCompact, sendResume, timing: workerTiming });
   f.env.ANTIGRAVITY_CONVERSATION_ID = other;
   const results = await Promise.all([
     f.runtime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, conversationId: other }, request(owned), ui),
@@ -433,8 +434,8 @@ async function resumeHost(f, afterCheckpoint = () => {}, workerTiming = timing, 
   return { ...h, sends, worker };
 }
 
-async function assertResumedOnce(f, sends) {
-  await until(() => f.job().finishedAtMs !== undefined);
+async function assertResumedOnce(f, sends, timeout) {
+  await until(() => f.job().finishedAtMs !== undefined, timeout);
   assert.equal(f.job().phase, 'completed');
   assert.equal(f.job().reason, 'resumed_in_place');
   assert.equal(f.job().resumeAttempt.count, 1);
@@ -448,6 +449,7 @@ test('an idle source resumes once after CHECKPOINT regardless of background work
       const f = await fixture(t);
       f.seed(owned);
       const childId = 'native-child';
+      const workerTiming = { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 5000, pickupDeadlineMs: 6000 };
       const h = await resumeHost(f, () => {
         if (condition === 'SYSTEM_MESSAGE') {
           f.add(owned, { source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Background reply' });
@@ -456,7 +458,7 @@ test('an idle source resumes once after CHECKPOINT regardless of background work
           f.add(owned, { source: condition.split(' ')[0], type: 'USER_INPUT', status: 'DONE', content: 'Post-checkpoint hook' });
           f.model(owned);
         }
-      });
+      }, workerTiming);
       if (condition === 'historical task log') {
         const tasks = path.join(f.homeDir, '.gemini', 'antigravity', 'brain', owned, '.system_generated', 'tasks');
         fs.mkdirSync(tasks, { recursive: true });
@@ -475,7 +477,7 @@ test('an idle source resumes once after CHECKPOINT regardless of background work
       }
       assert.equal((await f.compact(owned)).content[0].text, queued);
       f.model(owned);
-      await assertResumedOnce(f, h.sends);
+      await assertResumedOnce(f, h.sends, 9000);
       assert.equal(h.calls.some(call => call.body.conversationId === childId), false);
     });
   }
@@ -1585,6 +1587,91 @@ test('a confirmed request stays queued during lost permission while an actual re
   assert.equal(f.job().ticket, first.ticket);
   assert.equal(f.job(denied).phase, 'cancelled');
   assert.deepEqual(writes, [{ id: owned, kind: 'compact' }, { id: owned, kind: 'resume' }]);
+});
+
+test('installed App PreInvocation admits a warm job, freezes recovery at send, and counts checkpoints itself', async t => {
+  const f = await fixture(t);
+  const h = await fixtureHost(f);
+  const trace = id => path.join(f.homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+  const heavy = id => f.add(id, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', input_tokens: 256000,
+    tool_calls: [{ name: 'work' }] });
+  const hook = (id, env = f.env) => new Promise((resolve, reject) => {
+    const isolated = { SystemRoot: process.env.SystemRoot, ...env, CLAUDE_CONFIG_DIR: f.homeDir,
+      APPDATA: f.homeDir, LOCALAPPDATA: f.homeDir, TEMP: f.homeDir, TMP: f.homeDir };
+    const child = execFile(process.execPath, [path.join(f.installed.targetRoot, 'hooks', 'hook-runner.mjs'),
+      '--event', 'PreInvocation'], { env: isolated, cwd: f.homeDir, timeout: 8000, windowsHide: true },
+    (error, output) => {
+      if (error) return reject(error);
+      try { resolve(JSON.parse(output).injectSteps?.[0]?.systemMessage.systemMessage); }
+      catch (cause) { reject(new Error(`Invalid ${id} hook response (${output.length} bytes)`, { cause })); }
+    });
+    child.stdin.end(JSON.stringify({ conversation_id: id, transcript_path: trace(id) }));
+  });
+  for (const id of ['cold', 'no-credentials']) { f.user(id, 'seed'); heavy(id); }
+  assert.match(await hook('cold'), /当前步骤收口后立即/);
+  assert.equal(f.job('cold'), undefined);
+  f.start({ timing: { ...timing, pickupDeadlineMs: 8000, receiptDeadlineMs: 8000,
+    phaseDeadlineMs: 12000, anomalyBudgetMs: 8000 } });
+  assert.match(await hook('no-credentials', { ...f.env, ANTIGRAVITY_CSRF_TOKEN: '' }), /当前步骤收口后立即/);
+  assert.equal(f.job('no-credentials'), undefined);
+  assert.equal(await hook('no-credentials'), undefined);
+
+  for (let i = 1; i <= 2; i++) {
+    f.user(owned, '/compact');
+    f.checkpoint(owned);
+    assert.doesNotMatch(await hook(owned) ?? '', /换窗提醒/);
+  }
+  assert.equal(h.calls.filter(call => call.method === 'SendUserCascadeMessage').length, 0);
+  f.user(owned, 'seed');
+  f.model(owned);
+  heavy(owned);
+  h.source.state.runState = running;
+  assert.match(await hook(owned), /本轮结束自动压缩/);
+  const issued = f.job();
+  assert.equal(issued.state.keep, '');
+  assert.ok(issued.receiptConfirmedAtMs);
+  const emptyHandover = core.buildAppHandoverPrompt({ job: { ...issued, handoverGoal: '目标正文',
+    state: { ...issued.state, constraints: ['边界约束'] } } });
+  assert.match(emptyHandover, /【用户硬约束与禁做项】\n边界约束\n\n【压缩前要求原样保留的话】\n\n/);
+  assert.equal(core.extractCleanUserRequest(emptyHandover), '目标正文');
+  const updated = await f.compact(owned, { keep: 'latest before send', constraints: ['  原样约束  '] });
+  assert.equal(updated.content[0].text, queued);
+  assert.equal(f.job().ticket, issued.ticket);
+  assert.equal(f.job().state.keep, 'latest before send');
+  let compactWrites = 0;
+  let heldResponse;
+  h.handlers.SendUserCascadeMessage = ({ items }, response) => {
+    if (!items[0].text) {
+      compactWrites++;
+      f.user(owned, '/compact');
+      heldResponse = response;
+      return;
+    }
+    f.user(owned, items[0].text);
+    f.model(owned);
+    h.reply(response, 200, {});
+  };
+  h.source.state.runState = idle;
+  f.model(owned);
+  try { await until(() => heldResponse); } catch (error) {
+    throw new Error(`Compact dispatch did not arrive (${f.job().phase}, ${f.job().reason}; ${h.calls.map(call => call.method)})`, { cause: error });
+  }
+  assert.ok(f.job().frozenAtMs);
+  await f.runtime.handleToolCall('compact_switch_status', { keep: 'next recovery', constraints: [] }, request(owned), ui);
+  f.checkpoint(owned);
+  assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 2);
+  h.reply(heldResponse, 200, {});
+  await until(() => ['resume', 'completed'].includes(f.job().phase));
+  const recovery = await hook(owned);
+  assert.match(recovery, /【用户硬约束与禁做项】\n  原样约束  /);
+  assert.match(recovery, /latest before send/);
+  assert.match(recovery, /【换窗提醒】本会话已累计压缩 3 次/);
+  assert.doesNotMatch(recovery, /next recovery|[0-9a-f]{32}/);
+  assert.equal(await hook(owned), undefined);
+  await until(() => f.job().phase === 'completed');
+  assert.equal(compactWrites, 1);
+  assert.equal(core.loadSessionState(owned, f.env).keep, 'next recovery');
+  assert.deepEqual(core.loadSessionState(owned, f.env).constraints, []);
 });
 
 test('RPC IDLE is insufficient while the latest native planner is still running', async t => {

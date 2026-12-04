@@ -6,6 +6,8 @@ import {
   DEFAULT_MAX_ARCHIVED_HANDOVERS,
   PLUGIN_VERSION,
   buildResidentPayload,
+  claimCodexRecovery,
+  contextWatermark,
   detectHost,
   futureAideSessionKey,
   highContextWarning,
@@ -13,6 +15,7 @@ import {
   isFutureAideManagedCli,
   loadSessionState,
   normalizeHandoverCleanupOptions,
+  normalizeConstraints,
   performProactiveHandover,
   reconcileHandoverConversations,
   resolveFutureAideTurnSession,
@@ -34,6 +37,8 @@ function parseArgs(argv) {
     else if (a === '--board') opts.board = rest[++i];
     else if (a === '--goal') opts.goal = rest[++i];
     else if (a === '--keep') opts.keep = rest[++i];
+    else if (a === '--constraint') (opts.constraints ??= []).push(rest[++i]);
+    else if (a === '--clear-constraints') opts.constraints = [];
     else if (a === '--title') opts.title = rest[++i];
     else if (a === '--model') opts.model = rest[++i];
     else if (a === '--cleanup-old') opts.cleanupOld = rest[++i];
@@ -105,13 +110,17 @@ if (opts.board) {
   state.board = path.resolve(opts.board);
   shouldSave = true;
 }
-if (opts.goal) {
+if (opts.goal !== undefined) {
   state.goal = opts.goal;
   shouldSave = true;
 }
-if (opts.keep) {
+if (opts.keep !== undefined) {
   state.keep = opts.keep;
   state.keepUpdatedAt = new Date().toISOString();
+  shouldSave = true;
+}
+if (opts.constraints !== undefined) {
+  state.constraints = normalizeConstraints(opts.constraints);
   shouldSave = true;
 }
 if (shouldSave) {
@@ -135,10 +144,12 @@ if (
   });
 }
 
-const warning = host === 'codex' ? highContextWarning(transcript.latestContextTokens) : '';
+const warning = highContextWarning(transcript.latestContextTokens, host, transcript.contextWindowTokens);
 if (opts.cmd === 'restore' || opts.restore) {
   const resident = buildResidentPayload(state, process.env, { restore: true, transcript });
-  const text = [warning, resident.text].filter(Boolean).join('\n\n');
+  const reminder = host === 'codex' ? claimCodexRecovery(convId, process.env, transcript) : '';
+  const text = [highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens),
+    resident.text, reminder].filter(Boolean).join('\n\n');
   if (text) process.stdout.write(`${text}\n`);
 } else if (opts.cmd === 'status' || opts.cmd === 'save') {
   const resident = buildResidentPayload(state, process.env);
@@ -151,10 +162,12 @@ if (opts.cmd === 'restore' || opts.restore) {
         conversationId: convId,
         model: transcript.model ?? null,
         contextTokens: transcript.latestContextTokens,
+        contextWindowTokens: contextWatermark(transcript.latestContextTokens, host, transcript.contextWindowTokens).window ?? null,
         peakContextTokens: Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0),
         role: resolveSessionRole(state, process.env) ?? null,
         board: state.board ?? null,
         goal: state.goal || state.autoGoal || null,
+        ...(state.constraints !== undefined && { constraints: state.constraints }),
         hasKeep: Boolean(state.keep),
         residentChars: resident.totalChars,
         compactionCount: state.compactionCount || 0,

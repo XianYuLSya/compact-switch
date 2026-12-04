@@ -130,9 +130,8 @@ async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
   const delivery = { ticket, stage, cwd, boundary: native ? after.compactBoundary : undefined };
   const resident = updateClaudeSessionState(id, env, state => {
     if (!binding(state)) return;
-    if (native) state.claudeDelivery = delivery;
-    const { goal, autoGoal, keep, board, role } = state;
-    return { goal, autoGoal, keep, board, role };
+    if (native) state.claudeDelivery = { ...delivery, snapshot: ready.snapshot };
+    return ready.snapshot;
   });
   if (!resident) return { ok: false, reason: 'source_changed' };
   if (!native) {
@@ -225,7 +224,8 @@ export async function runCliAutoCompact({
       const result = await runClaudeCompact({ id, ticket, ready, cwd, env, deadline });
       consumePendingCompactTicket({
         host, conversationId: id, ticket, action: 'report', cwd, env,
-        reportStatus: result.ok ? `cli_claude_${result.stage}_continued` : 'cli_claude_error',
+        reportStatus: result.ok ? `cli_claude_${result.stage}_continued` :
+          result.reason === 'cli_timeout' ? 'cli_claude_timeout' : 'cli_claude_error',
         detail: [result.reason, result.targetId].filter(Boolean).join(' ') || idleTrigger,
       });
       return result;
@@ -273,7 +273,7 @@ export async function runCliAutoCompact({
       conversationId: id,
       ticket,
       action: 'report',
-      reportStatus: host === 'antigravity' ? 'cli_agy_error' : `cli_${host}_error`,
+      reportStatus: `cli_${host === 'antigravity' ? 'agy' : host}_${err?.killed ? 'timeout' : 'error'}`,
       detail: err?.message || 'exec failed',
       cwd,
       env,

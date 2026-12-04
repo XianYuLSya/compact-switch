@@ -1,15 +1,35 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  buildResidentPayload, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
-  resolveClaudeTranscriptPath, resolveHomeDir, sameClaudePath, startClaudeTurn, updateClaudeSessionState,
+  armPendingCompactTicket, buildResidentPayload, claimCompactionReminder, compactExecutableAvailable, contextWatermark,
+  hasDispatchedCompact, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
+  recordConfirmedCompactions, resolveClaudeExecutable, resolveClaudeTranscriptPath, resolveHomeDir, reusableCompactTicket,
+  sameClaudePath, settleCompactWorker, startClaudeTurn, updateClaudeSessionState,
   updateHighWaterWarning,
 } from '../src/core.mjs';
+import { spawnDetachedCliAutoCompact } from '../src/mcp-runtime.mjs';
 
-export function runClaudeHook(payload, env = process.env) {
+const hookFile = fileURLToPath(import.meta.url);
+
+function hasStopHook(env) {
+  try {
+    const config = env.CLAUDE_CONFIG_DIR || path.join(resolveHomeDir(env), '.claude');
+    const settings = JSON.parse(readFileSync(path.join(config, 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+    return !settings.disableAllHooks && settings.hooks?.Stop?.some(group => !group.matcher && group.hooks?.some(hook =>
+      hook.type === 'command' && sameClaudePath(hook.args?.[0], hookFile) && compactExecutableAvailable(hook.command, env)));
+  } catch { return false; }
+}
+
+function boundTrace(id, cwd, transcriptPath, env) {
+  const expected = resolveClaudeTranscriptPath({ id, cwd, env, home: resolveHomeDir(env) });
+  try { return sameClaudePath(expected, transcriptPath) && sameClaudePath(realpathSync(expected), expected); }
+  catch { return false; }
+}
+
+export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
   if (!payload || isManagedSingleTurnCli(env)) return {};
   const { session_id: id, cwd, transcript_path: transcriptPath, hook_event_name: event } = payload;
   if (!isClaudeSessionId(id) || typeof cwd !== 'string' || typeof transcriptPath !== 'string' ||
@@ -17,12 +37,17 @@ export function runClaudeHook(payload, env = process.env) {
   const stage = env.COMPACT_SWITCH_CLAUDE_STAGE;
   const request = env.COMPACT_SWITCH_CLAUDE_RECOVERY_TICKET;
   const nativeProbe = stage === 'compact';
-  const transcript = event === 'PreCompact' || event === 'Stop' || event === 'SessionEnd' ? undefined :
+  const transcript = event === 'PreCompact' || event === 'SessionEnd' ? undefined :
     inspectHostTranscript({ host: 'claude', conversationId: id, cwd, explicitPath: transcriptPath, env });
+  const hard = transcript && contextWatermark(transcript.latestContextTokens, 'claude', undefined, env).hard;
+  const canQueue = !stage && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1' &&
+    (event === 'Stop' || hard && hasStopHook(env)) && boundTrace(id, cwd, transcriptPath, env) &&
+    compactExecutableAvailable(resolveClaudeExecutable(env), env);
+  let worker;
 
-  return updateClaudeSessionState(id, env, state => {
+  const result = updateClaudeSessionState(id, env, (state, { writable }) => {
     if (event === 'PreCompact') {
-      return state.goal || state.autoGoal || state.keep
+      return state.goal || state.autoGoal || state.keep || state.constraints?.length
         ? 'Preserve the session goal, progress and the next action in the compaction summary.' : undefined;
     }
     if (nativeProbe) return;
@@ -37,8 +62,28 @@ export function runClaudeHook(payload, env = process.env) {
         return {};
       }
       if (!turn || (event === 'SessionEnd' && !turn.stoppedAt)) return;
-      if (event === 'Stop') turn.stoppedAt = Date.now();
-      else turn.ended = true;
+      if (event === 'SessionEnd') { turn.ended = true; return {}; }
+      if (payload.stop_hook_active === true || stage || state.claudeLaunch.closed) return;
+      turn.stoppedAt ||= Date.now();
+      const input = transcript.lastClaudeInput;
+      const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id }, env);
+      const sameInput = input?.signature && input.signature === turn.promptSignature &&
+        input.stepIndex > (turn.beforeInputStep ?? -1);
+      if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused ||
+        (!pending && !hard) || (input && input.stepIndex > (turn.beforeInputStep ?? -1) && !sameInput) ||
+        (transcript.lastCancelledStepIndex > (input?.stepIndex ?? -1)) ||
+        (transcript.lastCompactStepIndex > (turn.compactStep ?? -1))) return {};
+      if (pending && (pending.consumedAt || pending.workerState !== 'deferred')) return {};
+      if (!pending && (!sameInput || !(transcript.lastTokenStepIndex > input.stepIndex) ||
+        hasDispatchedCompact(state, transcript, env))) return {};
+      state.keep ??= '';
+      const claimed = pending ?? armPendingCompactTicket({ host: 'claude', state, transcript: {
+        ...transcript, activeTurnId: turn.id, claudeTurn: turn,
+      }, env, automatic: true, automaticTurn: turn.id });
+      if (turn.workerClaimed) return {};
+      turn.workerClaimed = true;
+      claimed.workerState = 'starting';
+      worker = claimed.ticket;
       return {};
     }
 
@@ -54,6 +99,8 @@ export function runClaudeHook(payload, env = process.env) {
       const prompt = payload.prompt;
       if (typeof prompt !== 'string' || !prompt.trim()) return {};
       state.claudeLaunch.turn = startClaudeTurn(prompt);
+      Object.assign(state.claudeLaunch.turn, { beforeInputStep: transcript.lastClaudeInput?.stepIndex ?? -1,
+        compactStep: transcript.lastCompactStepIndex, noAutomaticCompact: Boolean(stage) || /^\s*\//.test(prompt) });
       if (!prompt.startsWith('/')) state.autoGoal ||= transcript.firstUserRequest || prompt;
     }
 
@@ -66,32 +113,54 @@ export function runClaudeHook(payload, env = process.env) {
       state.lastClaudeHighWaterBoundary = boundary;
       updateHighWaterWarning(state, 0, 'claude');
     }
-    const warning = promptSubmit && !state.paused && !/^\s*\/compact\b/i.test(payload.prompt)
-      ? updateHighWaterWarning(state, transcript.latestContextTokens, 'claude')
+    const turn = state.claudeLaunch.turn;
+    const warning = promptSubmit && !stage && !state.paused && !turn.noAutomaticCompact
+      ? updateHighWaterWarning(state, transcript.latestContextTokens, 'claude', undefined, env)
       : '';
+    let accepted = false;
+    if (promptSubmit && hard && canQueue && writable && !state.paused && !turn.noAutomaticCompact && transcript.validSession &&
+      !hasDispatchedCompact(state, transcript, env)) {
+      state.keep ??= '';
+      const pending = armPendingCompactTicket({ host: 'claude', state, transcript: { ...transcript, activeTurnId: turn.id, claudeTurn: turn },
+        env, automatic: true, automaticTurn: turn.id });
+      pending.workerState = 'deferred';
+      accepted = true;
+    }
+    const newlyConfirmed = recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
     let text;
+    let reminder;
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
-      text = buildResidentPayload({ ...state, goal: state.goal || state.autoGoal }, env, {
+      const recovery = deliveryMatches && delivery.snapshot ? delivery.snapshot : state;
+      text = buildResidentPayload({ ...recovery, goal: recovery.goal || recovery.autoGoal }, env, {
         includeContinuePrompt: false,
       }).text;
-      if (text) {
-        if (recovered) {
-          state.lastClaudeRecoveryBoundary = boundary;
-          state.compactionCount += 1;
-        }
+      if (recovered) {
+        state.lastClaudeRecoveryBoundary = boundary;
+        state.compactionCount += 1;
+        reminder = claimCompactionReminder(state, newlyConfirmed?.id === boundary ? newlyConfirmed : undefined);
+      }
+      if (text || clean) {
         if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
         state.armImmediateInject = false;
       }
     }
-    const additionalContext = [warning, text].filter(Boolean).join('\n\n');
+    const additionalContext = [accepted ? highContextWarning(transcript.latestContextTokens, 'claude', undefined, env, true) : warning,
+      text, reminder].filter(Boolean).join('\n\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
   }, { allowReadOnly: event === 'UserPromptSubmit' || event === 'SessionStart' || event === 'PreCompact' }) ?? {};
+  if (worker) onWorker({ host: 'claude', convId: id, ticket: worker, cwd, env, transcriptPath });
+  return result;
 }
 
 if (process.argv[1] && sameClaudePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) {
   try {
     const input = JSON.parse(readFileSync(0, 'utf8'));
-    const output = runClaudeHook(input);
+    let worker;
+    const output = runClaudeHook(input, process.env, { onWorker: value => { worker = value; } });
+    if (worker) {
+      const spawned = await spawnDetachedCliAutoCompact(worker);
+      settleCompactWorker(worker.convId, worker.ticket, spawned, worker.env, 'claude');
+    }
     process.stdout.write(typeof output === 'string' ? output : `${JSON.stringify(output)}\n`);
   } catch {
     process.stdout.write('{}\n');

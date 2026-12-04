@@ -123,7 +123,22 @@ export function readAppCompactHost(directory) {
 export function appCompactStateMatches(state, job) {
   return state.pendingCompact?.cardAction === 'app_auto_compact' &&
     state.pendingCompact.createdAtMs === job.createdAtMs && state.pendingCompact.armedAtStepIndex === job.armedAtStepIndex &&
-    state.keepUpdatedAt === job.state.keepUpdatedAt && state.keep === job.state.keep;
+    !state.paused && (job.frozenAtMs !== undefined || typeof state.keep === 'string' || state.keep === undefined);
+}
+
+export async function spawnDetachedCliAutoCompact({ host, convId, ticket, cwd, env, transcriptPath }) {
+  if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1') return false;
+  try {
+    const daemon = path.resolve(import.meta.dirname, '..', 'bin', 'cli-auto-compact.mjs');
+    const child = spawn(process.execPath, [daemon, '--host', host, '--id', convId, '--ticket', ticket, '--cwd', cwd,
+      ...(transcriptPath ? ['--transcript', transcriptPath] : [])], {
+      cwd: path.dirname(daemon), env, detached: true, stdio: 'ignore', windowsHide: true,
+    });
+    return await new Promise(resolve => {
+      child.once('error', () => resolve(false));
+      child.once('spawn', () => { child.unref(); resolve(true); });
+    });
+  } catch { return false; }
 }
 
 const appReasonLabel = {
@@ -219,13 +234,15 @@ const cardResource = {
   _meta: { ui: { prefersBorder: true } },
 };
 
+const constraintsSchema = { type: 'array', items: { type: 'string' }, description: '硬约束/禁做项，空数组清除' };
 const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
-    description: '保存或取回目标与后续所需信息',
+    description: '保存或取回目标、硬约束与后续所需',
     inputSchema: {
       type: 'object',
       properties: {
+        constraints: constraintsSchema,
         goal: {
           type: 'string',
           description: '总目标，空串清除',
@@ -247,6 +264,7 @@ const MODEL_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        constraints: constraintsSchema,
         keep: {
           type: 'string',
           description: '后续要用的关键信息，省略用已存',
@@ -421,17 +439,42 @@ export function createMcpRuntime(core, {
     }
   }
 
-  async function requestAppCompact(conversationId, args) {
+  async function requestAppCompact(conversationId, args, automatic, existingOnly = false) {
     if (!conversationId) return appReply(false, { reason: 'native_id_missing' });
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
     const directory = core.appCompactDirectory(env);
-    const issue = () => withAppCompactLock(directory, `issue-${conversationId}`, () => {
+    const autoAccess = automatic && appCompactAccess(core, env, pluginRoot);
+    const autoHost = automatic && readAppCompactHost(directory);
+    if (automatic) {
+      let credentials = Boolean(env.ANTIGRAVITY_CSRF_TOKEN?.trim());
+      try { core.parseLoopbackLsAddress(env.ANTIGRAVITY_LS_ADDRESS); } catch { credentials = false; }
+      if (!credentials || autoAccess.reason || !autoHost?.generation ||
+          core.appCompactOwnerIsCurrent(autoHost, Date.parse(autoHost.observedAt)) !== true) return false;
+    }
+    const issue = () => core.withSessionRoute(conversationId, env, 'antigravity', () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
-      const keep = compactKeep(args, state);
-      if (!keep) return {};
+      const active = core.readAppCompactJob({ conversationId, env });
+      const keep = compactKeep(args, state) ?? (automatic ? state.keep ?? '' : undefined);
       const changed = applyUpdates(state, args);
       const transcript = core.readAppCompactTranscript({ conversationId, env });
+      if (automatic && (state.paused || transcript.lastExplicitInput?.stepIndex !== automatic.transcript.lastExplicitInput?.stepIndex ||
+        !core.contextWatermark(transcript.latestContextTokens, 'antigravity', undefined, env).hard)) return {};
+      if ((!active || active.finishedAtMs !== undefined) &&
+          (core.reusableCompactTicket(state, transcript, env) || core.hasDispatchedCompact(state, transcript, env))) return {};
+      if (active && active.finishedAtMs === undefined &&
+          !core.appCompactLifecycleReason(active, appNow(), {})) {
+        if (automatic && (active.automaticTurn && active.automaticTurn !== automatic.turn ||
+          state.pendingCompact?.appInputStepIndex !== transcript.lastExplicitInput?.stepIndex)) return {};
+        if (typeof args.keep === 'string' && keep !== undefined) {
+          state.keep = keep;
+          state.keepUpdatedAt = new Date(appNow()).toISOString();
+        }
+        if (changed || typeof args.keep === 'string' && keep !== undefined) saveSessionState(conversationId, state, env, 'antigravity');
+        const job = core.readAppCompactJob({ conversationId, env });
+        return { job, keepChars: [...(job.state.keep ?? '')].length };
+      }
+      if (existingOnly || keep === undefined) return {};
       state.autoGoal ||= transcript.firstUserRequest || undefined;
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
       const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
@@ -447,6 +490,7 @@ export function createMcpRuntime(core, {
       let saved = false;
       const job = core.issueAppCompactJob({
         conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
+        allowEmptyKeep: Boolean(automatic), automaticTurn: automatic?.turn,
         beforeIssue: () => {
           saveSessionState(conversationId, state, env, 'antigravity', nowMs);
           saved = true;
@@ -456,18 +500,41 @@ export function createMcpRuntime(core, {
         const latest = loadSessionState(conversationId, env, 'antigravity');
         if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
       }
-      return { job, keepChars: [...keep].length };
+      return { job, keepChars: [...(job.state.keep ?? '')].length };
     });
     let job;
     let keepChars;
     try {
       ({ job, keepChars } = issue());
-      if (job?.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
+      if (!automatic && job?.issueBlockedReason && await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
         ({ job, keepChars } = issue());
       }
     } catch (err) {
+      if (automatic) return false;
       if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
       return appReply(false, { conversationId, reason: 'request_not_saved' });
+    }
+    if (automatic) {
+      if (!job || job.issueBlockedReason) return false;
+      const key = { conversationId, ticket: job.ticket, env };
+      const deadline = Date.now() + 1500;
+      for (;;) {
+        const host = readAppCompactHost(directory);
+        const dead = host?.instanceId !== autoHost.instanceId || host.generation !== autoHost.generation ||
+          !appCompactPidIsAlive(autoHost.pid);
+        const stopped = dead || Date.now() >= deadline;
+        const current = core.readAppCompactJob(key);
+        if (!current || current.finishedAtMs !== undefined) return current?.phase === 'completed';
+        if (stopped || current.acceptedAtMs !== undefined || current.receiptConfirmedAtMs !== undefined) {
+          const receipt = core.settleAppCompactReceipt({ ...key, verifyOwner: true, deny: dead,
+            acceptUntilMs: deadline, ownerInstanceId: autoHost.instanceId,
+            reason: stopped ? 'executor_not_ready' : undefined });
+          if (dead) return false;
+          if (receipt.status === 'ok' && receipt.job.receiptConfirmedAtMs !== undefined) return true;
+          if (stopped || receipt.status === 'finished') return false;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(40, deadline - Date.now()))));
+      }
     }
     if (!job) return appReply(false, { conversationId, reason: 'keep_missing' });
     const detail = { conversationId, keepChars };
@@ -586,35 +653,6 @@ export function createMcpRuntime(core, {
     return { contents: [{ ...cardResource, uri, text: read.text }] };
   }
 
-  async function spawnDetachedCliAutoCompact({ host, convId, ticket }) {
-    if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1') return false;
-    try {
-      const daemonScript = path.resolve(import.meta.dirname, '..', 'bin', 'cli-auto-compact.mjs');
-      const targetCwd = cwd;
-      const child = spawn(
-        process.execPath,
-        [daemonScript, '--host', host, '--id', convId, '--ticket', ticket, '--cwd', targetCwd],
-        {
-          // Keep the daemon's cwd outside the project so Windows can release the worktree.
-          cwd: path.dirname(daemonScript),
-          env,
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-        }
-      );
-      return await new Promise(resolve => {
-        child.once('error', () => resolve(false));
-        child.once('spawn', () => {
-          child.unref();
-          resolve(true);
-        });
-      });
-    } catch {
-      return false;
-    }
-  }
-
   function validateAndResolveBoardPath(rawBoard) {
     const b = rawBoard.trim();
     if (!path.isAbsolute(b)) {
@@ -647,6 +685,7 @@ export function createMcpRuntime(core, {
     * Validate all incoming updates first so invalid fields never partially mutate or corrupt persisted state.
     */
   function applyUpdates(state, args) {
+    const constraints = args.constraints === undefined ? undefined : core.normalizeConstraints(args.constraints);
     let nextRole;
     let nextBoard;
     let nextGoal;
@@ -668,6 +707,10 @@ export function createMcpRuntime(core, {
     }
 
     let changed = false;
+    if (constraints !== undefined && !isDeepStrictEqual(state.constraints, constraints)) {
+      state.constraints = constraints;
+      changed = true;
+    }
     if (nextRole !== undefined && state.role !== nextRole) {
       state.role = nextRole;
       changed = true;
@@ -726,7 +769,7 @@ export function createMcpRuntime(core, {
     if (name === 'compact_switch_consume_ticket') {
       const { host, convId } = resolveSessionContext(msg, args.conversationId);
       if (!convId) throw new Error('Claude Code did not provide a session ID.');
-      const result = consumePendingCompactTicket({
+      const { snapshot: _snapshot, ...result } = consumePendingCompactTicket({
         host,
         conversationId: convId,
         ticket: typeof args.ticket === 'string' ? args.ticket : '',
@@ -756,77 +799,103 @@ export function createMcpRuntime(core, {
       if (name === 'compact_switch_compact') return { content: [{ type: 'text', text: unavailable }] };
       throw new Error('Claude Code did not provide a session ID.');
     }
-    const state = loadSessionState(convId, env, host);
-    if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
-    state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
-    const changed = applyUpdates(state, args);
-
     if (name === 'compact_switch_status') {
-      const writesKeep = typeof args.keep === 'string';
-      if (writesKeep) {
-        state.keep = args.keep;
-        state.keepUpdatedAt = new Date().toISOString();
-      }
-      if (changed || writesKeep) saveSessionState(convId, state, env, host);
-      const writesState = typeof args.goal === 'string' || writesKeep || typeof args.role === 'string' ||
+      const writesState = typeof args.goal === 'string' || typeof args.keep === 'string' || args.constraints !== undefined || typeof args.role === 'string' ||
         typeof args.board === 'string' || typeof args.paused === 'boolean';
+      const readOrUpdate = () => {
+          const state = loadSessionState(convId, env, host);
+          const changed = applyUpdates(state, args);
+          const writesKeep = typeof args.keep === 'string';
+          if (writesKeep) {
+            state.keep = args.keep;
+            state.keepUpdatedAt = new Date().toISOString();
+          }
+          if (changed || writesKeep) saveSessionState(convId, state, env, host);
+          const reminder = host === 'codex' && args.restore === true ? core.claimCodexRecovery(convId, env, transcript) : '';
+          return { state, reminder };
+      };
+      const { state, reminder } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
       const resident = buildResidentPayload(state, env, {
         restore: args.restore === true,
         transcript,
       });
-      const warning = highContextWarning(resident.currentContextTokens, host);
+      if (args.constraints !== undefined && Object.keys(args).length === 1) return { content: [{ type: 'text', text: saved }] };
+      const warning = highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens, env);
       const reply = text => ({ content: [{ type: 'text', text: [warning, text].filter(Boolean).join('\n\n') }] });
       if (writesState && args.restore !== true && args.diagnose !== true) {
         return reply(saved);
       }
-      if (args.restore === true) return reply(resident.text);
+      if (args.restore === true) return reply([resident.text, reminder].filter(Boolean).join('\n\n'));
       if (args.diagnose !== true) return reply(resident.text || unsaved);
       const status = formatStatusReport(host, convId, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');
       return reply(status);
     }
 
-    const keep = compactKeep(args, state);
-    if (!keep) return { content: [{ type: 'text', text: unavailable }] };
     const handoverCleanup =
       mode === 'handover'
         ? normalizeHandoverCleanupOptions({ cleanupOld: args.cleanupOld, maxArchived: args.maxArchived })
         : undefined;
-    const now = new Date().toISOString();
-    state.keep = keep;
-    state.keepUpdatedAt = now;
-    if (handoverCleanup) {
-      state.pendingHandoverOptions = handoverCleanup;
-    }
-
-    const keepChars = [...keep].length;
     const desktop = app && host === 'antigravity' && hasRealSessionId;
     const hasLs = host === 'antigravity' && hasRealSessionId && !singleTurnCli &&
       Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim());
     const slashCommand = buildCompactSlashCommand({ host, continuePrompt: args.continuePrompt });
-    let pending;
-
-    if (mode === 'compact') {
-      state.pendingContinuePrompt = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
-      if (host === 'antigravity') {
-        state.lastRecoveryModelStepIndex = null;
-      }
-      pending = armPendingCompactTicket({
-        host, state, transcript, continuePrompt: args.continuePrompt, env,
-        cardAction: app && hasRealSessionId ? 'auto_slash_compact' : undefined,
-      });
-    } else if (mode === 'handover' && desktop && !hasLs) {
-      pending = armPendingCompactTicket({ host, state, transcript, cardAction: 'auto_handover_new', env });
-    } else {
-      if (mode === 'inject_now') state.armImmediateInject = true;
-      if (state.pendingCompact && !state.pendingCompact.consumedAt) state.pendingCompact.consumedAt = now;
-    }
-
+    let prepared;
     try {
-      saveSessionState(convId, state, env, host);
-    } catch {
+      if (managed) loadSessionState(convId, env, host);
+      prepared = core.updateSessionTransaction(convId, env, host, state => {
+        const activeApp = host === 'antigravity' && core.isAppConversationId(convId) && core.readAppCompactJob({ conversationId: convId, env });
+        if (mode === 'compact' && activeApp && activeApp.finishedAtMs === undefined) return { routeApp: true };
+        if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
+        state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
+        applyUpdates(state, args);
+        const reusable = mode === 'compact' && !managed && core.reusableCompactTicket(state, transcript, env);
+        const keep = compactKeep(args, state);
+        if (!reusable && (!keep || (mode === 'compact' && !managed && core.hasDispatchedCompact(state, transcript, env)))) return;
+        const now = new Date().toISOString();
+        if (!reusable || typeof args.keep === 'string' && keep !== undefined) {
+          state.keep = keep;
+          state.keepUpdatedAt = now;
+        }
+        if (reusable) {
+          if (!reusable.consumedAt) core.refreshCompactTicketSnapshot(reusable, state);
+          return { state, pending: reusable, reused: true };
+        }
+        if (handoverCleanup) {
+          state.pendingHandoverOptions = handoverCleanup;
+        }
+
+        let pending;
+
+        if (mode === 'compact') {
+          state.pendingContinuePrompt = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
+          if (host === 'antigravity') {
+            state.lastRecoveryModelStepIndex = null;
+          }
+          pending = armPendingCompactTicket({
+            host, state, transcript, continuePrompt: args.continuePrompt, env,
+            cardAction: app && hasRealSessionId ? 'auto_slash_compact' : undefined,
+          });
+          if (!managed && !app && hasRealSessionId && !singleTurnCli) {
+            pending.workerState = env.COMPACT_SWITCH_DISABLE_CLI_DAEMON === '1' ? 'disabled' : 'starting';
+          }
+        } else if (mode === 'handover' && desktop && !hasLs) {
+          pending = armPendingCompactTicket({ host, state, transcript, cardAction: 'auto_handover_new', env });
+        } else {
+          if (mode === 'inject_now') state.armImmediateInject = true;
+          if (state.pendingCompact && !state.pendingCompact.consumedAt) state.pendingCompact.consumedAt = now;
+        }
+
+        return { state, pending };
+      });
+    } catch (err) {
+      if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
       return { content: [{ type: 'text', text: unavailable }] };
     }
+    if (!prepared) return { content: [{ type: 'text', text: unavailable }] };
+    if (prepared.routeApp) return requestAppCompact(convId, args, undefined, true);
+    const { state, pending, reused } = prepared;
+    const keepChars = [...(pending?.snapshot?.keep ?? state.keep ?? '')].length;
     const resident = buildResidentPayload(state, env, { transcript });
     const result = {
       mode,
@@ -888,7 +957,10 @@ export function createMcpRuntime(core, {
       }
       if (singleTurnCli || !hasRealSessionId) return reply(unavailable);
       if (app) return reply(queued);
-      result.cliDaemonSpawned = await spawnDetachedCliAutoCompact({ host, convId, ticket: pending.ticket });
+      if (reused) return reply(await core.awaitCompactWorker(convId, pending, env, host) ? queued : unavailable);
+      result.cliDaemonSpawned = await spawnDetachedCliAutoCompact({ host, convId, ticket: pending.ticket, cwd, env });
+      if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1') core.settleCompactWorker(convId, pending.ticket,
+        result.cliDaemonSpawned, env, host);
       return reply(result.cliDaemonSpawned ? queued : unavailable);
     }
 
@@ -922,5 +994,6 @@ export function createMcpRuntime(core, {
   }
 
   // An already running stdio transport may still read tools directly on reload.
-  return { version: PLUGIN_VERSION, cardUri: COMPACT_CARD_URI, tools, listTools, handleToolCall, listResources, readResource };
+  return { version: PLUGIN_VERSION, cardUri: COMPACT_CARD_URI, tools, listTools, handleToolCall, listResources, readResource,
+    requestAutomaticAppCompact: candidate => requestAppCompact(candidate.conversationId, {}, candidate) };
 }
