@@ -409,6 +409,18 @@ function chooseCanvas(canvases: Canvas[], boardText: string): Canvas | undefined
   const board = boardText.trimStart().replaceAll('\\', '/')
   const heading = board.split(/\r?\n/, 1)[0] ?? ''
   const phase = /(?:^|[^\p{L}\p{N}_])(grill|plan|doing|end)(?=阶段|关|[^\p{L}\p{N}_-]|$)/iu.exec(heading)
+  let references = board
+  if (phase) {
+    const end = phase.index + phase[0].length
+    const start = end - phase[1]!.length
+    const before = heading.slice(0, start)
+    const after = heading.slice(end)
+    const statusWord = /^\s*(?:#{1,6}\s*)?$|[-·]\s*$|(?:阶段|关口|stage|phase)\s*[:：=]?\s*$/iu.test(before) ||
+      /^\s*(?:阶段|关口|关|stage\b|phase\b)/iu.test(after)
+    if (statusWord && !/["'\x60“‘「『《〈【[(（]/u.test(before.slice(-1))) {
+      references = board.slice(0, start) + ' ' + board.slice(end)
+    }
+  }
   const basename = (canvas: Canvas) => canvas.shortPath.split('/').at(-1)!.slice(0, -5)
   const titleCounts = new Map<string, number>()
   for (const { title } of canvases) titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1)
@@ -426,7 +438,7 @@ function chooseCanvas(canvases: Canvas[], boardText: string): Canvas | undefined
   }
 
   const named = (name: string) => mentions(name + '.json') ||
-    mentions(name, name.toLowerCase() === phase?.[1]?.toLowerCase() ? board.slice(heading.length) : board)
+    mentions(name, name.toLowerCase() === phase?.[1]?.toLowerCase() ? references : board)
   let choices = preferred(canvases, canvas => {
     const stem = canvas.shortPath.slice(0, -5)
     const catalogPath = '.map/maps/' + stem
@@ -469,7 +481,7 @@ function safeMapText(value: unknown): string {
       /(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’`<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’`<>()\[\]，。；、]+/giu,
       (_match, url: string | undefined) => url && /^https?:\/\//i.test(url) ? url : '[路径已省略]',
     )
-    .replace(/\b(?:[a-f0-9]{16,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi, '[编号已省略]')
+    .replace(/(?<![a-f0-9])(?:[a-f0-9]{16,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?![a-f0-9])/gi, '[编号已省略]')
     .replace(/[\s\u0000-\u001f\u007f]+/gu, ' ').trim()
 }
 

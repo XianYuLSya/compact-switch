@@ -1179,12 +1179,17 @@ test('SDK 首行关口用于选择阶段图，未知色值保留目标与任务'
   expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain('Ship')
   world.files[board] = '# doing.json'
   expect(await status($, { restore: true })).toContain('项目活图（doing.json｜')
+  for (const heading of ['# Release-doing阶段 当前活图「doing」', '# 当前活图《doing》']) {
+    world.files[board] = heading
+    expect(await status($, { restore: true })).toContain('项目活图（doing.json｜')
+  }
 })
 
 test('SDK 活图输出仅保留画布摘要，清除绝对路径和内部哈希', async ($, on) => {
   const signature = '8416065a9505017bf8105547'
-  const map = `/tmp/repo/.map/maps/session-${signature}.json`
-  const source = canvas(`示例图 文件:/opt/example/private.txt session-${signature} vscode://file/R:/example/review.md`, [{
+  const logicalName = `session-${signature}_review`
+  const map = `/tmp/repo/.map/maps/${logicalName}/${logicalName}.json`
+  const source = canvas(`示例图 文件:/opt/example/private.txt ${logicalName} vscode://file/R:/example/review.md`, [{
     id: 'task', title: '交付样例', summary: 'C:\\Example\\secret.md 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
   }], '计划见 `D:\\Example Folder\\private.md`、\\\\ExampleShare\\folder\\secret.md 和 https://example.org/guide')
   const { world } = setup(on, { [map]: source })

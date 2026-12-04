@@ -3374,7 +3374,7 @@ function mapText(value) {
     .replace(/(["'\x60])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '〔路径〕')
     .replace(/(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’\x60<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’\x60<>()\[\]，。；、]+/giu,
       (_match, url) => url && /^https?:\/\//i.test(url) ? url : '〔路径〕')
-    .replace(/\b(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/gi, '〔标识〕')
+    .replace(/(?<![0-9a-f])(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-f])/gi, '〔标识〕')
     .replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim() : '';
 }
 
@@ -3425,11 +3425,24 @@ function projectMapOutline({ canvas, nodes, name }) {
 
 function selectProjectMap(maps, board) {
   if (!maps.length) return;
-  board = board.replaceAll('\\', '/');
+  board = board.trimStart().replaceAll('\\', '/');
   const byRecency = (a, b) => b.mtimeMs - a.mtimeMs ||
     (a.shortPath < b.shortPath ? -1 : a.shortPath > b.shortPath ? 1 : 0);
-  const first = board.trimStart().split(/\r?\n/, 1)[0];
-  const gate = /(?:^|[^a-z0-9_])(grill|plan|doing|end)(?![a-z0-9_])/iu.exec(first)?.[1]?.toLowerCase();
+  const first = board.split(/\r?\n/, 1)[0];
+  const phase = /(?:^|[^a-z0-9_])(grill|plan|doing|end)(?![a-z0-9_])/iu.exec(first);
+  const gate = phase?.[1].toLowerCase();
+  let references = board;
+  if (phase) {
+    const end = phase.index + phase[0].length;
+    const start = end - phase[1].length;
+    const before = first.slice(0, start);
+    const after = first.slice(end);
+    const statusWord = /^\s*(?:#{1,6}\s*)?$|[-·]\s*$|(?:阶段|关口|stage|phase)\s*[:：=]?\s*$/iu.test(before) ||
+      /^\s*(?:阶段|关口|关|stage\b|phase\b)/iu.test(after);
+    if (statusWord && !/["'\x60“‘「『《〈【[(（]/u.test(before.slice(-1))) {
+      references = board.slice(0, start) + ' ' + board.slice(end);
+    }
+  }
   const names = new Map();
   for (const map of maps) {
     for (const name of new Set([map.name, mapText(map.canvas.title)].filter(Boolean))) {
@@ -3451,7 +3464,7 @@ function selectProjectMap(maps, board) {
     const stem = map.shortPath.slice(0, -5);
     if (pointer(map.shortPath) || map.folder && pointer(stem)) return 5;
     if ([map.name, mapText(map.canvas.title)].some(name => names.get(name) === 1 &&
-        (pointer(name + '.json') || pointer(name, name === gate ? board.trimStart().slice(first.length) : board)))) return 4;
+        (pointer(name + '.json') || pointer(name, name.toLowerCase() === gate ? references : board)))) return 4;
     if (!gate) return 0;
     const exact = map.name === gate || map.name.startsWith(gate + '·');
     const inStage = map.folder && first.includes(map.folder);

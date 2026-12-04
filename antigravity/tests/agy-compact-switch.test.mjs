@@ -195,6 +195,32 @@ test('a flat board selects its own non-overview map and publishes only semantic 
   assert.match(excerpt, /项目活图（Release  notes\.json｜版本 [a-f0-9]{8}｜节选）[\s\S]*Approved/);
 });
 
+test('a stage heading preserves an explicit reference on the same line and keeps session keys private', t => {
+  const root = testDirectory(t, 'cs-map-reference-');
+  const maps = path.join(root, '.map', 'maps');
+  const board = path.join(root, 'status.md');
+  const hash = createHash('sha256').update('sample session').digest('hex').slice(0, 24);
+  const privateName = 'session-' + hash + '_review';
+  fs.mkdirSync(path.join(maps, 'doing'), { recursive: true });
+  fs.mkdirSync(path.join(maps, privateName));
+  fs.writeFileSync(path.join(maps, 'doing', 'doing·delivery.json'), '{"summary":"Current stage"}');
+  fs.writeFileSync(path.join(maps, 'doing.json'), JSON.stringify({ summary: 'Explicit map ' + privateName }));
+  fs.writeFileSync(path.join(maps, privateName, privateName + '.json'), '{"summary":"Private map"}');
+  const recover = heading => {
+    fs.writeFileSync(board, heading);
+    return core.buildWorkspaceRecovery({ board }, { HOME: root }, { workspaceRoot: root }).blocks.join('\n');
+  };
+  assert.match(recover('# doing'), /项目活图（doing\/doing·delivery\.json｜/);
+  for (const heading of ['# Release-doing阶段 当前活图「doing」', '# 当前活图《doing》', '# doing.json']) {
+    const text = recover(heading);
+    assert.match(text, /项目活图（doing\.json｜[\s\S]+Explicit map/);
+    assert.equal(text.includes(hash), false);
+  }
+  fs.unlinkSync(path.join(maps, 'doing.json'));
+  fs.unlinkSync(path.join(maps, 'doing', 'doing·delivery.json'));
+  assert.equal(recover('Status').includes(hash), false);
+});
+
 test('project map bounds scanning, folds verified work, and rejects a linked catalog ancestor', t => {
   const workspaceRoot = testDirectory(t, 'cs-map-limit-');
   const maps = path.join(workspaceRoot, '.map', 'maps');
