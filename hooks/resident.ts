@@ -297,7 +297,7 @@ const MAP_CHARS = 1200
 const MAP_LINES = 24
 
 type MapNode = {
-  id: string
+  id?: unknown
   kind?: unknown
   title?: unknown
   summary?: unknown
@@ -309,15 +309,16 @@ type MapNode = {
 type Canvas = {
   shortPath: string
   bytes: Uint8Array
+  mtimeMs: number | undefined
   title: string
   summary?: unknown
   nodes: MapNode[]
 }
 
-const boardStage = (text: string) => {
-  const firstLine = text.trimStart().split(/\r?\n/, 1)[0] ?? ''
-  return /(?:^|[^\p{L}\p{N}_])(grill|plan|doing|end)(?=阶段|关|[^\p{L}\p{N}_-]|$)/iu.exec(firstLine)?.[1]?.toLowerCase()
-}
+const hasMapText = (value: unknown): value is string =>
+  typeof value === 'string' && /[^\s\u0000-\u001f\u007f]/u.test(value)
+
+const compareNames = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0
 
 async function mapRoot(
   $: EngineInterface, workspaceRoot: string | undefined, boardPath: string | undefined,
@@ -369,8 +370,8 @@ async function scanCanvases($: EngineInterface, root: string): Promise<Canvas[]>
 
   async function scan(dir: string, prefix = '') {
     const entries = await $.fs.list(dir).catch(() => [])
-    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-    for (const { name, kind, size, isLink } of entries) {
+    entries.sort((a, b) => compareNames(a.name, b.name))
+    for (const { name, kind, size, isLink, mtimeMs } of entries) {
       if (scanned === MAP_FILES) break
       if (isLink !== false || !catalogName(name)) continue
       const path = joinPath(dir, name)
@@ -382,13 +383,15 @@ async function scanCanvases($: EngineInterface, root: string): Promise<Canvas[]>
         const bytes = await readBytes($, path, MAP_BYTES)
         if ('error' in bytes) continue
         try {
-          const data = JSON.parse(new TextDecoder('utf-8').decode(bytes)) as Partial<Canvas> &
-            { schemaVersion?: unknown; edges?: unknown }
-          if (data?.schemaVersion === '3.0' && typeof data.title === 'string' && data.title.trim() &&
-              Array.isArray(data.edges) && Array.isArray(data.nodes) && data.nodes.length > 0 &&
-              data.nodes.every(node => typeof node?.id === 'string' && node.id !== '')) {
-            canvases.push({ shortPath: prefix + name, bytes, title: data.title, summary: data.summary, nodes: data.nodes })
-          }
+          const data = JSON.parse(new TextDecoder('utf-8').decode(bytes)) as {
+            schemaVersion?: unknown; edges?: unknown; nodes?: unknown; title?: unknown; summary?: unknown
+          } | null
+          if (data?.schemaVersion !== '3.0' || !Array.isArray(data.edges) || !Array.isArray(data.nodes)) continue
+          const nodes = data.nodes.filter((node: MapNode | null): node is MapNode =>
+            hasMapText(node?.title) || hasMapText(node?.summary) || hasMapText(node?.badge))
+          if (nodes.length === 0 && !hasMapText(data.summary)) continue
+          const title = hasMapText(data.title) ? data.title.trim() : ''
+          canvases.push({ shortPath: prefix + name, bytes, mtimeMs, title, summary: data.summary, nodes })
         } catch {
           // A malformed canvas cannot take precedence over a usable one.
         }
@@ -400,43 +403,57 @@ async function scanCanvases($: EngineInterface, root: string): Promise<Canvas[]>
 }
 
 function chooseCanvas(canvases: Canvas[], boardText: string): Canvas | undefined {
-  const body = boardText.trimStart().split(/\r?\n/).slice(1).join('\n').replaceAll('\\', '/')
-  const stage = boardStage(boardText)
+  const board = boardText.trimStart().replaceAll('\\', '/')
+  const heading = board.split(/\r?\n/, 1)[0] ?? ''
+  const phase = /(?:^|[^\p{L}\p{N}_])(grill|plan|doing|end)(?=阶段|关|[^\p{L}\p{N}_-]|$)/iu.exec(heading)
   const basename = (canvas: Canvas) => canvas.shortPath.split('/').at(-1)!.slice(0, -5)
+  const titleCounts = new Map<string, number>()
+  for (const { title } of canvases) titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1)
 
-  const mentions = (stem: string) => {
+  const mentions = (stem: string, text = board) => {
+    if (!stem || stem.length > text.length) return false
     const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     return new RegExp(`(?:^|[^\\p{L}\\p{N}_/·-])${escaped}(?:\\.json)?(?=$|[^\\p{L}\\p{N}_/·.-]|\\.(?=$|\\s))`, 'u')
-      .test(body)
+      .test(text)
   }
-  const uniqueBest = (score: (canvas: Canvas) => number) => {
-    const scores = canvases.map(score)
+  const preferred = (choices: Canvas[], score: (canvas: Canvas) => number) => {
+    const scores = choices.map(score)
     const best = Math.max(0, ...scores)
-    return best > 0 && scores.indexOf(best) === scores.lastIndexOf(best)
-      ? canvases[scores.indexOf(best)]
-      : undefined
+    return best > 0 ? choices.filter((_, index) => scores[index] === best) : choices
   }
 
-  const named = uniqueBest(canvas => {
+  let choices = preferred(canvases, canvas => {
     const stem = canvas.shortPath.slice(0, -5)
     const catalogPath = '.map/maps/' + stem
-    if (mentions(catalogPath) || mentions('./' + catalogPath)) return 3
-    if (stem.includes('/') && mentions(stem)) return 2
-    return mentions(basename(canvas)) ? 1 : 0
+    if (mentions(catalogPath) || mentions('./' + catalogPath)) return 4
+    if (stem.includes('/') && mentions(stem)) return 3
+    if (mentions(basename(canvas))) return 2
+    return titleCounts.get(canvas.title) === 1 && mentions(canvas.title) ? 1 : 0
   })
-  if (named) return named
-  if (stage) {
-    const matching = uniqueBest(canvas => {
+  if (phase?.[1] && choices.length > 1) {
+    const stage = phase[1].toLowerCase()
+    const qualifier = heading.slice(0, phase.index).replace(/\s+[-·:：/]\s*$/u, '').trimEnd().toLowerCase()
+    choices = preferred(choices, canvas => {
       const name = basename(canvas).toLowerCase()
-      const inStage = canvas.shortPath.toLowerCase().startsWith(stage + '/')
+      const [folder = ''] = canvas.shortPath.includes('/') ? canvas.shortPath.toLowerCase().split('/') : []
+      const containsStage = name.includes(stage)
       const hasPrefix = name === stage || (name.startsWith(stage) && /^[·\s_-]/u.test(name.slice(stage.length)))
-      return inStage && hasPrefix ? 3 : hasPrefix ? 2 : inStage ? 1 : 0
+      if (containsStage && qualifier.endsWith(folder) && mentions(folder, qualifier)) return hasPrefix ? 6 : 5
+      if (folder === stage && hasPrefix) return 4
+      if (hasPrefix) return 3
+      if (containsStage) return 2
+      return folder === stage ? 1 : 0
     })
-    if (matching) return matching
   }
-  if (canvases.length === 1) return canvases[0]
-  const active = canvases.filter(canvas => basename(canvas) !== '总览')
-  return active.length === 1 ? active[0] : undefined
+  const active = choices.filter(canvas => basename(canvas) !== '总览')
+  const candidates = active.length > 0 ? active : choices
+  if (candidates.length <= 1) return candidates[0]
+
+  const dated = candidates.flatMap(canvas => {
+    const { mtimeMs } = canvas
+    return typeof mtimeMs === 'number' && Number.isFinite(mtimeMs) && mtimeMs !== 0 ? [{ canvas, mtimeMs }] : []
+  })
+  return dated.sort((a, b) => b.mtimeMs - a.mtimeMs || compareNames(a.canvas.shortPath, b.canvas.shortPath))[0]?.canvas
 }
 
 function safeMapText(value: unknown): string {
@@ -472,16 +489,16 @@ function canvasOutline(canvas: Canvas) {
   const lines = [brief(canvas.title, 100), brief(canvas.summary, 180)].filter(Boolean)
   const groups = new Map(canvas.nodes.filter(node => node.kind === 'group')
     .map(node => [node.id, node.title]))
-  const items = canvas.nodes.filter(node => node.kind !== 'group').flatMap(node => {
+  const items = canvas.nodes.map(node => {
     const title = brief(node.title, 80)
     const summary = brief(node.summary, 120)
-    if (!title && !summary) return []
     const state = MAP_STATES.get(String(node.color)) ?? MAP_STATES.get('slate')!
     const group = typeof node.group === 'string' ? brief(groups.get(node.group), 32) : ''
     const badge = brief(node.badge, 24)
     const label = group ? `${group}｜${state.label}` : state.label
     const content = [title, summary].filter(Boolean).join('：')
-    return [{ rank: state.rank, text: `- [${label}] ${content}${badge ? `（${badge}）` : ''}` }]
+    const badgeText = badge && content ? `（${badge}）` : badge
+    return { rank: state.rank, text: `- [${label}] ${content}${badgeText}` }
   }).sort((a, b) => a.rank - b.rank)
   const verifiedRank = MAP_STATES.get('emerald')!.rank
   let verified = items.filter(item => item.rank === verifiedRank).length

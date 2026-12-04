@@ -36,6 +36,7 @@ type World = {
   tools: { name: string; description: string; inputSchema: { properties: Record<string, { description: string; type: string }> } }[]
   files: Record<string, string>
   fileBytes: Record<string, Uint8Array>
+  fileMtimes: Record<string, number | undefined>
   readErrors: Record<string, string>
   links: Set<string>
   fsReads: string[]
@@ -88,6 +89,7 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     tools: [],
     files: { ...files },
     fileBytes: {},
+    fileMtimes: {},
     readErrors: {},
     links: new Set(),
     fsReads: [],
@@ -188,12 +190,13 @@ function setup(on: On, files: Record<string, string>, options: SetupOptions = {}
     }
     if (seen.size === 0) return { deny: `ENOENT: ${e.path}` }
     return {
-      value: [...seen.entries()].map(([name, info]) => ({
-        name,
-        ...info,
-        mtimeMs: 0,
-        isLink: world.links.has(`${dir}/${name}`),
-      })),
+      value: [...seen.entries()].map(([name, info]) => {
+        const path = `${dir}/${name}`
+        const mtimeMs = world.fileMtimes[path]
+        const entry = { name, ...info, mtimeMs: mtimeMs ?? 0, isLink: world.links.has(path) }
+        if (mtimeMs === undefined && Object.hasOwn(world.fileMtimes, path)) Reflect.deleteProperty(entry, 'mtimeMs')
+        return entry
+      }),
     }
   })
   // 代发的 /compact 排进队列；测试用 runQueued 让它跑，跑完才返回输出
@@ -324,8 +327,8 @@ async function versionOf(source: string | Uint8Array) {
 }
 
 type CanvasNode = {
-  id: string
-  title: string
+  id?: string
+  title?: string
   kind?: 'card' | 'group' | 'sticky'
   summary?: string
   color?: string
@@ -973,6 +976,115 @@ test('SDK 活图优先选看板点名，再取阶段匹配，最后只接受无�
   expect(await restore()).toContain('项目活图（doing/doing·发布.json｜')
   delete world.files[stageMap]
   expect(await restore()).toContain('项目活图（总览.json｜')
+})
+
+test('SDK 活图保留纯摘要，空节点和仅有标题的画布不参与选图', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const brief = `${root}/Brief.json`
+  const blank = `${root}/Blank.json`
+  const { world } = setup(on, {
+    [brief]: canvas('发布说明', [], '已确认安排在周五交付'),
+    [blank]: canvas('空白画布', [{ id: 'empty' }, { id: 'spaces', title: ' \t', summary: '\n' }]),
+  })
+  world.fileMtimes[brief] = 20
+  world.fileMtimes[blank] = 30
+  await start($)
+  const restore = () => status($, { restore: true })
+  const result = await restore()
+  expect(result).toContain('项目活图（Brief.json｜')
+  expect(mapOutline(result)).toBe('发布说明\n已确认安排在周五交付')
+  world.files[brief] = canvas('', [], '仅有这段摘要')
+  expect(mapOutline(await restore())).toBe('仅有这段摘要')
+  delete world.files[brief]
+  expect(await restore()).not.toContain('项目活图')
+})
+
+test('SDK 活图混杂空节点时保留有语义的节点和分组说明，截断分组时标为节选', async ($, on) => {
+  const map = '/tmp/repo/.map/maps/Release.json'
+  const nodes: CanvasNode[] = [
+    { id: 'empty' },
+    { id: 'launch', kind: 'group', title: '交付分组', summary: '需保留分组说明', color: 'violet' },
+    { group: 'launch', title: '提交发布材料', color: 'blue' },
+    { id: 'brief', summary: '现场验证已通过', color: 'emerald' },
+  ]
+  const { world } = setup(on, { [map]: canvas('发布说明', nodes) })
+  await start($)
+  const result = await status($, { restore: true })
+  expect(result).toContain('｜完整）')
+  expect(mapOutline(result)).toMatch(/交付分组[^\n]*需保留分组说明[^]*交付分组[^\n]*提交发布材料[^]*现场验证已通过/)
+  expect(mapOutline(result)).not.toMatch(/\b(?:empty|launch|brief)\b/)
+  world.files[map] = canvas('发布说明', nodes.map(node =>
+    node.kind === 'group' ? { ...node, summary: '分组备注'.repeat(140) } : node))
+  expect(await status($, { restore: true })).toContain('｜节选）')
+})
+
+test('SDK 活图读取首行点名的路径或唯一画布标题，同名标题不作为指针', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const board = '/tmp/repo/docs/STATUS.md'
+  const delivery = `${root}/Delivery.json`
+  const phase = `${root}/doing/doing·准备.json`
+  const { world } = setup(on, {
+    [board]: '# Release-doing阶段 活图 `Delivery.json`',
+    [delivery]: canvas('验收与上线安排'),
+    [phase]: canvas('预备工作'),
+  })
+  await start($)
+  const restore = () => status($, { board, restore: true })
+  expect(await restore()).toContain('项目活图（Delivery.json｜')
+  world.files[board] = '# Release-doing阶段 活图「验收与上线安排」'
+  expect(await restore()).toContain('项目活图（Delivery.json｜')
+  world.files[board] = '# 当前画布\n\n更新目标见「验收与上线安排」'
+  expect(await restore()).toContain('项目活图（Delivery.json｜')
+  world.files[phase] = canvas('验收与上线安排')
+  expect(await restore()).not.toContain('项目活图')
+})
+
+test('SDK 活图优先选首行指定的阶段目录，也匹配文件名内的阶段', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const board = '/tmp/repo/docs/STATUS.md'
+  const preferred = `${root}/Release/doing·施工.json`
+  const staleStage = `${root}/Old/doing·旧.json`
+  const tasks = `${root}/Release·doing任务.json`
+  const { world } = setup(on, {
+    [board]: '# Release-doing阶段',
+    [preferred]: canvas('本次施工'),
+    [staleStage]: canvas('之前的工作'),
+    [`${root}/Release/Notes.json`]: canvas('杂记'),
+  })
+  world.fileMtimes[preferred] = 20
+  world.fileMtimes[staleStage] = 40
+  await start($)
+  const restore = () => status($, { board, restore: true })
+  expect(await restore()).toContain('项目活图（Release/doing·施工.json｜')
+  delete world.files[preferred]
+  delete world.files[staleStage]
+  world.files[tasks] = canvas('施工任务')
+  expect(await restore()).toContain('项目活图（Release·doing任务.json｜')
+})
+
+test('SDK 活图无指针时按修改时间排序，时间相同按逻辑路径，未知时间跳过', async ($, on) => {
+  const root = '/tmp/repo/.map/maps'
+  const alpha = `${root}/Alpha.json`
+  const beta = `${root}/Beta.json`
+  const overview = `${root}/总览.json`
+  const { world } = setup(on, {
+    [beta]: canvas('候选乙'),
+    [alpha]: canvas('候选甲'),
+    [overview]: canvas('总览'),
+  })
+  await start($)
+  const restore = () => status($, { restore: true })
+  expect(await restore()).not.toContain('项目活图')
+  world.fileMtimes[alpha] = undefined
+  world.fileMtimes[beta] = undefined
+  expect(await restore()).not.toContain('项目活图')
+  world.fileMtimes[overview] = 100
+  world.fileMtimes[beta] = 30
+  expect(await restore()).toContain('项目活图（Beta.json｜')
+  world.fileMtimes[alpha] = 20
+  expect(await restore()).toContain('项目活图（Beta.json｜')
+  world.fileMtimes[alpha] = 30
+  expect(await restore()).toContain('项目活图（Alpha.json｜')
 })
 
 test('SDK 活图按目录元数据拦截各级链接，只读两层和不超过 256 KiB 的 JSON', async ($, on) => {
