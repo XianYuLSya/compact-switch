@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildResident } from '../../hooks/resident.ts';
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 import { runClaudeHook } from '../hooks/claude-hook.mjs';
@@ -536,16 +536,104 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
   });
 });
 
+test('Claude reentry keeps the Stop waiter when an earlier turn is interrupted', async t => {
+  const box = sandbox(t);
+  const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
+  const hook = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
+  const observe = path.join(box.base, 'observe-worker.mjs');
+  fs.writeFileSync(observe, `
+    import { appendFileSync } from 'node:fs';
+    import { basename } from 'node:path';
+    if (basename(process.argv[1] || '') === 'cli-auto-compact.mjs') {
+      appendFileSync(process.env.FIXTURE_WORKERS, process.argv[process.argv.indexOf('--ticket') + 1] + '\\n');
+    }
+  `);
+  for (const mode of ['duplicate Stop', 'explicit compact', 'current turn interruption']) await t.test(mode, async () => {
+    const c = session(box, randomUUID(), { delayedInput: true });
+    const env = { ...box.env, NODE_OPTIONS: `--import=${pathToFileURL(observe).href}`,
+      FIXTURE_WORKERS: path.join(box.base, `${c.id}-workers`),
+      COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_TEST_CALLS: path.join(box.base, `${c.id}-calls`),
+      COMPACT_SWITCH_CLI_MAX_POLLS: '200', COMPACT_SWITCH_CLI_POLL_MS: '15' };
+    const invoke = (event, fields) => JSON.parse(execFileSync(process.execPath, [hook], {
+      env, cwd: box.cwd, input: JSON.stringify({ hook_event_name: event, session_id: c.id, cwd: box.cwd,
+        transcript_path: c.args.transcriptPath, ...fields }), encoding: 'utf8', timeout: 5000, windowsHide: true,
+    }));
+    const timestamp = Date.now() - 4000;
+    const previousInput = randomUUID();
+    const previousAssistant = randomUUID();
+    const currentAssistant = randomUUID();
+    c.append({ type: 'user', uuid: previousInput, timestamp: new Date(timestamp).toISOString(),
+      message: { content: 'previous work' } });
+    c.append({ type: 'assistant', uuid: previousAssistant, parentUuid: previousInput,
+      timestamp: new Date(timestamp + 10).toISOString(),
+      message: { stop_reason: 'end_turn', usage: { input_tokens: 210000 } } });
+    const queued = invoke('UserPromptSubmit', { prompt: 'current work' });
+    assert.match(queued.hookSpecificOutput.additionalContext, /本轮结束自动压缩/);
+    const currentInput = randomUUID();
+    c.append({ type: 'user', uuid: currentInput, message: { content: 'current work' } });
+    c.append({ type: 'assistant', uuid: currentAssistant, parentUuid: currentInput,
+      message: { stop_reason: 'tool_use', usage: { input_tokens: 216000 } } });
+    invoke('Stop');
+    const original = c.load().pendingCompact;
+    assert.equal(original.workerState, 'launched');
+    const current = mode === 'current turn interruption';
+    c.append({ type: 'user', parentUuid: current ? currentAssistant : previousAssistant, isMeta: true,
+      ...(current ? {} : { timestamp: new Date(timestamp + 20).toISOString() }),
+      message: { content: '[Request interrupted by user]' } });
+    if (mode === 'duplicate Stop') invoke('Stop');
+    if (mode === 'explicit compact') {
+      const runtime = createMcpRuntime(core, { argv: ['--host', 'claude'], cwd: box.cwd,
+        env: { ...env, CLAUDE_CODE_SESSION_ID: c.id } });
+      const result = await runtime.handleToolCall('compact_switch_compact', { goal, keep, constraints: ['仍遵守原话'] });
+      assert.equal(result.content[0].text, '停止后自动压缩续跑');
+      assert.equal(result.structuredContent.cliDaemonSpawned, false);
+      assert.equal(c.load().pendingCompact.snapshot.keep, keep);
+    }
+    assert.equal(c.load().pendingCompact.ticket, original.ticket);
+    assert.equal(fs.existsSync(env.COMPACT_SWITCH_TEST_CALLS), false);
+    const tail = randomUUID();
+    c.append({ type: 'assistant', uuid: tail, parentUuid: currentInput, message: { stop_reason: 'end_turn' } });
+    c.append({ type: 'system', subtype: 'turn_duration', parentUuid: tail });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const pending = c.load().pendingCompact;
+      if (current ? pending.idleTrigger === 'invalidated' : pending.reportStatus === 'cli_claude_resume_continued') break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const finished = c.load().pendingCompact;
+    assert.equal(finished.ticket, original.ticket);
+    assert.equal(finished.idleTrigger, current ? 'invalidated' : 'claude_turn_done');
+    assert.deepEqual(fs.readFileSync(env.FIXTURE_WORKERS, 'utf8').trim().split('\n'), [original.ticket]);
+    if (current) {
+      assert.equal(fs.existsSync(env.COMPACT_SWITCH_TEST_CALLS), false);
+    } else {
+      assert.equal(finished.reportStatus, 'cli_claude_resume_continued');
+      const calls = fs.readFileSync(env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
+      assert.deepEqual(calls.map(call => call.stage), ['compact', 'resume']);
+      if (mode === 'explicit compact') assert.match(calls[1].injected, /仍遵守原话/);
+    }
+  });
+});
+
 test('Claude native compact timeout keeps the dispatched freeze without a boundary', async t => {
   const box = sandbox(t);
   const bin = path.join(box.base, 'stalled-compact.mjs');
   const launched = path.join(box.base, 'launched.txt');
   fs.writeFileSync(bin, `import fs from 'node:fs'; fs.writeFileSync(process.env.FIXTURE_LAUNCHED, process.env.COMPACT_SWITCH_CLAUDE_STAGE); setTimeout(() => {}, 30000);`);
   Object.assign(box.env, { COMPACT_SWITCH_CLAUDE_EXE: bin, FIXTURE_LAUNCHED: launched });
-  const a = session(box);
+  const a = session(box, randomUUID(), { delayedInput: true });
+  const previous = randomUUID();
+  const current = randomUUID();
+  const start = Date.now() - 5000;
+  a.hook('UserPromptSubmit', { prompt: 'previous work' });
+  a.append({ type: 'user', uuid: previous, timestamp: new Date(start).toISOString(),
+    message: { content: 'previous work' } });
+  a.hook('UserPromptSubmit', { prompt: 'source work' });
+  a.append({ type: 'user', uuid: current, timestamp: new Date(start + 3000).toISOString(),
+    message: { content: 'source work' } });
   const ticket = a.arm();
   const originalAssistant = randomUUID();
-  a.append({ type: 'assistant', uuid: originalAssistant, message: { stop_reason: 'end_turn' } });
+  a.append({ type: 'assistant', uuid: originalAssistant, parentUuid: current, message: { stop_reason: 'end_turn' } });
   a.append({ type: 'system', subtype: 'turn_duration' });
   a.hook('Stop');
   const result = await runCliAutoCompact({ ...a.args, id: a.id, ticket, timeoutMs: 1200 });
@@ -568,6 +656,18 @@ test('Claude native compact timeout keeps the dispatched freeze without a bounda
     assert.equal(a.load().pendingCompact.ticket, ticket);
     assert.equal(core.hasDispatchedCompact(a.load(), core.inspectHostTranscript(a.args), box.env), true);
   };
+  for (const mode of ['late parentless assistant', 'explicit earlier parent']) await t.test(mode, async () => {
+    const ancestor = randomUUID();
+    const before = core.inspectHostTranscript(a.args).lifecycleEvents.length;
+    const parentUuid = mode === 'explicit earlier parent' ? previous : undefined;
+    a.append({ type: 'assistant', uuid: ancestor, parentUuid,
+      timestamp: new Date(start + 100).toISOString(), message: { stop_reason: 'end_turn' } });
+    interrupted(ancestor, cancelledAt);
+    const events = core.inspectHostTranscript(a.args).lifecycleEvents.slice(before);
+    assert.deepEqual(events.map(event => event.sourceInputId), parentUuid ? [previous] : []);
+    await runtime.handleToolCall('compact_switch_compact', { keep: 'next attempt' });
+    assertFenced();
+  });
   a.hook('UserPromptSubmit', { prompt: 'a different native turn' });
   interrupted(undefined, cancelledAt);
   assertFenced();

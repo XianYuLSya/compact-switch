@@ -2891,7 +2891,8 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
     const owner = row.parentUuid ? inputByRowId.get(row.parentUuid) : view.lastClaudeInput;
     const belongsToInput = Boolean(owner && owner === view.lastClaudeInput &&
       (!owner.at || !view.lastStepCreatedAtMs || view.lastStepCreatedAtMs >= owner.at));
-    if (owner && row.uuid) inputByRowId.set(row.uuid, owner);
+    // Only a timestamp consistent with the originating input can extend a cancellation's parent chain.
+    if (row.uuid && owner?.at && view.lastStepCreatedAtMs >= owner.at) inputByRowId.set(row.uuid, owner);
     if (row.type === 'assistant') {
       if (view.lastClaudeInput && !belongsToInput) continue;
       if (belongsToInput) {
@@ -3650,13 +3651,22 @@ function invalidatesArmedTurn(event, pending, transcript) {
     Boolean(pending.armedTurnId && event.turnId && event.turnId !== pending.armedTurnId));
 }
 
+function claudeTicketCancelled(pending, transcript, input) {
+  const cancelled = transcript.lastCancelledStepIndex;
+  return input && cancelled > input.stepIndex && (pending.automatic || cancelled > (pending.armedAtStepIndex ?? -1));
+}
+
 export function reusableCompactTicket(state, transcript, env, nowMs = Date.now()) {
   const pending = state.pendingCompact;
   if (!pending?.ticket || (pending.reportStatus && !pending.consumedAt) || state.paused) return;
   if (transcript.hasCompletedCompaction && transcript.lastCompactStepIndex > (pending.armedAtCompactStepIndex ?? -1) ||
-      (pending.armedTurnId && transcript.activeTurnId && transcript.activeTurnId !== pending.armedTurnId) ||
-      transcript.lifecycleEvents?.some(event => event.stepIndex > pending.armedAtStepIndex &&
-        invalidatesArmedTurn(event, pending, transcript))) return;
+      (pending.armedTurnId && transcript.activeTurnId && transcript.activeTurnId !== pending.armedTurnId)) return;
+  if (pending.host === 'claude') {
+    // Dispatched tickets use their own source snapshot and time window.
+    const input = !pending.consumedAt && bindClaudeTurnInput(transcript.claudeTurn, transcript);
+    if (claudeTicketCancelled(pending, transcript, input)) return;
+  } else if (transcript.lifecycleEvents?.some(event => event.stepIndex > pending.armedAtStepIndex &&
+      invalidatesArmedTurn(event, pending, transcript))) return;
   const active = pending.consumedAt ? hasDispatchedCompact(state, transcript, env, nowMs) :
     nowMs < ticketExpiry(pending, env) && !(pending.workerState === 'disabled' && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1');
   return active ? pending : undefined;
@@ -3812,7 +3822,7 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
   const turn = transcript.claudeTurn;
   const input = claude && bindClaudeTurnInput(turn, transcript);
   const afterInput = pending.automatic ? input?.stepIndex ?? -1 : Math.max(armedStep, input?.stepIndex ?? -1);
-  if (claude && transcript.lastCancelledStepIndex > afterInput) return invalidate('invalidated');
+  if (claude && claudeTicketCancelled(pending, transcript, input)) return invalidate('invalidated');
   const observedStop = turn?.stopObservation;
   const lateStop = input && observedStop?.stepIndex === input.stepIndex && observedStop.id === input.id &&
     transcript.lastAssistant?.stepIndex > observedStop.observedThrough &&

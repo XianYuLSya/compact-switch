@@ -83,9 +83,9 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
         if (!stopped) turn.ended = true;
         delete turn.stopObservation;
       }
-      const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id }, env);
-      if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused ||
-        (!pending && !hard)) return {};
+      if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused || turn.workerClaimed) return {};
+      const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id, claudeTurn: turn }, env);
+      if (!pending && !hard) return {};
       if (pending && (pending.consumedAt || pending.workerState !== 'deferred')) return {};
       if (!pending && (!(transcript.lastTokenStepIndex > input.stepIndex) ||
         hasDispatchedCompact(state, transcript, env))) return {};
@@ -93,7 +93,6 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       const claimed = pending ?? armPendingCompactTicket({ host: 'claude', state, transcript: {
         ...transcript, activeTurnId: turn.id, claudeTurn: turn,
       }, env, automatic: true, automaticTurn: turn.id });
-      if (turn.workerClaimed) return {};
       turn.workerClaimed = true;
       claimed.workerState = 'starting';
       worker = claimed.ticket;
