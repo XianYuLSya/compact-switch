@@ -531,7 +531,8 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
   assert.equal(calls.length, 2);
   assert.doesNotMatch(calls[0].argv.at(-1), /restore: true/);
   assert.match(calls[1].injected, /【用户硬约束与禁做项】\n 约束 🧪 /);
-  assert.match(calls[1].injected, /【换窗提醒】本会话已累计压缩 3 次/);
+  assert.doesNotMatch(calls[1].injected, /换窗提醒|另开新会话/);
+  assert.equal(a.load().confirmedCompactionCount, 3);
   assert.equal(calls[1].repeated, undefined);
   invoke('Stop');
   invoke('SessionEnd', { reason: 'other' });
@@ -729,7 +730,7 @@ test('Claude native compact timeout keeps the dispatched freeze without a bounda
   assert.equal(a.load().pendingCompact.snapshot.keep, 'next attempt');
 });
 
-test('Claude counts native boundaries once and shows reminders only on recovery', t => {
+test('Claude counts native boundaries once without emitting new-session reminders', t => {
   const box = sandbox(t);
   const a = session(box);
   const state = a.load();
@@ -741,14 +742,14 @@ test('Claude counts native boundaries once and shows reminders only on recovery'
     a.append({ type: 'system', subtype: 'compact_boundary', uuid });
     const result = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput.additionalContext;
     assert.match(result, /【用户硬约束与禁做项】\n约束保持原样/);
-    assert.equal(result.includes(`【换窗提醒】本会话已累计压缩 ${count} 次`), count >= 3);
+    assert.doesNotMatch(result, /换窗提醒|另开新会话/);
     a.append({ type: 'system', subtype: 'compact_boundary', uuid });
     assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'next' }), {});
     assert.equal(a.load().confirmedCompactionCount, count);
   }
 });
 
-test('Claude history backfill after completed ordinary turns counts without delivering an old reminder', t => {
+test('Claude history backfill after completed ordinary turns counts without emitting reminders', t => {
   const box = sandbox(t);
   const a = session(box);
   for (let index = 0; index < 3; index++) {
@@ -763,7 +764,8 @@ test('Claude history backfill after completed ordinary turns counts without deli
   a.append({ type: 'system', subtype: 'compact_boundary' });
   assert.deepEqual(a.hook('SessionStart', { source: 'resume' }), {});
   const current = a.hook('UserPromptSubmit', { prompt: 'first prompt after compaction' });
-  assert.match(current.hookSpecificOutput.additionalContext, /【换窗提醒】本会话已累计压缩 4 次/);
+  assert.doesNotMatch(current.hookSpecificOutput?.additionalContext ?? '', /换窗提醒|另开新会话/);
+  assert.equal(a.load().confirmedCompactionCount, 4);
   assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'another prompt' }), {});
 });
 

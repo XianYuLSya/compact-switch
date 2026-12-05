@@ -2626,13 +2626,6 @@ export function recordConfirmedCompactions(state, checkpoints = []) {
   return unseen.at(-1);
 }
 
-export function claimCompactionReminder(state, checkpoint) {
-  if (!checkpoint || state.lastConfirmedRecoveryId === checkpoint.id) return '';
-  state.lastConfirmedRecoveryId = checkpoint.id;
-  const count = state.confirmedCompactionCount;
-  return count >= 3 ? `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。` : '';
-}
-
 export function claimCodexRecovery(id, env, transcript) {
   if (!transcript.confirmedCheckpoints?.length) return {};
   const known = new Set(loadSessionState(id, env, 'codex').confirmedCheckpointIds);
@@ -2641,8 +2634,7 @@ export function claimCodexRecovery(id, env, transcript) {
     return updateSessionTransaction(id, env, 'codex', state => {
       const checkpoint = recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
       if (!checkpoint) return;
-      return { reminder: claimCompactionReminder(state, checkpoint),
-        snapshot: claimDispatchedRecovery(state, 'codex', transcript, checkpoint) };
+      return { snapshot: claimDispatchedRecovery(state, 'codex', transcript, checkpoint) };
     }) ?? {};
   } catch (error) {
     if (!isReadOnlyStateError(error)) throw error;
@@ -4588,11 +4580,6 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     state.lastInjectedCompactStep = Math.max(state.lastInjectedCompactStep ?? -1, cliCheckpoint.stepIndex);
     dirty = true;
   }
-  const recoveredCheckpoint = !transcript.compactionRunning && confirmed &&
-    (confirmed.stepIndex >= modelStep || state.lastStepIndex >= 0 && confirmed.stepIndex > state.lastStepIndex) &&
-    (confirmed.stepIndex === compactStep || actualCompaction) &&
-    (actualCompaction || (state.lastInjectedCompactStep === compactStep && state.lastInjectedReason === 'hook-compaction-summary'));
-  let reminder = claimCompactionReminder(state, confirmedCliSummary ? cliCheckpoint : recoveredCheckpoint ? confirmed : undefined);
   const appJob = isAppConversationId(conversationId) ? readAppCompactJob({ conversationId, env }) : undefined;
   let resident;
   if (compactionReason) {
@@ -4685,7 +4672,6 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     }
   } catch (error) {
     if (!isReadOnlyStateError(error)) throw error;
-    if (confirmedCliSummary) reminder = '';
     if (checkWarning && !checked) updateWarning(state);
   }
   let appCandidate = false;
@@ -4701,7 +4687,7 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   }
   const missed = native?.endpoint === 'antigravity' && !appCandidate && !isManagedSingleTurnCli(env)
     ? claimAppCompactMiss({ conversationId, env, nowMs }) : '';
-  const text = [warning, resident?.text, reminder, missed].filter(Boolean).join('\n\n');
+  const text = [warning, resident?.text, missed].filter(Boolean).join('\n\n');
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 

@@ -2120,7 +2120,8 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   const recovery = await hook(owned);
   assert.match(recovery, /【用户硬约束与禁做项】\n  原样约束  /);
   assert.match(recovery, /latest before send/);
-  assert.match(recovery, /【换窗提醒】本会话已累计压缩 3 次/);
+  assert.doesNotMatch(recovery, /换窗提醒|另开新会话/);
+  assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 3);
   assert.doesNotMatch(recovery, /next recovery|[0-9a-f]{32}/);
   assert.equal(await hook(owned), undefined);
   await until(() => f.job().phase === 'completed');

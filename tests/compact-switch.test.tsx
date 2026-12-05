@@ -1424,7 +1424,7 @@ test('待发 keep 清空后摘要模型收不到标签，旧命令迟到的返�
   expect(await status($)).toContain('上次出错：无')
 })
 
-test('第三与第四次原生确认各提醒一次，预计算、子代理、失败与重放均不推进', async ($, on) => {
+test('多次原生确认后正常恢复且不输出换窗提醒，预计算、子代理、失败与重放均不推进', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
   await $.tool.call({ tool: COMPACT, keep: '已保存', constraints: ['原样约束'] })
@@ -1432,7 +1432,6 @@ test('第三与第四次原生确认各提醒一次，预计算、子代理、�
   await runQueued($, world, clock)
   const repeat = world.commands[0]!
   const prompt = async () => (await $.prompt.compose(compose)).sections.map(section => section.text).join('\n\n')
-  const after = (count: number) => `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。`
   expect(await prompt()).not.toContain('【换窗提醒】')
 
   await runCompact($, repeat)
@@ -1450,14 +1449,17 @@ test('第三与第四次原生确认各提醒一次，预计算、子代理、�
   expect(three.messages?.map(message => message.text)).toEqual(['摘要', `${MARK}\n已保存`])
   expect(await status($)).not.toContain('【换窗提醒】')
   const outputs = await Promise.all([prompt(), status($, { restore: true })])
-  expect(outputs.filter(output => output.endsWith(after(3))).length).toBe(1)
+  for (const output of outputs) {
+    expect(output).not.toContain('【换窗提醒】')
+    expect(output).not.toContain('另开新会话')
+  }
   expect(await prompt()).not.toContain('【换窗提醒】')
 
   await $.tool.call({ tool: COMPACT })
   await clock.advance(500)
   await runQueued($, world, clock)
   const fourth = await status($, { restore: true })
-  expect(fourth).toBe(`${CONSTRAINTS_MARK}\n原样约束\n\n${MARK}\n已保存\n\n${after(4)}`)
+  expect(fourth).toBe(`${CONSTRAINTS_MARK}\n原样约束\n\n${MARK}\n已保存`)
   expect(await prompt()).not.toContain('【换窗提醒】')
   expect(await status($, { restore: true })).not.toContain('【换窗提醒】')
   for (const output of [...outputs, fourth]) {

@@ -865,7 +865,7 @@ export function createMcpRuntime(core, {
           const recovery = host === 'codex' && args.restore === true ? core.claimCodexRecovery(convId, env, transcript) : {};
           return { state, ...recovery };
       };
-      const { state, reminder, snapshot } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
+      const { state, snapshot } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
       const resident = buildResidentPayload(core.applyRecoverySnapshot(state, snapshot), env, {
         restore: args.restore === true,
         transcript, workspaceRoot,
@@ -881,7 +881,7 @@ export function createMcpRuntime(core, {
       if (writesState && args.restore !== true && args.diagnose !== true) {
         return reply(saved);
       }
-      if (args.restore === true) return reply([resident.text, reminder].filter(Boolean).join('\n\n'));
+      if (args.restore === true) return reply(resident.text);
       if (args.diagnose !== true) return reply(resident.text || unsaved);
       const status = formatStatusReport(host, state, transcript, resident) +
         (appHost ? `\n${appStatus(nativeId)}` : '');

@@ -793,8 +793,8 @@ test('Codex reads both window events, and restore claims each confirmed checkpoi
     row('compacted', { message: 'same summary' });
     const restored = await status({ restore: true });
     assert.match(restored, /【用户硬约束与禁做项】\n  禁止迁移数据 🧪 \n第二条\n\n【压缩前/);
-    assert.equal(restored.includes(`【换窗提醒】本会话已累计压缩 ${count} 次`), count >= 3);
-    assert.doesNotMatch(await status({ restore: true }), /换窗提醒/);
+    assert.doesNotMatch(restored, /换窗提醒|另开新会话/);
+    assert.doesNotMatch(await status({ restore: true }), /换窗提醒|另开新会话/);
   }
   assert.equal(core.loadSessionState(id, env, 'codex').confirmedCompactionCount, 4);
   assert.equal(await status({ constraints: [] }), '已保存');
@@ -975,13 +975,12 @@ test('CLI dispatched recovery uses frozen content for the first summary and only
       checkpoint({ turn_id: 'manual' });
       const output = hook();
       assert.match(output, /NEXT goal[\s\S]*NEXT rule[\s\S]*NEXT keep/);
-      assert.doesNotMatch(output, /BEFORE/);
-      assert.equal(output.match(/【换窗提醒】本会话已累计压缩 3 次/g)?.length, 1);
+      assert.doesNotMatch(output, /BEFORE|换窗提醒|另开新会话/);
     } else {
       if (via === 'transcript') appendSummary();
       const output = hook(via === 'transcript' ? {} : { contextSummary: summary });
       assert.match(output, /BEFORE goal[\s\S]*BEFORE rule[\s\S]*BEFORE keep/);
-      assert.doesNotMatch(output, /NEXT|换窗提醒/);
+      assert.doesNotMatch(output, /NEXT|换窗提醒|另开新会话/);
       assert.equal(hook({ contextSummary: '<CONTEXT_SUMMARY>duplicate signal</CONTEXT_SUMMARY>' }), undefined);
       if (via === 'late checkpoint ordinal') {
         const missedIndex = index++;
@@ -997,12 +996,11 @@ test('CLI dispatched recovery uses frozen content for the first summary and only
           child.stdin.end(JSON.stringify(payload));
         });
         const recovery = (await Promise.all([invoke(), invoke()])).filter(Boolean);
-        assert.equal(recovery.length, 1);
-        assert.match(recovery[0], /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+        assert.equal(recovery.length, 0);
       } else {
         checkpoint();
         if (via === 'checkpoint followed by SYSTEM summary') appendSummary();
-        assert.match(hook(), /^【换窗提醒】本会话已累计压缩 3 次[^\n]*$/);
+        assert.equal(hook(), undefined);
       }
     }
     assert.equal(hook(), undefined);

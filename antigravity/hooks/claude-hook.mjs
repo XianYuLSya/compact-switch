@@ -4,7 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  armPendingCompactTicket, bindClaudeTurnInput, buildResidentPayload, claimCompactionReminder, compactExecutableAvailable, contextWatermark,
+  armPendingCompactTicket, bindClaudeTurnInput, buildResidentPayload, compactExecutableAvailable, contextWatermark,
   hasDispatchedCompact, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
   recordConfirmedCompactions, resolveClaudeExecutable, resolveClaudeTranscriptPath, resolveHomeDir, reusableCompactTicket,
   sameClaudePath, settleCompactWorker, startClaudeTurn, updateClaudeSessionState,
@@ -149,7 +149,6 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
     }
     recordConfirmedCompactions(state, transcript.confirmedCheckpoints);
     let text;
-    let reminder;
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
       const recovery = deliveryMatches && delivery.snapshot ? delivery.snapshot : state;
       text = buildResidentPayload({ ...recovery, goal: recovery.goal || recovery.autoGoal }, env, {
@@ -158,7 +157,6 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       if (recovered) {
         state.lastClaudeRecoveryBoundary = boundary;
         state.compactionCount += 1;
-        reminder = claimCompactionReminder(state, { id: boundary });
       }
       if (text || clean) {
         if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
@@ -166,7 +164,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       }
     }
     const additionalContext = [accepted ? highContextWarning(transcript.latestContextTokens, 'claude', undefined, env, true) : warning,
-      text, reminder].filter(Boolean).join('\n\n');
+      text].filter(Boolean).join('\n\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
   }, { allowReadOnly: event === 'UserPromptSubmit' || event === 'SessionStart' || event === 'PreCompact' }) ?? {};
   if (worker) onWorker({ host: 'claude', convId: id, ticket: worker, cwd, env, transcriptPath });

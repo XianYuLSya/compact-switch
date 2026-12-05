@@ -367,11 +367,6 @@ async function takeRecovery($: EngineInterface): Promise<CompactSwitchLast | und
   throw new Error('压缩恢复未能读取')
 }
 
-function reminder(last: CompactSwitchLast | undefined): string {
-  const count = last?.confirmedCount ?? 0
-  return count < 3 ? '' : `【换窗提醒】本会话已累计压缩 ${count} 次，继续长跑易失忆；建议完成当前交接后另开新会话。`
-}
-
 async function shouldWarn($: EngineInterface, reading: Watermark): Promise<boolean> {
   const { tokens } = reading
   const level = watermarkLevel(reading)
@@ -608,7 +603,7 @@ export const register: Register = on => {
       const pending = (await $.state.get(PENDING)).value
       const keep = recovery?.keep ?? saved.keep ?? (isKnown(pending) ? pending.keep : '')
       const resident = await sessionResident($, recovery ? recoverySettings(saved, recovery) : saved, now, { restore: true, keep })
-      return { result: [warning, resident.text, reminder(last)].filter(Boolean).join('\n\n') }
+      return { result: [warning, resident.text].filter(Boolean).join('\n\n') }
     }
     const lines = [warning, usageLine(usage)].filter(Boolean)
 
@@ -777,13 +772,12 @@ export const register: Register = on => {
       const now = await $.clock.now()
       const last = await takeRecovery($)
       if (last?.recovery) saved = recoverySettings(saved, last.recovery)
-      const note = reminder(last)
       const resident = await sessionResident($, saved, now)
       if (resident.parts.length === 0) {
-        return { sections: [...sections, { id: HINT_ID, text: [HINT, note].filter(Boolean).join('\n\n'), scope: 'session' }] }
+        return { sections: [...sections, { id: HINT_ID, text: HINT, scope: 'session' }] }
       }
       return {
-        sections: [...sections, { id: SECTION_ID, text: [resident.text, note].filter(Boolean).join('\n\n'), scope: 'session' }],
+        sections: [...sections, { id: SECTION_ID, text: resident.text, scope: 'session' }],
       }
     } catch {
       return result

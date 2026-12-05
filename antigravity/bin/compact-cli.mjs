@@ -159,10 +159,10 @@ if (
 const warning = highContextWarning(transcript.latestContextTokens, host, transcript.contextWindowTokens);
 const workspaceRoot = turn.workspace || transcript.cwd || process.cwd();
 if (opts.cmd === 'restore' || opts.restore) {
-  const { snapshot, reminder } = host === 'codex' ? claimCodexRecovery(convId, process.env, transcript) : {};
+  const { snapshot } = host === 'codex' ? claimCodexRecovery(convId, process.env, transcript) : {};
   const resident = buildResidentPayload(applyRecoverySnapshot(state, snapshot), process.env, { restore: true, transcript, workspaceRoot });
   const text = [highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens),
-    resident.text, reminder].filter(Boolean).join('\n\n');
+    resident.text].filter(Boolean).join('\n\n');
   if (text) process.stdout.write(`${text}\n`);
 } else if (opts.cmd === 'status' || opts.cmd === 'save') {
   const resident = buildResidentPayload(state, process.env, { workspaceRoot });

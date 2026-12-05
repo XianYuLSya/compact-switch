@@ -16,7 +16,7 @@
 | MCP `compact_switch_compact({ keep?, goal?, constraints? })` | `保存后续所需信息并自动压缩续跑` | `停止后自动压缩续跑` |
 | Claude SDK `mcp__compact-switch__compact({ keep?, goal?, constraints? })` | `保存后续所需信息并自动压缩` | `停止后自动压缩` |
 
-初次设置或用户明确变更时更新 `goal` 与 `constraints`。执行中只把后续所需信息写入 `keep`。例如 `compact_switch_status({ constraints: ["保留现有接口路径"] })` 返回 `已保存`。省略 `constraints` 保留原值，传 `[]` 清空。压后或受管换窗恢复时，硬约束随目标恢复。换窗提醒从第 3 次已确认压缩起在每次压后首轮出现一次。
+初次设置或用户明确变更时更新 `goal` 与 `constraints`。执行中只把后续所需信息写入 `keep`。例如 `compact_switch_status({ constraints: ["保留现有接口路径"] })` 返回 `已保存`。省略 `constraints` 保留原值，传 `[]` 清空。压后或受管换窗恢复时，硬约束随目标恢复。
 
 Antigravity 和 Codex 的软线为 180,000 tokens，Claude 为 140,000。硬线取宿主硬线和窗口的 85% 两者中的较低值，默认 Antigravity 和 Codex 为 250,000，Claude 为 200,000。默认窗口 Antigravity 为 512,000、Claude 为 1,000,000。Codex 读取 rollout 中的窗口，独立 Claude SDK 读取宿主窗口。提示显示已用量、上限、比例和余量，窗口未知时仅显示已用量及未知的上限和余量。
 
