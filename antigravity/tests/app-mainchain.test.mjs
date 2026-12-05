@@ -221,13 +221,13 @@ test('native hook accepts real App variants and resolves explicit endpoints amid
   assert.equal(resolve({ transcript_path: full }).endpoint, 'antigravity');
   assert.equal(resolve({ transcriptPath: cliPath, artifact_directory_path: cliArtifact }).endpoint, 'antigravity-cli');
   core.evaluateHookPayload({ hookEventName: 'PreInvocation', session_id: '', transcript_path: full }, f.env);
-  assert.equal(core.loadSessionState(owned, f.env).autoGoal, 'first user request');
+  assert.equal(core.loadSessionState(owned, f.env).autoGoal, undefined);
   assert.equal(core.loadSessionState(owned, f.env).confirmedCompactionCount, 1);
   const legacy = path.join(f.homeDir, 'legacy.jsonl');
   fs.writeFileSync(legacy, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'legacy goal' }) + '\n');
   core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId: 'legacy',
     transcriptPath: path.relative(process.cwd(), legacy) }, f.env);
-  assert.equal(core.loadSessionState('legacy', f.env).autoGoal, 'legacy goal');
+  assert.equal(core.loadSessionState('legacy', f.env).initPrompted, true);
   for (const conflict of [
     { ...realPayload, session_id: 'another-session' },
     { ...realPayload, transcript_path: cliPath },
@@ -269,7 +269,7 @@ test('native hook accepts real App variants and resolves explicit endpoints amid
   }
   fs.copyFileSync(legacy, canonical);
   preInvocation({ transcriptPath: canonical });
-  assert.equal(core.loadSessionState(owned, f.env).autoGoal, 'legacy goal');
+  assert.equal(core.loadSessionState(owned, f.env).initPrompted, true);
   fs.unlinkSync(stateFile);
 
   const external = path.join(f.homeDir, 'redirected-artifact');
@@ -816,7 +816,9 @@ test('a native reply runs to idle and restores the resident content before the p
   const hook = core.evaluateHookPayload(payload, f.env);
   assert.equal(hook.injectSteps.length, 1);
   const message = hook.injectSteps[0].systemMessage.systemMessage;
-  for (const value of [goal, keep, roleText, boardText]) assert.equal(message.split(value).length - 1, 1);
+  for (const value of [goal, keep]) assert.equal(message.split(value).length - 1, 1);
+  assert.ok(message.includes('角色卡:') && message.includes('进度看板:'));
+  assert.ok(!message.includes(roleText) && !message.includes(boardText));
   assert.equal(core.loadSessionState(owned, f.env).lastInjectedCompactStep, lastCompactStepIndex);
   assert.deepEqual(core.evaluateHookPayload(payload, f.env), {});
 
@@ -2075,7 +2077,8 @@ test('installed App PreInvocation admits a warm job, freezes recovery at send, a
   assert.ok(issued.receiptConfirmedAtMs);
   const emptyHandover = core.buildAppHandoverPrompt({ job: { ...issued, handoverGoal: '目标正文',
     state: { ...issued.state, constraints: ['边界约束'] } } });
-  assert.match(emptyHandover, /【用户硬约束与禁做项】\n边界约束\n\n【压缩前要求原样保留的话】\n\n/);
+  assert.match(emptyHandover, /【目标】\n目标正文\n\n【用户硬约束与禁做项】\n边界约束/);
+  assert.doesNotMatch(emptyHandover, /【补充】/);
   assert.equal(core.extractCleanUserRequest(emptyHandover), '目标正文');
   const updated = await f.compact(owned, { keep: 'latest before send', constraints: ['  原样约束  '] });
   assert.equal(updated.content[0].text, queued);

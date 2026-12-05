@@ -21,9 +21,11 @@ const HIGH_CONTEXT_NOTICE = `上下文偏高（14.0万/100万，14%，余 86.0�
 const LEAD =
   '这次压缩由会话里的 Claude 通过压缩开关发起。下面是它要求压缩后必须留下的话，' +
   '摘要请照顾到这些内容；这段话的原文会另外原样接在摘要后面：\n\n'
-const MARK = '【压缩前要求原样保留的话】'
+const ROLE_MARK = '【角色】'
+const DOCS_MARK = '【文档与地图】'
+const GOAL_MARK = '【目标】'
+const MARK = '【补充】'
 const CONSTRAINTS_MARK = '【用户硬约束与禁做项】'
-const GOAL_MARK = '【本会话不可丢失的总目标】'
 /** 要压的对话（引擎给的，至少一条）。 */
 const INPUT = [{ role: 'user' as const, text: '很长的对话', toolUses: [] }]
 const TAG = /^\[compact-switch:([0-9a-f-]{36})\]\n/
@@ -416,27 +418,28 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
   expect(plainStatus).toContain('28%')
   expect(plainStatus).toContain('未设置常驻项，不常驻')
 
-  // 独立设置 board（不设 role）即可常驻看板顶！
+  // 独立设置 board（不设 role）即可常驻路径指针（不灌看板正文）
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', board: 'docs/STATUS.md' }))).toBe(QUEUED)
   const boardOnly = await status($)
-  expect(boardOnly).toContain('角色：未报')
-  expect(boardOnly).toContain('看板：已设')
-  expect(boardOnly).toContain('- 看板顶：')
+  expect(boardOnly).toContain('角色：未设')
+  expect(boardOnly).toContain('文档与地图：未设（另绑看板）')
+  expect(boardOnly).toContain('- 文档与地图：')
   expect(boardOnly).not.toContain('SKILL.md')
   expect(await status($)).toContain('待压的要求：有')
   expect(await status($)).toContain('记下了，还没代发 /compact')
 
-  // 再报角色：入口、角色卡、看板顶一并列出
+  // 再报角色：仅输出角色与角色卡路径指针，不灌正文
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: '记住甲乙丙', role: 'lead' }))).toBe(QUEUED)
   const withRole = await status($)
   expect(withRole).toContain('角色：lead')
-  expect(withRole).toContain('- 入口：')
-  expect(withRole).toContain('7 字')
+  expect(withRole).toContain('- 角色：')
+  expect(withRole).not.toContain('- 入口：')
 
-  // 角色卡不存在要说出来（还没代发，所以是换原话）
+  // 自定义/无匹配角色卡的角色名直接保存显示，不报错
   expect(textOf(await $.tool.call({ tool: COMPACT, keep: 'x', role: 'nobody' }))).toBe(QUEUED)
-  const missing = await status($)
-  expect(missing).toContain('注意：角色卡 nobody（读不到：文件不存在）')
+  const customRole = await status($)
+  expect(customRole).toContain('角色：nobody')
+  expect(customRole).not.toContain('注意：角色卡')
 
   await $.command.run(command('off'))
   const paused = textOf(await $.tool.call({ tool: COMPACT, keep: '暂停时的话' }))
@@ -446,49 +449,56 @@ test('compact 记下要求并回话；仅设 board 即生效常驻；暂停时�
   expect(world.commands.length).toBe(0)
 })
 
-test('Claude 只公布精简参数，status 原样保存和恢复，换新不可用时不发命令', async ($, on) => {
+test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，换新不可用时不发命令', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)
   const published = Object.fromEntries(world.tools.map(({ name, description, inputSchema }) => [
     name, { description, properties: inputSchema.properties },
   ]))
-  const goalSchema = { type: 'string', description: '总目标，仅用户改时更新，空串清除' }
-  const constraintSchema = { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' }
+  const roleSchema = { type: 'string', description: '角色名，中英文均可，可选；省略保留已存，空串清除' }
+  const docsSchema = {
+    type: 'array',
+    items: { type: 'string' },
+    description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+  }
+  const goalSchema = { type: 'string', description: '一句话核心目标，可选；省略保留已存，空串清除' }
+  const keepSchema = {
+    type: 'string',
+    description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+  }
   expect(published).toEqual({
     compact: {
-      description: '保存后续所需信息并自动压缩',
+      description: '可选更新角色、文档路径、目标或极简补充，并自动压缩',
       properties: {
-        keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
+        role: roleSchema,
+        docs: docsSchema,
         goal: goalSchema,
-        constraints: constraintSchema,
+        keep: keepSchema,
       },
     },
     status: {
-      description: '保存或取回目标、硬约束与后续所需',
+      description: '首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容',
       properties: {
+        role: roleSchema,
+        docs: docsSchema,
         goal: goalSchema,
-        constraints: constraintSchema,
-        keep: { type: 'string', description: '后续要用的关键信息' },
+        keep: keepSchema,
         restore: { type: 'boolean', description: '取回已保存内容' },
       },
     },
   })
-  for (const [name, descriptionLengths] of Object.entries({ compact: [13, 15, 16, 17], status: [16, 16, 17, 9, 7] })) {
-    const tool = published[name]!
-    const descriptions = [tool.description, ...Object.values(tool.properties).map(property => property.description)]
-    expect(descriptions.map(description => [...description].length)).toEqual(descriptionLengths)
-    expect(descriptions.every(description => [...description].length <= 20)).toBe(true)
-  }
 
   const goal = '  原样目标 😀\r\n\t第二行  '
   const keep = '  原样进展\n下一步  '
-  expect(await status($, { goal, keep, role: 'reviewer', board: 'docs/STATUS.md' })).toBe('已保存')
+  const docs = ['目标真源图: .map/maps/期1/grill.json']
+  expect(await status($, { goal, keep, role: 'reviewer', docs, board: 'docs/STATUS.md' })).toBe('已保存')
   const recovered = await status($, { restore: true })
-  expect(recovered).toContain(goal)
+  expect(recovered).toContain(`${ROLE_MARK}\nreviewer（角色卡: ${SKILL}/team/reviewer/ROLE.md）`)
+  expect(recovered).toContain(`${DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n进度看板: /tmp/repo/docs/STATUS.md`)
+  expect(recovered).toContain(`${GOAL_MARK}\n${goal}`)
   expect(recovered).toContain(`${MARK}\n${keep}`)
-  expect(recovered.indexOf(keep)).toBeLessThan(recovered.indexOf('审查卡原文'))
-  expect(recovered).toContain('审查卡原文')
-  expect(recovered).toContain('现在在定什么')
+  expect(recovered).not.toContain('审查卡原文')
+  expect(recovered).not.toContain('现在在定什么')
   expect(/\d[\d,]* tokens|keep \d+ 字/.test(recovered)).toBe(false)
   expect(await status($)).toContain('140,000 / 1,000,000 tokens')
   expect(textOf(await $.tool.call({ tool: COMPACT, keep, handover: true }))).toBe(UNAVAILABLE)
@@ -538,8 +548,8 @@ test('子代理调两个工具都被拒，不读写任何状态', async ($, on) 
 
   const mine = await status($)
   expect(mine).toContain('待压的要求：无')
-  expect(mine).toContain('角色：未报')
-  expect(mine).toContain('看板：已设')
+  expect(mine).toContain('角色：未设')
+  expect(mine).toContain('文档与地图：未设（另绑看板）')
   await clock.advance(1000)
   expect(world.commands.length).toBe(0)
 })
@@ -802,7 +812,7 @@ test('status 报加载时的版本和安装方式，detail 只用本地估算', 
   expect(world.breakdowns).not.toContain('full')
 })
 
-test('普通 status、常驻提示与恢复隐藏宿主路径和会话键，正文里的用户路径原样保留', async ($, on) => {
+test('普通 status、常驻提示与恢复隐藏宿主路径和会话键，只输出紧凑路径指针不灌正文', async ($, on) => {
   const sessionId = 'session-fixture-e393'
   const board = '/tmp/repo/docs/REPORT.md'
   const role = `${SKILL}/team/reviewer/ROLE.md`
@@ -819,17 +829,18 @@ test('普通 status、常驻提示与恢复隐藏宿主路径和会话键，正�
   const testDir = (import.meta as ImportMeta & { dir: string }).dir
   const installation = testDir.replace(/[\\/]tests$/, '')
   for (const output of [ordinary, composed, restored, slash]) {
-    for (const value of [sessionId, installation, board, `${SKILL}/SKILL.md`, role, stage]) {
+    for (const value of [sessionId, installation]) {
       expect(output).not.toContain(value)
     }
   }
-  expect(ordinary).toContain('- 看板顶：')
-  expect(ordinary).toContain('- 角色卡 reviewer：')
-  expect(ordinary).toContain('- 阶段单关 reviewer/doing：')
+  expect(ordinary).toContain('- 角色：')
+  expect(ordinary).toContain('- 文档与地图：')
   for (const output of [composed, restored]) {
-    expect(output).toMatch(/――― 角色卡 reviewer（team\/reviewer\/ROLE\.md｜版本 [a-f0-9]{8}｜完整）―――\n审查卡原文/)
-    expect(output).toMatch(/――― 阶段单关 reviewer\/doing（team\/reviewer\/doing\.md｜版本 [a-f0-9]{8}｜完整）―――\n阶段原话/)
-    expect(output).toContain(`――― 看板顶（REPORT.md｜版本 ${await versionOf(boardText)}｜完整）―――\n${boardText}`)
+    expect(output).toContain(`${ROLE_MARK}\nreviewer（角色卡: ${role}；当前关: ${stage}）`)
+    expect(output).toContain(`${DOCS_MARK}\n进度看板: ${board}`)
+    expect(output).not.toContain('审查卡原文')
+    expect(output).not.toContain('阶段原话')
+    expect(output).not.toContain('参考 /tmp/example/notes.md')
   }
 
   const goal = `  核对 ${board}  `
@@ -841,408 +852,65 @@ test('普通 status、常驻提示与恢复隐藏宿主路径和会话键，正�
   expect(await status($, { restore: true })).toContain(`${GOAL_MARK}\n${goal}\n\n${CONSTRAINTS_MARK}\n${constraint}\n\n${MARK}\n${keep}`)
 })
 
-test('文件读取失败保留看板和角色提示，宿主错误详情不进入诊断或恢复', async ($, on) => {
-  const board = '/tmp/repo/docs/REPORT.md'
-  const role = `${SKILL}/team/reviewer/ROLE.md`
-  const { world } = setup(on, { ...FILES, [board]: '不会读到的看板' })
+test('支持中英文角色、分批记录 docs 按路径去重更新与清空、省略保留、空白项不显示', async ($, on) => {
+  const { world, clock } = setup(on, FILES)
   await start($)
-  await status($, { goal: '已有目标', role: 'reviewer', board })
-  world.readErrors[board] = `请求失败 sessionId=priv-session @ ${board}`
-  world.readErrors[role] = `EACCES: ${role}`
-  const ordinary = await status($)
-  const composed = (await $.prompt.compose(compose)).sections.at(-1)?.text ?? ''
-  const restored = await status($, { restore: true })
-  expect(ordinary).toContain('注意：看板顶（读不到：读取失败）')
-  expect(ordinary).toContain('注意：角色卡 reviewer（读不到：无读取权限）')
-  expect(composed).toContain('――― 看板顶 ―――\n读不到：读取失败')
-  expect(restored).toContain(`${GOAL_MARK}\n已有目标`)
-  for (const output of [ordinary, composed, restored]) {
-    for (const value of [board, role, 'sessionId', 'priv-session', 'EACCES']) {
-      expect(output).not.toContain(value)
-    }
-  }
+
+  // 未存任何内容时只放一行首次使用提示，不自动扫 .map/maps/
+  world.files['/tmp/repo/.map/maps/Unused.json'] = canvas('未点名活图', [{ id: 'a', title: '不该自动灌入' }])
+  const initial = (await $.prompt.compose(compose)).sections
+  expect(initial[1]?.id).toBe('compact-switch:hint')
+  expect(initial[1]?.text).toContain('首次使用')
+  expect(initial[1]?.text).toContain('role')
+  expect(initial[1]?.text).toContain('docs')
+  expect(initial[1]?.text).toContain('goal')
+  expect(initial[1]?.text).not.toContain('不该自动灌入')
+
+  // 第一批只存中文角色，空白的 docs / goal / keep 都不显示
+  expect(await status($, { role: '主控' })).toBe('已保存')
+  expect(await status($, { restore: true })).toBe(`${ROLE_MARK}\n主控`)
+
+  // 第二批补充 docs（带用途说明）和 goal
+  expect(await status($, {
+    docs: ['目标真源图: .map/maps/期1/grill.json', '总控图: .map/maps/期1/plan.json'],
+    goal: '完成极简指针改造',
+  })).toBe('已保存')
+
+  // 第三批追加新 doc 并更新同路径用途说明（按路径去重不重复）
+  expect(await status($, {
+    docs: ['总控指挥台: .map/maps/期1/plan.json', '工单: D:\\Work\\task.md'],
+  })).toBe('已保存')
+
+  const mid = await status($, { restore: true })
+  expect(mid).toBe([
+    `${ROLE_MARK}\n主控`,
+    `${DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n总控指挥台: .map/maps/期1/plan.json\n工单: D:\\Work\\task.md`,
+    `${GOAL_MARK}\n完成极简指针改造`,
+  ].join('\n\n'))
+  expect(mid).not.toContain(MARK)
+
+  // 已存三要素时无需硬写 keep 也能发起 compact
+  expect(textOf(await $.tool.call({ tool: COMPACT }))).toBe(QUEUED)
+  await clock.advance(500)
+  expect(world.commands.length).toBe(1)
+  await runQueued($, world, clock)
+
+  // 非法 docs 与非法 role 拒绝整次写入
+  expect(await status($, { docs: ['合法: a.md', '换行\n非法'], goal: '不该覆盖' })).toContain('deny:')
+  expect(await status($, { role: '../escape', goal: '不该覆盖' })).toContain('deny:')
+  expect(await status($, { restore: true })).toContain('完成极简指针改造')
+
+  // 支持逐项清空，全空后恢复为空且回到首次提示
+  expect(await status($, { role: '', docs: [], goal: '', keep: '' })).toBe('已保存')
+  expect(await status($, { restore: true })).toBe('')
+  expect((await $.prompt.compose(compose)).sections[1]?.id).toBe('compact-switch:hint')
 })
 
-test('常驻与恢复按源字节标版本，清单只列成功注入的逻辑文件名', async ($, on) => {
-  const board = '/tmp/repo/docs/REPORT.md'
-  const entry = '\uFEFF入口 😀\r\n第二行 \r\n'
-  const role = '卡'.repeat(30) + '\r\n'
-  const stage = `${SKILL}/team/reviewer/doing.md`
-  const stageBytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0xff, 0x0d, 0x0a)
-  const boardText = '# 项目-doing阶段\r\n展开正文\r\n# 历史\r\n只在全文件指纹里'
-  const { world } = setup(on, {
-    ...FILES,
-    [`${SKILL}/SKILL.md`]: entry,
-    [`${SKILL}/team/reviewer/ROLE.md`]: role,
-    [stage]: '由字节夹具提供',
-    [board]: boardText,
-  })
-  world.fileBytes[stage] = stageBytes
-  await start($)
-  await status($, { role: 'reviewer', board })
-  const composed = (await $.prompt.compose(compose)).sections.at(-1)?.text ?? ''
-  const restored = await status($, { restore: true })
-  const list = '【已原样注入文件清单】角色：reviewer｜' + [
-    `入口（SKILL.md，版本 ${await versionOf(entry)}，完整）`,
-    `角色卡 reviewer（team/reviewer/ROLE.md，版本 ${await versionOf(role)}，完整）`,
-    `阶段单关 reviewer/doing（team/reviewer/doing.md，版本 ${await versionOf(stageBytes)}，完整）`,
-    `看板顶（REPORT.md，版本 ${await versionOf(boardText)}，节选）`,
-  ].join('；')
-  for (const output of [composed, restored]) {
-    expect(output.split('\n')).toContain(list)
-    expect(output.indexOf(list)).toBeLessThan(output.indexOf('――― 入口（'))
-    expect(output).toContain(`――― 入口（SKILL.md｜版本 ${await versionOf(entry)}｜完整）―――\n${entry.slice(1)}`)
-    expect(output).toContain(`――― 阶段单关 reviewer/doing（team/reviewer/doing.md｜版本 ${await versionOf(stageBytes)}｜完整）―――\n\uFFFD\r\n`)
-    expect(output).toContain('# 项目-doing阶段\r\n展开正文')
-    expect(output).not.toMatch(/\/tmp\/|只在全文件指纹里/)
-  }
-  world.files[board] = boardText.replace('只在全文件指纹里', '只改未注入部分')
-  expect(await status($, { restore: true })).toContain(`看板顶（REPORT.md｜版本 ${await versionOf(world.files[board]!)}｜节选）`)
-
-  world.readErrors[`${SKILL}/SKILL.md`] = 'ENOENT'
-  const partial = await status($, { restore: true })
-  expect(partial).toContain('【已原样注入文件清单】角色：reviewer｜角色卡 reviewer')
-  expect(partial).not.toContain('入口（')
-})
-
-test('SDK 从宿主根恢复项目活图，无需设置常驻项，版本按母文件字节计算', async ($, on) => {
-  const root = '/tmp/sample-workspace'
-  const map = `${root}/.map/maps/Launch.json`
-  const source = '\uFEFF' + canvas('发布计划', [{ id: 'task', title: '交付样例' }]).replaceAll('\n', '\r\n')
-  const { world } = setup(on, {}, { sessionRoot: root })
-  world.fileBytes[map] = new TextEncoder().encode(source)
-  await start($)
-  const restore = () => status($, { restore: true })
-  const version = await versionOf(source)
-  const expected = `项目活图（Launch.json｜版本 ${version}｜完整）`
-  expect(await restore()).toContain(`【已原样注入文件清单】角色：未绑｜项目活图（Launch.json，版本 ${version}，完整）`)
-  expect(await status($)).toContain('项目活图：')
-  expect(await runCompact($, undefined, 'auto')).toHaveProperty('messages')
-  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain(expected)
-  world.fileBytes[map] = new TextEncoder().encode(source.replace('交付样例', '复核样例'))
-  expect(await restore()).toContain(await versionOf(world.fileBytes[map]!))
-})
-
-test('SDK 活图绑定最近的 docs 父目录，否则绑定看板目录，只有无效看板才使用宿主根', async ($, on) => {
-  const board = '/tmp/repo/docs/examples/sample/docs/status/STATUS.md'
-  const root = '/tmp/repo/docs/examples/sample'
-  const plainBoard = '/tmp/other-sample/STATUS.md'
-  const parentMap = '/tmp/repo/.map/maps/Parent.json'
-  const childMap = `${root}/.map/maps/Child.json`
-  const { world } = setup(on, {
-    [board]: '# 子项目',
-    [plainBoard]: '# 独立示例',
-    '/tmp/repo/../other-sample/STATUS.md': '# 独立示例',
-    [childMap]: canvas('子项目图'),
-    [parentMap]: canvas('宿主项目图'),
-    '/tmp/other-sample/.map/maps/Demo.json': canvas('独立示例图'),
-  })
-  await start($)
-  const restore = (board: string) => status($, { board, restore: true })
-  expect(await restore(board)).toContain('项目活图（Child.json｜')
-  expect(world.fsReads).not.toContain(parentMap)
-  world.readErrors[board] = 'EACCES'
-  const unreadable = await restore(board)
-  expect(unreadable).toContain('项目活图（Child.json｜')
-  expect(unreadable).not.toContain('宿主项目图')
-  expect(world.fsReads).not.toContain(parentMap)
-  delete world.readErrors[board]
-  world.links.add(root)
-  expect(await restore(board)).not.toContain('项目活图')
-  world.links.delete(root)
-  delete world.files[childMap]
-  expect(await restore(board)).not.toContain('项目活图')
-  expect(await restore(plainBoard)).toContain('项目活图（Demo.json｜')
-  expect(await restore('../other-sample/STATUS.md')).toContain('项目活图（Demo.json｜')
-  expect(await restore(`${root}/docs/MISSING.md`)).toContain('项目活图（Parent.json｜')
-})
-
-test('SDK 活图优先选看板点名，再取阶段匹配，最后只接受无歧义候选', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const board = '/tmp/repo/docs/STATUS.md'
-  const stageMap = `${root}/doing/doing·发布.json`
-  const planning = `${root}/plan/plan·采购.json`
-  const overview = `${root}/总览.json`
-  const { world } = setup(on, {
-    [board]: '# 项目-doing阶段\n\n# 历史\n当前活图为 `./.map/maps/plan/plan·采购.json`。',
-    [stageMap]: canvas('发布'),
-    [planning]: canvas('采购'),
-    [overview]: canvas('总览'),
-    [`${root}/Empty.json`]: canvas('空图', []),
-    [`${root}/Invalid.json`]: '{',
-  })
-  await start($)
-  const restore = () => status($, { board, restore: true })
-  expect(await restore()).toContain('项目活图（plan/plan·采购.json｜')
-  world.files[board] = '# 项目-doing阶段'
-  expect(await restore()).toContain('项目活图（doing/doing·发布.json｜')
-  world.files[board] = '# 项目'
-  expect(await restore()).not.toContain('项目活图')
-  delete world.files[planning]
-  expect(await restore()).toContain('项目活图（doing/doing·发布.json｜')
-  delete world.files[stageMap]
-  expect(await restore()).toContain('项目活图（总览.json｜')
-})
-
-test('SDK 活图保留纯摘要，空节点和仅有标题的画布不参与选图', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const brief = `${root}/Brief.json`
-  const blank = `${root}/Blank.json`
-  const { world } = setup(on, {
-    [brief]: canvas('发布说明', [], '已确认安排在周五交付'),
-    [blank]: canvas('空白画布', [{ id: 'empty' }, { id: 'spaces', title: ' \t', summary: '\n' }]),
-  })
-  world.fileMtimes[brief] = 20
-  world.fileMtimes[blank] = 30
-  await start($)
-  const restore = () => status($, { restore: true })
-  const result = await restore()
-  expect(result).toContain('项目活图（Brief.json｜')
-  expect(mapOutline(result)).toBe('发布说明\n已确认安排在周五交付')
-  world.files[brief] = canvas('', [], '仅有这段摘要')
-  expect(mapOutline(await restore())).toBe('仅有这段摘要')
-  delete world.files[brief]
-  expect(await restore()).not.toContain('项目活图')
-})
-
-test('SDK 活图混杂空节点时保留有语义的节点和分组说明，截断分组时标为节选', async ($, on) => {
-  const map = '/tmp/repo/.map/maps/Release.json'
-  const nodes: CanvasNode[] = [
-    { id: 'empty' },
-    { id: 'launch', kind: 'group', title: '交付分组', summary: '需保留分组说明', color: 'violet' },
-    { group: 'launch', title: '提交发布材料', color: 'blue' },
-    { id: 'brief', summary: '现场验证已通过', color: 'emerald' },
-  ]
-  const { world } = setup(on, { [map]: canvas('发布说明', nodes) })
-  await start($)
-  const result = await status($, { restore: true })
-  expect(result).toContain('｜完整）')
-  expect(mapOutline(result)).toMatch(/交付分组[^\n]*需保留分组说明[^]*交付分组[^\n]*提交发布材料[^]*现场验证已通过/)
-  expect(mapOutline(result)).not.toMatch(/\b(?:empty|launch|brief)\b/)
-  world.files[map] = canvas('发布说明', nodes.map(node =>
-    node.kind === 'group' ? { ...node, summary: '分组备注'.repeat(140) } : node))
-  expect(await status($, { restore: true })).toContain('｜节选）')
-})
-
-test('SDK 活图读取首行点名的路径或唯一画布标题，同名标题不作为指针', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const board = '/tmp/repo/docs/STATUS.md'
-  const delivery = `${root}/Delivery.json`
-  const phase = `${root}/doing/doing·准备.json`
-  const { world } = setup(on, {
-    [board]: '# Release-doing阶段 活图 `Delivery.json`',
-    [delivery]: canvas('验收与上线安排'),
-    [phase]: canvas('预备工作'),
-  })
-  await start($)
-  const restore = () => status($, { board, restore: true })
-  expect(await restore()).toContain('项目活图（Delivery.json｜')
-  world.files[board] = '# Release-doing阶段 活图「验收与上线安排」'
-  expect(await restore()).toContain('项目活图（Delivery.json｜')
-  world.files[board] = '# 当前画布\n\n更新目标见「验收与上线安排」'
-  expect(await restore()).toContain('项目活图（Delivery.json｜')
-  world.files[phase] = canvas('验收与上线安排')
-  expect(await restore()).not.toContain('项目活图')
-})
-
-test('SDK 活图优先选首行指定的阶段目录，也匹配文件名内的阶段', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const board = '/tmp/repo/docs/STATUS.md'
-  const preferred = `${root}/Release/doing·施工.json`
-  const staleStage = `${root}/Old/doing·旧.json`
-  const tasks = `${root}/Release·doing任务.json`
-  const { world } = setup(on, {
-    [board]: '# Release-doing阶段',
-    [preferred]: canvas('本次施工'),
-    [staleStage]: canvas('之前的工作'),
-    [`${root}/Release/Notes.json`]: canvas('杂记'),
-  })
-  world.fileMtimes[preferred] = 20
-  world.fileMtimes[staleStage] = 40
-  await start($)
-  const restore = () => status($, { board, restore: true })
-  expect(await restore()).toContain('项目活图（Release/doing·施工.json｜')
-  delete world.files[preferred]
-  delete world.files[staleStage]
-  world.files[tasks] = canvas('施工任务')
-  expect(await restore()).toContain('项目活图（Release·doing任务.json｜')
-})
-
-test('SDK 活图无指针时按修改时间排序，时间相同按逻辑路径，未知时间跳过', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const alpha = `${root}/Alpha.json`
-  const beta = `${root}/Beta.json`
-  const overview = `${root}/总览.json`
-  const { world } = setup(on, {
-    [beta]: canvas('候选乙'),
-    [alpha]: canvas('候选甲'),
-    [overview]: canvas('总览'),
-  })
-  await start($)
-  const restore = () => status($, { restore: true })
-  expect(await restore()).not.toContain('项目活图')
-  world.fileMtimes[alpha] = undefined
-  world.fileMtimes[beta] = undefined
-  expect(await restore()).not.toContain('项目活图')
-  world.fileMtimes[overview] = 100
-  world.fileMtimes[beta] = 30
-  expect(await restore()).toContain('项目活图（Beta.json｜')
-  world.fileMtimes[alpha] = 20
-  expect(await restore()).toContain('项目活图（Beta.json｜')
-  world.fileMtimes[alpha] = 30
-  expect(await restore()).toContain('项目活图（Alpha.json｜')
-})
-
-test('SDK 活图按目录元数据拦截各级链接，只读两层和不超过 256 KiB 的 JSON', async ($, on) => {
-  const root = '/tmp/repo'
-  const catalog = `${root}/.map/maps`
-  const map = `${catalog}/phase/Example.json`
-  const { world } = setup(on, {
-    [map]: canvas('唯一真图'),
-    [`${catalog}/OverLimit.json`]: canvas('超限图', [], '界'.repeat(90_000)),
-    [`${catalog}/.hidden.json`]: canvas('隐藏文件'),
-    [`${catalog}/.cache/Other.json`]: canvas('隐藏目录'),
-    [`${catalog}/phase/deep/Other.json`]: canvas('更深的目录'),
-    [`${catalog}/phase/NOTE.md`]: '无关正文',
-  })
-  await start($)
-  const restore = () => status($, { restore: true })
-  for (const link of [`${root}/.map`, catalog, `${catalog}/phase`, map]) {
-    world.links.add(link)
-    expect(await restore()).not.toContain('项目活图')
-    world.links.delete(link)
-  }
-  expect(world.fsReads.filter(path => path.startsWith(catalog))).toEqual([])
-  expect(world.fsLists).not.toContain(`${catalog}/.cache`)
-  expect(world.fsLists).not.toContain(`${catalog}/phase/deep`)
-  expect(await restore()).toContain('项目活图（phase/Example.json｜')
-  expect(world.fsReads.filter(path => path.startsWith(catalog))).toEqual([map])
-})
-
-test('SDK 活图扫描最多 32 个 JSON 文件', async ($, on) => {
-  const catalog = '/tmp/repo/.map/maps'
-  const files = Object.fromEntries(Array.from({ length: 33 }, (_, i) =>
-    [`${catalog}/${String(i).padStart(2, '0')}.json`, '{']))
-  const { world } = setup(on, files)
-  await start($)
-  expect(await status($, { restore: true })).not.toContain('项目活图')
-  expect(world.fsReads.filter(path => path.startsWith(catalog))).toHaveLength(32)
-})
-
-test('SDK 活图优先保留定案与在途任务，保留组上下文并在预算内折叠已验项', async ($, on) => {
-  const map = '/tmp/repo/.map/maps/Demo.json'
-  const { world } = setup(on, {
-    [map]: canvas('示例图', [
-      ...Array.from({ length: 30 }, (_, i) => ({ id: `done-${i}`, title: `检查已通过 ${i}`, color: 'emerald' })),
-      { id: 'next', title: '列入计划', color: 'slate', group: 'release' },
-      { id: 'running', title: '正在联调', color: 'blue', group: 'release' },
-      { id: 'blocked', title: '等待确认', color: 'amber', group: 'release', badge: '需复核' },
-      { id: 'limit', title: '线上只读', color: 'rose', group: 'release' },
-      { id: 'rule', title: '先验证再交付', color: 'violet', group: 'release' },
-      { id: 'decision', title: '采用公开样例', color: 'indigo', group: 'release' },
-      { id: 'release', title: '发布', kind: 'group' },
-    ], '交付安排'),
-    '/tmp/repo/.map/maps/.notes/demo.md': '不应读取的备注',
-  })
-  await start($)
-  const restore = await status($, { restore: true })
-  const outline = mapOutline(restore)
-  expect(restore).toContain('｜节选）')
-  expect(outline).toMatch(/^示例图[\s\S]+交付安排/)
-  expect(outline).toMatch(/发布[^\n]+采用公开样例[^]*先验证再交付[^]*线上只读[^]*等待确认[^\n]+需复核[^]*正在联调[^]*列入计划[^]*已验[^\n]*\d/)
-  expect(outline).not.toMatch(/\brelease\b|不应读取的备注/)
-  expect([...outline].length).toBeLessThanOrEqual(1200)
-  expect(outline.split('\n').length).toBeLessThanOrEqual(24)
-
-  world.files[map] = canvas('详细示例图', Array.from({ length: 12 }, (_, i) => ({
-    id: `task-${i}`, title: `交付要求 ${i}`, summary: '复核😀'.repeat(100),
-    color: i < 6 ? 'indigo' : 'emerald',
-  })))
-  const detailed = await status($, { restore: true })
-  expect(detailed).toContain('｜节选）')
-  expect(mapOutline(detailed)).toMatch(/交付要求 0[^]*已验 \d+ 项折叠/)
-  expect([...mapOutline(detailed)].length).toBeLessThanOrEqual(1200)
-})
-
-test('SDK 首行关口用于选择阶段图，未知色值保留目标与任务', async ($, on) => {
-  const root = '/tmp/repo/.map/maps'
-  const board = '/tmp/repo/docs/status.md'
-  const { world } = setup(on, {
-    [board]: '# doing',
-    [root + '/doing.json']: canvas('通用图'),
-    [root + '/doing/doing·delivery.json']: JSON.stringify({ schemaVersion: '3.0', title: '交付图', edges: [],
-      nodes: [{ title: 'Ship', color: { toString: 1 } }] }),
-  })
-  await start($)
-  const restored = await status($, { goal: '交付目标', constraints: ['保留接口'], board, restore: true })
-  for (const expected of ['交付目标', '保留接口', 'doing/doing·delivery.json', 'Ship']) expect(restored).toContain(expected)
-  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain('Ship')
-  world.files[board] = '# doing.json'
-  expect(await status($, { restore: true })).toContain('项目活图（doing.json｜')
-  for (const heading of ['# Release-doing阶段 当前活图「doing」', '# 当前活图《doing》']) {
-    world.files[board] = heading
-    expect(await status($, { restore: true })).toContain('项目活图（doing.json｜')
-  }
-})
-
-test('SDK 活图输出仅保留画布摘要，清除绝对路径和内部哈希', async ($, on) => {
-  const signature = '8416065a9505017bf8105547'
-  const logicalName = `session-${signature}_review`
-  const map = `/tmp/repo/.map/maps/${logicalName}/${logicalName}.json`
-  const source = canvas(`示例图 文件:/opt/example/private.txt ${logicalName} vscode://file/R:/example/review.md`, [{
-    id: 'task', title: '交付样例', summary: 'C:\\Example\\secret.md 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
-  }], '计划见 `D:\\Example Folder\\private.md`、\\\\ExampleShare\\folder\\secret.md 和 https://example.org/guide')
-  const { world } = setup(on, { [map]: source })
-  await start($)
-  const restore = await status($, { restore: true })
-  expect(mapOutline(restore)).toContain('交付样例')
-  expect(mapOutline(restore)).toContain('https://example.org/guide')
-  expect(restore).not.toContain(signature)
-  expect(restore).not.toContain('R:/example/review.md')
-  expect(restore).not.toMatch(/\/opt\/|ExampleShare|Example Folder|private\.md|C:\\Example|0123456789abcdef|\/tmp\/repo/)
-  expect(world.fsReads).toContain(map)
-})
-
-test('SDK 自定义入口只在缺件时回落技能入口，拒绝非法路径、链接和读取错误', async ($, on) => {
-  const fallback = `${SKILL}/SKILL.md`
-  const custom = `${SKILL}/entries/OLD.md`
-  const { world } = setup(on, { ...FILES })
-  const setEntry = (entryFile: string) => {
-    world.files[CONFIG_PATH] = JSON.stringify({ skillDir: SKILL, entryFile })
-  }
-  const restore = () => status($, { role: 'reviewer', restore: true })
-  await start($)
-  setEntry('entries/OLD.md')
-  expect(await restore()).toContain('入口（SKILL.md｜')
-  expect((await $.prompt.compose(compose)).sections.at(-1)?.text).toContain('入口原文第一句')
-  world.files[custom] = '自定义入口'
-  expect(await restore()).toContain('入口（entries/OLD.md｜')
-  world.readErrors[custom] = 'ENOENT'
-  expect(await restore()).toContain('入口（SKILL.md｜')
-  world.readErrors[custom] = 'EACCES: /tmp/ENOENT/OLD.md'
-  expect(await status($, { role: 'reviewer' })).toContain('无读取权限')
-  expect(await restore()).not.toContain('入口（')
-  delete world.readErrors[custom]
-  world.links.add(custom)
-  expect(await status($, { role: 'reviewer' })).toContain('路径不能经过链接')
-  expect(await restore()).not.toContain('入口（')
-  setEntry('../OLD.md')
-  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
-  setEntry('bad\0name.md')
-  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
-  world.files[CONFIG_PATH] = JSON.stringify({ entryFile: 'old?.md', skillDir: 'R:' + SKILL })
-  expect(await status($, { role: 'reviewer' })).toContain('非法路径段')
-  expect(await restore()).not.toContain('入口（')
-  setEntry('missing.md')
-  world.links.add(fallback)
-  expect(await restore()).not.toContain('入口（')
-})
-
-test('SDK 只注入会话显式绑定的文件，独立看板标记角色未绑', async ($, on) => {
+test('SDK 只恢复会话显式保存的项，不读取宿主环境看板与角色，文件异常不泄宿主错误详情', async ($, on) => {
   const board = '/tmp/repo/docs/STATUS.md'
   const bossBoard = '/tmp/repo/private/MASTER.md'
-  const text = '# 当前阶段\r\n仍需保留原文 \r\n'
-  setup(on, { ...FILES, [board]: text, [bossBoard]: '总索引正文' }, {
+  const role = `${SKILL}/team/reviewer/ROLE.md`
+  const { world } = setup(on, { ...FILES, [board]: '# 当前阶段\n正文', [bossBoard]: '总索引正文' }, {
     env: {
       COMPACT_SWITCH_ROLE: 'boss',
       COMPACT_SWITCH_BOARD: bossBoard,
@@ -1253,11 +921,19 @@ test('SDK 只注入会话显式绑定的文件，独立看板标记角色未绑'
   await status($, { goal: '会话目标' })
   expect(await status($, { restore: true })).toBe(`${GOAL_MARK}\n会话目标`)
   expect(textOf(await $.tool.call({ tool: STATUS, board: '坏\0路径' }))).toContain('deny:board')
-  await status($, { board })
+  await status($, { role: 'reviewer', board })
+  world.readErrors[board] = `请求失败 sessionId=priv-session @ ${board}`
+  world.readErrors[role] = `EACCES: ${role}`
+  const ordinary = await status($)
   const restored = await status($, { restore: true })
-  expect(restored).toContain(`【已原样注入文件清单】角色：未绑｜看板顶（STATUS.md，版本 ${await versionOf(text)}，完整）`)
-  expect(restored).toContain(`――― 看板顶（STATUS.md｜版本 ${await versionOf(text)}｜完整）―――\n${text}`)
-  expect(restored).not.toMatch(/总索引正文|MASTER\.md|角色卡|阶段单关/)
+  expect(restored).toContain(`${ROLE_MARK}\nreviewer`)
+  expect(restored).toContain(`${DOCS_MARK}\n进度看板: ${board}`)
+  expect(restored).toContain(`${GOAL_MARK}\n会话目标`)
+  for (const output of [ordinary, restored]) {
+    for (const value of ['sessionId', 'priv-session', 'EACCES', '总索引正文', 'MASTER.md']) {
+      expect(output).not.toContain(value)
+    }
+  }
 })
 
 test('失败诊断保留故障阶段，屏蔽宿主拒绝、跳过、命令输出及旧错误详情', async ($, on) => {
@@ -1488,7 +1164,7 @@ test('安装目录按当前用户目录或 CLAUDE_CONFIG_DIR 识别本地常驻�
   expect(installKind('\\tmp\\tester\\.claude\\local-plugins\\compact-switch', undefined)).toBe(FOLDER)
 })
 
-test('config.json 支持 UTF-8 BOM；拒绝 entryFile / roleFilePattern 路径穿越与非法 role', async ($, on) => {
+test('config.json 支持 UTF-8 BOM；拒绝 roleFilePattern 路径穿越与非法 role', async ($, on) => {
   expect('error' in resolveSafeSubpath('/tmp/skill', '../secret.md')).toBe(true)
   expect('error' in resolveSafeSubpath('/tmp/skill', '/abs/secret.md')).toBe(true)
   expect('error' in resolveSafeSubpath('/tmp/skill', 'team/../../secret.md')).toBe(true)
@@ -1510,10 +1186,10 @@ test('config.json 支持 UTF-8 BOM；拒绝 entryFile / roleFilePattern 路径�
   await $.tool.call({ tool: STATUS, goal: '守住边界', role: 'lead' })
   const composed = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
   expect(composed).toContain('守住边界')
+  expect(composed).not.toContain('escape.md')
   expect(composed).not.toContain('绝不该被读到的越界文件')
-  expect(composed).toContain('不能包含 .. 或非法路径段')
 
-  // 换成合法的带 BOM 配置可正常读取
+  // 换成合法的带 BOM 配置可正常解析角色卡路径指针（不灌入正文）
   world.files[CONFIG_PATH] = `\uFEFF${JSON.stringify({
     skillDir: '/tmp/bom-skill',
     entryFile: 'SKILL.md',
@@ -1521,8 +1197,8 @@ test('config.json 支持 UTF-8 BOM；拒绝 entryFile / roleFilePattern 路径�
   })}`
   world.files['/tmp/bom-skill/roles/lead.md'] = '\uFEFF带 BOM 的领队卡'
   const validText = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
-  expect(validText).toContain('正常入口')
-  expect(validText).toContain('带 BOM 的领队卡')
+  expect(validText).toContain(`${ROLE_MARK}\nlead（角色卡: /tmp/bom-skill/roles/lead.md）`)
+  expect(validText).not.toContain('带 BOM 的领队卡')
 
   // 直接调用 buildResident 传非法 role 时内部复检拦截
   const directInvalid = await buildResident(
@@ -1534,16 +1210,18 @@ test('config.json 支持 UTF-8 BOM；拒绝 entryFile / roleFilePattern 路径�
     0,
   )
   expect(directInvalid.text).toContain('目标仍在')
-  expect(directInvalid.text).toContain('角色名不合法')
+  expect(directInvalid.text).not.toContain('../bad')
+  expect(directInvalid.parts.find(p => p.label === '角色')?.note).toBe('角色名不合法')
 })
 
-test('系统提示末尾加常驻段：支持 goal、role、board，看板在第二个一级标题前截住', async ($, on) => {
+test('系统提示末尾加极简指针常驻段：支持 role、docs、goal 与 board，不灌正文', async ($, on) => {
   setup(on, FILES)
   await start($)
   await $.tool.call({
     tool: STATUS,
     goal: '保持外部接口零破坏兼容',
     role: 'reviewer',
+    docs: ['目标图: .map/maps/期1/grill.json'],
     board: '/tmp/repo/docs/STATUS.md',
   })
 
@@ -1553,26 +1231,20 @@ test('系统提示末尾加常驻段：支持 goal、role、board，看板在第
   expect(last?.id).toBe('compact-switch:resident')
   expect(last?.scope).toBe('session')
   const text = last?.text ?? ''
-  expect(text.startsWith('【压缩开关常驻原文】')).toBe(true)
-  expect(LOCAL_TIME_RE.test(text)).toBe(true)
-  expect(text).toContain('保持外部接口零破坏兼容')
-  expect(text).toContain('入口原文第一句')
-  expect(text).toContain('审查卡原文')
-  expect(text).toContain('现在在定什么')
-  expect(text).toContain('# 代码块里的注释不算')
-  expect(text).toContain('# 四个反引号块里的三反引号不关块，这行也不算')
-  expect(text).toContain('块后面的正文')
-  expect(text).not.toContain('历史记录')
+  expect(text).toContain(`${ROLE_MARK}\nreviewer（角色卡: ${SKILL}/team/reviewer/ROLE.md）`)
+  expect(text).toContain(`${DOCS_MARK}\n目标图: .map/maps/期1/grill.json\n进度看板: /tmp/repo/docs/STATUS.md`)
+  expect(text).toContain(`${GOAL_MARK}\n保持外部接口零破坏兼容`)
+  expect(text).not.toContain('入口原文第一句')
+  expect(text).not.toContain('审查卡原文')
+  expect(text).not.toContain('现在在定什么')
   expect(text).toContain('mcp__compact-switch__compact')
   expect(text).toContain('mcp__compact-switch__status')
-  expect(text).toContain('ToolSearch 后面')
 })
 
-test('独立设置 goal 或独立设置 board（均不设 role）也能组装常驻段；未设任何常驻项只放一行通用提示', async ($, on) => {
+test('独立设置任意单字段即可生效，未设任何项时只放一行首次使用提示', async ($, on) => {
   setup(on, FILES)
   await start($)
 
-  // 未设置任何常驻项：只加一行极简通用提示
   const plain = await $.prompt.compose(compose)
   expect(plain.sections.length).toBe(2)
   const hint = plain.sections[1]
@@ -1580,148 +1252,75 @@ test('独立设置 goal 或独立设置 board（均不设 role）也能组装常
   expect(hint?.scope).toBe('session')
   const line = hint?.text ?? ''
   expect(line).toContain('ToolSearch 载入 mcp__compact-switch__status')
-  expect(line).toContain(`或 ${COMPACT}。做完这步且旧记录无用时，只写 keep，自调压缩工具，禁让用户执行 /compact。`)
-  expect(line).toContain('goal 和 constraints 仅初设或用户明确变更时更新。')
-  expect(/\b(?:board|role)\b/.test(line)).toBe(false)
+  expect(line).toContain('极简三要素')
+  expect(line).toContain('可分批记录也可跳过')
   expect(line.includes('\n')).toBe(false)
-  expect([...line].length).toBeLessThan(160)
-  expect(line).not.toContain('入口原文第一句')
-  expect(line).not.toContain('领队卡原文')
 
   const plainStatus = await status($)
   expect(plainStatus).toContain('常驻段：未设置常驻项，不常驻；组装系统提示时只在末尾放一行提示')
   expect(plainStatus).toContain('插件版本：读不到')
-  expect((await $.command.run(command('status'))).text).toContain('角色 未报')
+  expect((await $.command.run(command('status'))).text).toContain('角色 未设')
 
-  // 仅设 goal（无 role、无 board）
+  // 仅设 goal（空白项不显示）
   await $.tool.call({ tool: STATUS, goal: '完成导出校验与回归单测' })
   const goalOnly = (await $.prompt.compose(compose)).sections
   expect(goalOnly[1]?.id).toBe('compact-switch:resident')
-  expect(goalOnly[1]?.text).toContain('完成导出校验与回归单测')
-  expect(goalOnly[1]?.text).not.toContain('入口原文第一句')
-  expect(goalOnly[1]?.text).not.toContain('看板顶')
+  expect(goalOnly[1]?.text).toContain(`${GOAL_MARK}\n完成导出校验与回归单测`)
+  expect(goalOnly[1]?.text).not.toContain(ROLE_MARK)
+  expect(goalOnly[1]?.text).not.toContain(DOCS_MARK)
 
-  // 再单独补上 board（仍无 role）
+  // 再单独补上 board
   await $.tool.call({ tool: STATUS, board: 'docs/STATUS.md' })
   const goalAndBoard = (await $.prompt.compose(compose)).sections
-  expect(goalAndBoard[1]?.id).toBe('compact-switch:resident')
   expect(goalAndBoard[1]?.text).toContain('完成导出校验与回归单测')
-  expect(goalAndBoard[1]?.text).toContain('现在在定什么')
-  expect(goalAndBoard[1]?.text).not.toContain('入口原文第一句')
+  expect(goalAndBoard[1]?.text).toContain(`${DOCS_MARK}\n进度看板: /tmp/repo/docs/STATUS.md`)
 })
 
-test('通用角色寻址：支持环境变量覆盖、config.json 自定义模板及无模板四级自动探测', async ($, on) => {
+test('通用角色指针寻址：支持环境变量覆盖、config.json 模板、四级探测及阶段单关指针，拦截符号链接', async ($, on) => {
   const genericFiles = {
     '/tmp/generic-skills/SKILL.md': '通用入口正文',
     '/tmp/generic-skills/roles/lead.md': 'roles 目录下的领队卡',
     '/tmp/generic-skills/team/reviewer/ROLE.md': 'team/ROLE.md 审查卡',
+    '/tmp/generic-skills/team/reviewer/doing.md': '施工单关正文',
     '/tmp/generic-skills/team/builder/SKILL.md': 'team/SKILL.md 执行卡',
     '/tmp/generic-skills/team/scout/profile.md': 'team 唯一 md 调查卡',
     '/tmp/generic-skills/team/multi/a.md': '多文件 A',
     '/tmp/generic-skills/team/multi/b.md': '多文件 B',
+    '/tmp/repo/docs/索引.md': '# 当前处于项目-doing阶段',
   }
-  setup(on, genericFiles, { env: { COMPACT_SWITCH_SKILL_DIR: '/tmp/generic-skills/' } })
+  const { world } = setup(on, genericFiles, { env: { COMPACT_SWITCH_SKILL_DIR: '/tmp/generic-skills/' } })
   await start($)
 
-  // 1) roles/{role}.md
   await $.tool.call({ tool: STATUS, role: 'lead' })
-  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('roles 目录下的领队卡')
+  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('角色卡: /tmp/generic-skills/roles/lead.md')
 
-  // 2) team/{role}/ROLE.md
-  await $.tool.call({ tool: STATUS, role: 'reviewer' })
-  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team/ROLE.md 审查卡')
+  await $.tool.call({ tool: STATUS, role: 'reviewer', board: '/tmp/repo/docs/索引.md' })
+  const withStage = await status($, { restore: true })
+  expect(withStage).toContain('角色卡: /tmp/generic-skills/team/reviewer/ROLE.md；当前关: /tmp/generic-skills/team/reviewer/doing.md')
+  expect(withStage).not.toContain('施工单关正文')
 
-  // 3) team/{role}/SKILL.md
-  await $.tool.call({ tool: STATUS, role: 'builder' })
-  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team/SKILL.md 执行卡')
+  // 链接拦截：目录链接或文件链接不附路径指针
+  world.links.add('/tmp/generic-skills/team/reviewer/doing.md')
+  expect(await status($, { restore: true })).not.toContain('当前关:')
+  world.links.delete('/tmp/generic-skills/team/reviewer/doing.md')
+  world.links.add('/tmp/generic-skills/team/reviewer')
+  expect(await status($, { restore: true })).not.toContain('角色卡:')
+  world.links.delete('/tmp/generic-skills/team/reviewer')
 
-  // 4) team/{role}/ 下唯一 .md 文件自动采用
+  // 中文岗位自动映射到对应 slug 角色卡指针
+  await $.tool.call({ tool: STATUS, role: '执行师' })
+  expect(await status($, { restore: true })).toContain('执行师（角色卡: /tmp/generic-skills/team/builder/SKILL.md）')
+
   await $.tool.call({ tool: STATUS, role: 'scout' })
-  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('team 唯一 md 调查卡')
+  expect(await status($, { restore: true })).toContain('角色卡: /tmp/generic-skills/team/scout/profile.md')
 
-  // team/{role}/ 下有多个 .md 文件时不盲猜
-  const multiReply = await status($, { role: 'multi' })
-  expect(multiReply).toContain('注意：角色卡 multi（读不到：文件不存在）')
+  // 多文件时不盲猜，只显示角色名
+  await $.tool.call({ tool: STATUS, role: 'multi' })
+  expect(await status($, { restore: true })).toContain(`${ROLE_MARK}\nmulti`)
+  expect(await status($, { restore: true })).not.toContain('角色卡:')
 })
 
-test('恢复时在角色卡与看板顶之间挂载当前阶段单关，缺文件或首行未标阶段时跳过', async ($, on) => {
-  const board = '/tmp/repo/docs/索引.md'
-  const { world } = setup(on, {
-    ...FILES,
-    [`${SKILL}/team/boss/ROLE.md`]: 'Boss 角色卡',
-    [`${SKILL}/team/boss/doing.md`]: '  施工原话\r\n末行  ',
-    [`${SKILL}/team/planner-lead/ROLE.md`]: '领队角色卡',
-    [`${SKILL}/team/planner-lead/end.md`]: '收尾原话',
-  })
-  await start($)
-  for (const [role, stage, stageText] of [
-    ['boss', 'doing', '  施工原话\r\n末行  '],
-    ['planner-lead', 'end', '收尾原话'],
-  ] as const) {
-    const title = `# 当前处于项目-${stage}阶段`
-    world.files[board] = `\n \t\n${title}`
-    const text = await status($, { restore: true, role, board })
-    const rolePath = `${SKILL}/team/${role}/ROLE.md`
-    expect(text.endsWith([
-      `――― 角色卡 ${role}（team/${role}/ROLE.md｜版本 ${await versionOf(world.files[rolePath]!)}｜完整）―――\n${world.files[rolePath]}`,
-      `――― 阶段单关 ${role}/${stage}（team/${role}/${stage}.md｜版本 ${await versionOf(stageText)}｜完整）―――\n${stageText}`,
-      `――― 看板顶（索引.md｜版本 ${await versionOf(world.files[board]!)}｜完整）―――\n\n \t\n${title}`,
-    ].join('\n\n'))).toBe(true)
-  }
-  world.files[board] = '# 当前处于项目-doing阶段'
-  expect(await status($, { restore: true, role: 'reviewer', board })).not.toContain('阶段单关')
-  world.files[board] = '# 普通看板\n项目-doing阶段'
-  expect(await status($, { restore: true, role: 'boss', board })).not.toContain('阶段单关')
-})
-
-test('扁平角色卡只读 team 目录里的阶段文件，并跳过目录连接和文件链接', async ($, on) => {
-  const root = '/tmp/flat-roles'
-  const board = '/tmp/repo/docs/索引.md'
-  const roleDir = `${root}/team/reviewer`
-  const stage = `${roleDir}/doing.md`
-  const { world } = setup(on, {
-    [`${root}/roles/reviewer.md`]: '扁平角色原话',
-    [`${root}/roles/doing.md`]: '错误的平级文件',
-    [stage]: '正确的施工单关',
-    [board]: '# 项目-doing阶段',
-  }, { env: { COMPACT_SWITCH_SKILL_DIR: root } })
-  await start($)
-  const restore = () => status($, { role: 'reviewer', board, restore: true })
-  expect(await restore()).toMatch(/扁平角色原话[\s\S]+正确的施工单关[\s\S]+看板顶/)
-  for (const link of [`${root}/team`, roleDir, stage]) {
-    world.links.add(link)
-    const text = await restore()
-    expect(text).toMatch(/扁平角色原话[\s\S]+看板顶/)
-    expect(text).not.toMatch(/阶段单关|正确的施工单关|错误的平级文件/)
-    world.links.delete(link)
-  }
-})
-
-test('Claude 恢复跳过带链接的配置入口和自定义角色卡', async ($, on) => {
-  const board = '/tmp/repo/docs/索引.md'
-  const entry = `${SKILL}/SKILL.md`
-  const card = `${SKILL}/cards/reviewer.md`
-  const { world } = setup(on, {
-    [CONFIG_PATH]: JSON.stringify({ skillDir: SKILL, entryFile: 'SKILL.md', roleFilePattern: 'cards/{role}.md' }),
-    [entry]: '链接入口文字',
-    [card]: '链接角色卡文字',
-    [board]: '# 项目-doing阶段',
-  })
-  await start($)
-  const restore = () => status($, { role: 'reviewer', board, restore: true })
-  expect(await restore()).toMatch(/链接入口文字[\s\S]+链接角色卡文字/)
-  world.links.add(entry)
-  const withoutEntry = await restore()
-  expect(withoutEntry).toContain('链接角色卡文字')
-  expect(withoutEntry).not.toContain('链接入口文字')
-  world.links.delete(entry)
-  world.links.add(card)
-  const withoutCard = await restore()
-  expect(withoutCard).toMatch(/链接入口文字[\s\S]+看板顶/)
-  expect(withoutCard).not.toContain('链接角色卡文字')
-})
-
-test('Claude 恢复兼容 Windows 路径大小写并拦截目录连接', async ($, on) => {
+test('Claude 恢复兼容 Windows 路径大小写并拦截目录连接，支持 COMPACT_SWITCH_ROLE_PATTERN', async ($, on) => {
   const { world } = setup(on, {}, { caseInsensitiveReads: true })
   await start($)
   const restore = () => status($, { role: 'reviewer', restore: true })
@@ -1731,94 +1330,35 @@ test('Claude 恢复兼容 Windows 路径大小写并拦截目录连接', async (
     ['/tmp/posix-roles', '/tmp/posix-roles'],
   ] as const
   for (const [skillDir, diskRoot] of roots) {
-    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'cards/entry.md', roleFilePattern: 'cards/{role}.md' })
-    world.files[diskRoot + '/Cards/Entry.MD'] = '磁盘入口原文'
+    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, roleFilePattern: 'cards/{role}.md' })
     world.files[diskRoot + '/Cards/Reviewer.MD'] = '磁盘配置卡原文'
-    world.files[diskRoot + '/roles/Reviewer.MD'] = '磁盘通用卡原文'
     if (skillDir.startsWith('/')) {
-      expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文/)
+      expect(await restore()).not.toContain('角色卡:')
       continue
     }
-
-    expect(await restore()).toMatch(/磁盘入口原文[\s\S]+磁盘配置卡原文/)
-    // A second case-folded candidate must not hide a junction.
-    world.files[diskRoot + '/CARDS/Entry.MD'] = '根外入口原文'
+    expect(await restore()).toContain('角色卡:')
+    world.files[diskRoot + '/CARDS/Reviewer.MD'] = '根外卡原文'
     world.links.add(diskRoot + '/CARDS')
-    expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文|根外入口原文/)
-    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'Cards/Entry.MD' })
-    expect(await restore()).toMatch(/磁盘入口原文[\s\S]+磁盘通用卡原文/)
-
-    world.files[CONFIG_PATH] = JSON.stringify({ skillDir, entryFile: 'cards/entry.md', roleFilePattern: 'cards/{role}.md' })
-    delete world.files[diskRoot + '/CARDS/Entry.MD']
+    expect(await restore()).not.toContain('角色卡:')
+    delete world.files[diskRoot + '/CARDS/Reviewer.MD']
+    world.links.delete(diskRoot + '/CARDS')
     world.links.add(diskRoot + '/Cards')
-    expect(await restore()).not.toMatch(/磁盘入口原文|磁盘配置卡原文/)
+    expect(await restore()).not.toContain('角色卡:')
+    world.links.delete(diskRoot + '/Cards')
   }
 })
 
-test('COMPACT_SWITCH_ROLE_PATTERN 环境变量显式指定角色路径模板', async ($, on) => {
-  const custom = {
-    '/tmp/custom-skill/SKILL.md': '自定义入口',
-    '/tmp/custom-skill/cards/lead-card.md': '按环境变量模板找到的卡',
-  }
-  setup(on, custom, {
-    env: {
-      COMPACT_SWITCH_SKILL_DIR: '/tmp/custom-skill',
-      COMPACT_SWITCH_ROLE_PATTERN: 'cards/{role}-card.md',
-    },
-  })
-  await start($)
-  await $.tool.call({ tool: STATUS, role: 'lead' })
-  const text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
-  expect(text).toContain('自定义入口')
-  expect(text).toContain('按环境变量模板找到的卡')
-})
-
-test('卡和看板在磁盘上改了，下一次组装（压缩之后）常驻段跟着变', async ($, on) => {
-  const { world } = setup(on, FILES)
-  await start($)
-  await $.tool.call({ tool: STATUS, role: 'reviewer', board: '/tmp/repo/docs/STATUS.md' })
-  expect((await $.prompt.compose(compose)).sections[1]?.text).toContain('审查卡原文')
-
-  world.files[`${SKILL}/team/reviewer/ROLE.md`] = '审查卡改过一句'
-  world.files['/tmp/repo/docs/STATUS.md'] = '# 项目状态\n换了一条\n# 历史记录'
-  const text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
-  expect(text).toContain('审查卡改过一句')
-  expect(text).not.toContain('审查卡原文')
-  expect(text).toContain('换了一条')
-})
-
-test('旧版存下的设置照旧：存了角色和看板的照常常驻', async ($, on) => {
+test('旧版存下的设置照旧：存了角色和看板的照常恢复路径指针，暂停时不加', async ($, on) => {
   setup(on, FILES, { stored: { 'session:s1': { role: 'lead', paused: false, board: '/tmp/repo/docs/STATUS.md' } } })
   await start($)
   const last = (await $.prompt.compose(compose)).sections[1]
   expect(last?.id).toBe('compact-switch:resident')
-  expect(last?.text).toContain('领队卡原文')
+  expect(last?.text).toContain(`${ROLE_MARK}\nlead（角色卡: ${SKILL}/team/lead/ROLE.md）`)
+  expect(last?.text).toContain(`${DOCS_MARK}\n进度看板: /tmp/repo/docs/STATUS.md`)
   expect(await status($)).toContain('角色：lead')
-})
 
-test('看板超长截断，字数只算原文；文件缺失不出错；暂停时不加', async ($, on) => {
-  const long = `# 看板\n${'字'.repeat(7000)}`
-  const { world } = setup(on, { '/tmp/repo/LONG.md': long }, { env: { COMPACT_SWITCH_SKILL_DIR: '/tmp/missing-skill' } })
-  await start($)
-  await $.tool.call({ tool: STATUS, role: 'lead', board: 'MISSING.md' })
-
-  // 三份都读不到，不抛错
-  let text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
-  expect(text).toContain('读不到：文件不存在')
-
-  await $.tool.call({ tool: STATUS, board: 'LONG.md' })
-  text = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
-  expect(text).toContain('（以下截断，原文见文件）')
-  expect(text).toContain(`看板顶（LONG.md｜版本 ${await versionOf(long)}｜节选）`)
-  expect(text).toContain('字'.repeat(1490))
-  expect(text).not.toContain('字'.repeat(1501))
-  const now = await status($)
-  expect(now).toContain('：1,500 字，超过 1500 字，已截断')
-
-  world.files['/tmp/repo/LONG.md'] = '# 短看板'
   await $.command.run(command('off'))
-  const paused = await $.prompt.compose(compose)
-  expect(paused.sections.length).toBe(1)
+  expect((await $.prompt.compose(compose)).sections.length).toBe(1)
 })
 
 test('/compact-switch off、on 来回切', async ($, on) => {

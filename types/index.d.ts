@@ -10,9 +10,11 @@ export type CompactSwitchPhase = 'waiting' | 'sent' | 'compacting'
 export type CompactSwitchPending = {
   /** 这条要求的随机编号：/compact 的参数里带着它，压缩钩子凭它认、清也只清它。 */
   id: string
-  /** 压缩后必须原样留下的话。 */
+  /** 压缩后必须原样留下的极简补充。 */
   keep: string
   /** 待发时随显式写入更新，代发后冻结；旧要求可能缺字段。 */
+  role?: string | null
+  docs?: string[]
   goal?: string | null
   constraints?: string[]
   /** 记下的时间，毫秒。 */
@@ -43,6 +45,8 @@ export type CompactSwitchLast = {
 }
 
 export type CompactSwitchRecovery = {
+  role?: string | null
+  docs?: string[]
   goal: string | null
   constraints: string[]
   keep: string

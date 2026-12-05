@@ -70,18 +70,21 @@ const nativePrompt = text =>
 const legacyHandoverPrompt = (job, attemptNo) => core.buildAppHandoverPrompt({ job }).replace('\n',
   ` source=${job.conversationId} ref=${job.opRef}${attemptNo === undefined ? '' : ` attempt=${attemptNo}`}\n`);
 
-test('a pure App resume does not become the initial user goal', t => {
+test('first PreInvocation emits one-shot init hint and does not auto-scrape user messages as goal', t => {
   const env = fixture(t);
   const conversationId = 'source';
-  const run = rows => {
-    const transcriptPath = writeTranscript(env, conversationId, rows);
-    core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId, transcriptPath,
-      lastUserInput: rows.at(-1).content }, env);
-    return core.loadSessionState(conversationId, env).autoGoal;
-  };
-  const resume = explicit(0, nativePrompt('继续'));
-  assert.equal(run([resume]), undefined);
-  assert.equal(run([resume, explicit(1, nativePrompt('继续完成第 3 项'))]), '继续完成第 3 项');
+  const rows = [explicit(0, nativePrompt('继续')), explicit(1, nativePrompt('继续完成第 3 项'))];
+  const transcriptPath = writeTranscript(env, conversationId, rows);
+  const first = core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId, transcriptPath,
+    lastUserInput: rows[0].content }, env);
+  assert.equal(first.injectSteps[0].systemMessage.systemMessage, core.INIT_HINT);
+  assert.equal(core.loadSessionState(conversationId, env).autoGoal, undefined);
+  assert.equal(core.loadSessionState(conversationId, env).initPrompted, true);
+  // Second turn stays silent even if agent skipped saving essentials.
+  const second = core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId, transcriptPath,
+    lastUserInput: rows[1].content }, env);
+  assert.deepEqual(second, {});
+  assert.equal(core.loadSessionState(conversationId, env).autoGoal, undefined);
 });
 
 test('App jobs merge active requests and fence finished tickets without touching legacy cards', async t => {
@@ -651,8 +654,10 @@ test('response-side target merge fills missing data and preserves fields owned b
   assert.equal(core.bindAppHandoverTarget(options).status, 'ok');
   const merged = core.loadSessionState(newConversationId, env);
   for (const key of Object.keys(working)) {
+    if (key === 'initPrompted') continue;
     if (working[key] !== undefined) assert.deepEqual(merged[key], working[key]);
   }
+  assert.equal(merged.initPrompted, true);
   assert.equal(merged.role, job.state.role);
   assert.equal(merged.board, job.state.board);
   assert.equal(merged.appHandover.opRef, job.opRef);

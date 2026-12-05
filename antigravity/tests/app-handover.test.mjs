@@ -246,28 +246,22 @@ test('the first plain target prompt uses local binding for hooks, cancellation a
   assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage']);
 });
 
-test('automatic App handover delivers the role, stage and board exactly once on the first target turn', async t => {
+test('automatic App handover delivers minimal role, stage and board pointers exactly once on the first target turn', async t => {
   const f = await fixture(t, { withStage: true });
   const roleDir = path.join(f.env.COMPACT_SWITCH_SKILL_DIR, 'team', f.state.role);
+  const roleFile = path.join(roleDir, '角色.md').replaceAll('\\', '/');
   const stage = path.join(roleDir, 'doing.md');
-  const files = [
-    ['角色卡 reviewer', 'team/reviewer/角色.md', path.join(roleDir, '角色.md')],
-    ['阶段单关 reviewer/doing', 'team/reviewer/doing.md', stage],
-    ['看板顶', 'board.md', f.state.board],
-  ].map(([label, rel, file]) => ({
-    label, rel, version: createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 8),
-    body: fs.readFileSync(file, 'utf8'),
-  }));
+  const stageFile = stage.replaceAll('\\', '/');
+  const boardFile = f.state.board.replaceAll('\\', '/');
   const workspace = [
-    `【已原样注入文件清单】角色：reviewer｜${files.map(({ label, rel, version }) =>
-      `${label}（${rel}，版本 ${version}，完整）`).join('；')}`,
-    ...files.map(({ label, rel, version, body }) => `――― ${label}（${rel}｜版本 ${version}｜完整）―――\n${body}`),
+    `${core.ROLE_MARK}\nreviewer（角色卡: ${roleFile}；当前关: ${stageFile}）`,
+    `${core.DOCS_MARK}\n进度看板: ${boardFile}`,
   ].join('\n\n');
   f.handlers.SendUserCascadeMessage = (body, response) => {
     const prompt = body.items[0].text;
     assert.ok(prompt.includes(workspace));
-    assert.ok(!prompt.includes(f.env.HOME) && !prompt.includes(f.job.ticket) && !prompt.includes(f.job.opRef));
-    assert.equal(prompt.split('施工单关原话').length, 2);
+    assert.ok(!prompt.includes(f.job.ticket) && !prompt.includes(f.job.opRef));
+    assert.ok(!prompt.includes('审查员角色原文') && !prompt.includes('施工单关原话') && !prompt.includes('当前看板内容'));
     const restored = core.evaluateHookPayload({
       hookEventName: 'PreInvocation', conversationId: targetId, lastUserInput: prompt,
       contextSummary: '<CONTEXT_SUMMARY>Already delivered recovery</CONTEXT_SUMMARY>',

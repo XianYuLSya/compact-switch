@@ -24,10 +24,11 @@ import {
   countChars,
   describeParts,
   homeDir,
-  isRoleName,
+  isValidRole,
   joinPath,
   loadUserConfig,
   localTime,
+  mergeDocs,
   positiveTokens,
 } from './resident'
 
@@ -82,10 +83,19 @@ const publicErrors = new Set<string>(Object.values(ERROR_TEXT))
 /**
  * 按会话存在 $.store 里的设置：插件重载、应用重启后还在。
  */
-type Saved = { goal?: string; constraints?: string[]; keep?: string; role?: string; board?: string; paused: boolean }
+type Saved = { role?: string; docs?: string[]; goal?: string; constraints?: string[]; keep?: string; board?: string; paused: boolean }
 
 const storeKey = (sessionId: string) => `session:${sessionId}`
 const isConstraint = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
+const isDocEntry = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && !/[\r\n\0]/.test(value)
+const hasSavedContent = (saved: Saved): boolean => Boolean(
+  saved.role?.trim() ||
+  (saved.docs && saved.docs.length > 0) ||
+  saved.goal?.trim() ||
+  saved.keep?.trim() ||
+  saved.board?.trim() ||
+  (saved.constraints && saved.constraints.length > 0)
+)
 const toolWrites = new Map<string, Promise<void>>()
 
 // $.store 没有版本写；串行化同一会话的工具写入，派送和压缩仍用 $.state 的 CAS。
@@ -108,10 +118,11 @@ async function loadSaved($: EngineInterface): Promise<Saved> {
   const raw = await $.store.get(storeKey(await $.session.id()))
   const held = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   return {
+    ...(typeof held.role === 'string' && held.role.trim() !== '' ? { role: held.role } : {}),
+    ...(Array.isArray(held.docs) ? { docs: held.docs.filter(isDocEntry) } : {}),
     ...(typeof held.goal === 'string' && held.goal !== '' ? { goal: held.goal } : {}),
     ...(Array.isArray(held.constraints) ? { constraints: held.constraints.filter(isConstraint) } : {}),
     ...(typeof held.keep === 'string' ? { keep: held.keep } : {}),
-    ...(typeof held.role === 'string' ? { role: held.role } : {}),
     ...(typeof held.board === 'string' ? { board: held.board } : {}),
     paused: held.paused === true,
   }
@@ -131,44 +142,56 @@ async function remember(
   input: Record<string, unknown>,
   saved: Saved,
 ): Promise<{ saved: Saved } | { problem: string }> {
+  const next: Saved = { ...saved }
   let isChanged = false
+  if (input.role !== undefined) {
+    if (typeof input.role !== 'string') return { problem: 'role 须为单行角色名，空串清除。' }
+    const role = input.role.trim()
+    if (role === '') {
+      delete next.role
+    } else {
+      if (!isValidRole(role)) return { problem: 'role 不能包含换行、控制字符、反斜杠或 ..。' }
+      next.role = role
+    }
+    isChanged = true
+  }
+  if (input.docs !== undefined) {
+    const merged = mergeDocs(next.docs, input.docs)
+    if ('problem' in merged) return { problem: merged.problem }
+    next.docs = merged.docs
+    isChanged = true
+  }
   if (input.goal !== undefined) {
-    if (typeof input.goal !== 'string') return { problem: 'goal 要写本会话的核心目标。' }
-    if (input.goal === '') delete saved.goal
-    else saved.goal = input.goal
+    if (typeof input.goal !== 'string') return { problem: 'goal 要写本会话的核心目标，空串清除。' }
+    if (input.goal === '') delete next.goal
+    else next.goal = input.goal
     isChanged = true
   }
   if (input.constraints !== undefined) {
     if (!Array.isArray(input.constraints) || !input.constraints.every(isConstraint)) {
       return { problem: 'constraints 要写非空字符串数组，传 [] 清除。' }
     }
-    saved.constraints = [...new Set<string>(input.constraints)]
+    next.constraints = [...new Set<string>(input.constraints)]
     isChanged = true
   }
-  if (typeof input.keep === 'string') {
-    saved.keep = input.keep
-    isChanged = true
-  }
-  if (input.role !== undefined) {
-    const role = typeof input.role === 'string' ? input.role.trim() : ''
-    if (!isRoleName(role)) {
-      return { problem: 'role 只能包含字母、数字、下划线或连字符（如 lead、reviewer）。' }
-    }
-    saved.role = role
+  if (input.keep !== undefined) {
+    if (typeof input.keep !== 'string') return { problem: 'keep 须为字符串，空串清除。' }
+    if (input.keep === '') delete next.keep
+    else next.keep = input.keep
     isChanged = true
   }
   if (input.board !== undefined) {
     const board = typeof input.board === 'string' ? input.board.trim() : ''
     if (board === '' || board.includes('\0')) return { problem: 'board 要写看板或进度文件的路径（如 docs/STATUS.md）。' }
-    saved.board = isAbsolute(board) ? board : joinPath(await $.session.root(), board)
+    next.board = isAbsolute(board) ? board : joinPath(await $.session.root(), board)
     isChanged = true
   }
   if (typeof input.paused === 'boolean') {
-    saved.paused = input.paused
+    next.paused = input.paused
     isChanged = true
   }
-  if (isChanged) await save($, saved)
-  return { saved }
+  if (isChanged) await save($, next)
+  return { saved: next }
 }
 
 async function readWatermark($: EngineInterface) {
@@ -214,15 +237,15 @@ function watermarkNotice(reading: Watermark): string {
 }
 
 function roleStatus({ role }: Saved): string {
-  if (role === undefined) return '未报'
+  if (role === undefined) return '未设'
   const name = role.trim()
-  return isRoleName(name) ? name : '角色名不合法'
+  return isValidRole(name) ? name : '角色名不合法'
 }
 
 const settingLines = (saved: Saved) => [
-  `目标：${saved.goal ?? '未设'}`,
   `角色：${roleStatus(saved)}`,
-  `看板：${saved.board === undefined ? '未设' : '已设'}`,
+  `文档与地图：${saved.docs?.length ? `已存 ${saved.docs.length} 条` : '未设'}${saved.board ? '（另绑看板）' : ''}`,
+  `目标：${saved.goal ?? '未设'}`,
 ]
 
 function missingLines(parts: { label: string; isRead: boolean; note?: string }[]): string[] {
@@ -328,6 +351,8 @@ const clearSame = ($: EngineInterface, id: string) => advance($, id, 'any', () =
 
 function snapshot(saved: Saved, pending?: CompactSwitchPending): CompactSwitchRecovery {
   return {
+    role: pending?.role !== undefined ? pending.role : saved.role ?? null,
+    docs: pending?.docs ?? saved.docs ?? [],
     goal: pending?.goal !== undefined ? pending.goal : saved.goal ?? null,
     constraints: pending?.constraints ?? saved.constraints ?? [],
     keep: pending?.keep ?? saved.keep ?? '',
@@ -335,12 +360,20 @@ function snapshot(saved: Saved, pending?: CompactSwitchPending): CompactSwitchRe
 }
 
 function recoverySettings(saved: Saved, recovery: CompactSwitchRecovery) {
-  return { ...saved, goal: recovery.goal ?? undefined, constraints: recovery.constraints }
+  return {
+    ...saved,
+    role: recovery.role !== undefined ? (recovery.role ?? undefined) : saved.role,
+    docs: recovery.docs !== undefined ? recovery.docs : saved.docs,
+    goal: recovery.goal ?? undefined,
+    constraints: recovery.constraints,
+  }
 }
 
 function refreshWaiting($: EngineInterface, id: string, input: Record<string, unknown>, saved: Saved) {
   return advance($, id, 'waiting', held => ({
     ...held,
+    ...(input.role !== undefined ? { role: saved.role ?? null } : {}),
+    ...(input.docs !== undefined ? { docs: saved.docs ?? [] } : {}),
     ...(typeof input.keep === 'string' ? { keep: saved.keep ?? '' } : {}),
     ...(input.goal !== undefined ? { goal: saved.goal ?? null } : {}),
     ...(input.constraints !== undefined ? { constraints: saved.constraints ?? [] } : {}),
@@ -453,38 +486,44 @@ async function recover($: EngineInterface): Promise<void> {
   if (cleared.isSet) await recordError($, ERROR_TEXT.interrupted)
 }
 
-const GOAL_SCHEMA = {
+const ROLE_SCHEMA = {
   type: 'string',
-  description: '总目标，仅用户改时更新，空串清除',
+  description: '角色名，中英文均可，可选；省略保留已存，空串清除',
 }
 
-const CONSTRAINTS_SCHEMA = {
+const DOCS_SCHEMA = {
   type: 'array',
   items: { type: 'string' },
-  description: '硬约束，仅用户改时更新，空数组清除',
+  description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+}
+
+const GOAL_SCHEMA = {
+  type: 'string',
+  description: '一句话核心目标，可选；省略保留已存，空串清除',
+}
+
+const KEEP_SCHEMA = {
+  type: 'string',
+  description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
 }
 
 const COMPACT_SCHEMA = {
   type: 'object',
   properties: {
-    keep: {
-      type: 'string',
-      description: '后续要用的关键信息，省略用已存',
-    },
+    role: ROLE_SCHEMA,
+    docs: DOCS_SCHEMA,
     goal: GOAL_SCHEMA,
-    constraints: CONSTRAINTS_SCHEMA,
+    keep: KEEP_SCHEMA,
   },
 }
 
 const STATUS_SCHEMA = {
   type: 'object',
   properties: {
+    role: ROLE_SCHEMA,
+    docs: DOCS_SCHEMA,
     goal: GOAL_SCHEMA,
-    constraints: CONSTRAINTS_SCHEMA,
-    keep: {
-      type: 'string',
-      description: '后续要用的关键信息',
-    },
+    keep: KEEP_SCHEMA,
     restore: {
       type: 'boolean',
       description: '取回已保存内容',
@@ -503,12 +542,12 @@ export const register: Register = on => {
     loadedVersion = pluginVersion($)
     await $.tool.register({
       name: 'compact',
-      description: '保存后续所需信息并自动压缩',
+      description: '可选更新角色、文档路径、目标或极简补充，并自动压缩',
       inputSchema: COMPACT_SCHEMA,
     })
     await $.tool.register({
       name: 'status',
-      description: '保存或取回目标、硬约束与后续所需',
+      description: '首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容',
       inputSchema: STATUS_SCHEMA,
     })
     await $.command.register({
@@ -533,28 +572,27 @@ export const register: Register = on => {
 
       const saved = await loadSaved($)
       if (saved.paused) return { result: UNAVAILABLE }
-      const keep = e.keep === undefined ? saved.keep ?? held?.keep : e.keep
-      if (typeof keep !== 'string' || (!keep.trim() && !(mode === 'compact' && held))) {
+      const remembered = await remember($, e, saved)
+      if ('problem' in remembered) return { deny: remembered.problem }
+      const updated = remembered.saved
+      if (!hasSavedContent(updated) && !(mode === 'compact' && held)) {
         return { result: UNAVAILABLE }
       }
-      const input = { ...e, ...(e.keep === undefined && saved.keep === undefined ? { keep } : {}) }
-      const remembered = await remember($, input, saved)
-      if ('problem' in remembered) return { deny: remembered.problem }
       if (mode !== 'compact') return { result: mode === 'arm' ? SAVED : UNAVAILABLE }
       if (held) {
-        await refreshWaiting($, held.id, input, saved)
+        await refreshWaiting($, held.id, e, updated)
         return { result: QUEUED }
       }
 
       const now = await $.clock.now()
       for (let tries = 0, current = first; tries < MAX_WRITE_TRIES; tries++, current = await $.state.get(PENDING)) {
         if (isKnown(current.value)) {
-          await refreshWaiting($, current.value.id, input, saved)
+          await refreshWaiting($, current.value.id, e, updated)
           return { result: QUEUED }
         }
         const pending: CompactSwitchPending = {
           id: crypto.randomUUID(),
-          ...snapshot(saved),
+          ...snapshot(updated),
           at: now,
           phase: 'waiting',
           sentAt: null,
@@ -579,7 +617,9 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__compact-switch__status' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
-    const changesSnapshot = typeof e.goal === 'string' || typeof e.keep === 'string' || e.constraints !== undefined
+    const changesSnapshot = e.role !== undefined || e.docs !== undefined || e.goal !== undefined ||
+      e.keep !== undefined || e.constraints !== undefined
+    const writesBoard = e.board !== undefined
     const remembered = await writeSettings($, async () => {
       const held = changesSnapshot ? (await $.state.get(PENDING)).value : undefined
       const result = await remember($, e, await loadSaved($))
@@ -591,7 +631,8 @@ export const register: Register = on => {
     if ('problem' in remembered) return { deny: remembered.problem }
     const saved = remembered.saved
     const now = await $.clock.now()
-    if (e.restore !== true && e.constraints !== undefined && e.goal === undefined && e.keep === undefined) {
+    if (e.restore !== true && e.constraints !== undefined && e.role === undefined && e.docs === undefined &&
+      e.goal === undefined && e.keep === undefined && !writesBoard) {
       return { result: SAVED }
     }
     const usage = await readWatermark($)
@@ -812,7 +853,7 @@ export const register: Register = on => {
       return {
         text:
           `压缩开关：${saved.paused ? '已暂停' : '开着'}；${usageLine(await readWatermark($))}；` +
-          `目标 ${saved.goal ? '已设' : '未设'}；角色 ${roleStatus(saved)}；看板 ${saved.board === undefined ? '未设' : '已设'}；待压 ${pending ? '有' : '无'}`,
+          `角色 ${roleStatus(saved)}；文档 ${saved.docs?.length ? `${saved.docs.length}条` : '未设'}；目标 ${saved.goal ? '已设' : '未设'}；待压 ${pending ? '有' : '无'}`,
       }
     }
     return { text: '用法：/compact-switch off（暂停）、on（恢复）、status（看现状）' }

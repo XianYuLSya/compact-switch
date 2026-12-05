@@ -16,8 +16,10 @@ import {
   isFutureAideManagedCli,
   isSafeConversationId,
   loadSessionState,
+  mergeDocs,
   normalizeHandoverCleanupOptions,
   normalizeConstraints,
+  normalizeRoleInput,
   performProactiveHandover,
   reconcileHandoverConversations,
   resolveFutureAideTurnSession,
@@ -36,6 +38,8 @@ function parseArgs(argv) {
     else if (a === '--from') opts.from = rest[++i];
     else if (a === '--to') opts.to = rest[++i];
     else if (a === '--role') opts.role = rest[++i];
+    else if (a === '--doc') (opts.docs ??= []).push(rest[++i]);
+    else if (a === '--clear-docs') opts.docs = [];
     else if (a === '--board') opts.board = rest[++i];
     else if (a === '--goal') opts.goal = rest[++i];
     else if (a === '--keep') opts.keep = rest[++i];
@@ -103,27 +107,41 @@ if (!convId) {
 
 const state = loadSessionState(convId, process.env, host);
 let shouldSave = opts.cmd === 'save';
-if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
-if (opts.role) {
-  const cleanRole = String(opts.role).trim();
-  if (!/^[A-Za-z0-9_-]+$/.test(cleanRole)) {
-    process.stderr.write('Invalid --role. Use letters, digits, underscores or hyphens.\n');
+if (opts.role !== undefined) {
+  try {
+    const cleanRole = normalizeRoleInput(opts.role);
+    state.role = cleanRole || undefined;
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
     process.exit(1);
   }
-  state.role = cleanRole;
+  state.initPrompted = true;
+  shouldSave = true;
+}
+if (opts.docs !== undefined) {
+  try { state.docs = mergeDocs(state.docs, opts.docs); }
+  catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    process.stderr.write(`${error.message}\n`);
+    process.exit(1);
+  }
+  state.initPrompted = true;
   shouldSave = true;
 }
 if (opts.board) {
   state.board = path.resolve(opts.board);
+  state.initPrompted = true;
   shouldSave = true;
 }
 if (opts.goal !== undefined) {
   state.goal = opts.goal;
+  state.initPrompted = true;
   shouldSave = true;
 }
 if (opts.keep !== undefined) {
   state.keep = opts.keep;
   state.keepUpdatedAt = new Date().toISOString();
+  state.initPrompted = true;
   shouldSave = true;
 }
 if (opts.constraints !== undefined) {
@@ -133,6 +151,7 @@ if (opts.constraints !== undefined) {
     process.stderr.write(`${error.message}\n`);
     process.exit(1);
   }
+  state.initPrompted = true;
   shouldSave = true;
 }
 if (shouldSave) {
@@ -177,8 +196,9 @@ if (opts.cmd === 'restore' || opts.restore) {
         contextWindowTokens: contextWatermark(transcript.latestContextTokens, host, transcript.contextWindowTokens).window ?? null,
         peakContextTokens: Math.max(state.peakContextTokens || 0, transcript.maxContextTokensSeen || 0),
         role: resolveSessionRole(state, process.env) ?? null,
+        docs: Array.isArray(state.docs) ? state.docs : [],
         hasBoard: Boolean(state.board),
-        goal: state.goal || state.autoGoal || null,
+        goal: state.goal || null,
         ...(state.constraints !== undefined && { constraints: state.constraints }),
         hasKeep: Boolean(state.keep),
         residentChars: resident.totalChars,

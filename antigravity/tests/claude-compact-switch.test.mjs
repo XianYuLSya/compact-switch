@@ -96,9 +96,9 @@ function session(box, id = randomUUID(), { delayedInput = false } = {}) {
     return pending.ticket;
   };
   hook('SessionStart', { source: 'startup' });
-  hook('UserPromptSubmit', { prompt: 'seed' });
+  const init = hook('UserPromptSubmit', { prompt: 'seed' });
   if (!delayedInput) append({ type: 'user', message: { content: 'seed' } });
-  return { args, id, hook, append, load, arm };
+  return { args, id, hook, append, load, arm, init };
 }
 
 test('Claude resident discovery and stage lookup both reject the same real off-root junction', async t => {
@@ -138,26 +138,26 @@ test('Claude resident discovery and stage lookup both reject the same real off-r
   };
   const restore = () => buildResident(engine, { role: 'reviewer', board }, 0, { restore: true });
   const discovered = await restore();
-  assert.match(discovered.text, /看板顶/);
-  assert.doesNotMatch(discovered.text, /角色卡|OUTSIDE-ROLE/);
+  assert.match(discovered.text, /【文档与地图】\n进度看板:/);
+  assert.doesNotMatch(discovered.text, /角色卡:|OUTSIDE-ROLE/);
 
   // A safe flat role card makes stage lookup eligible through the same junction.
   fs.mkdirSync(path.join(root, 'roles'));
   fs.writeFileSync(path.join(root, 'roles', 'reviewer.md'), 'SAFE-ROLE');
   const staged = await restore();
-  assert.match(staged.text, /SAFE-ROLE[\s\S]+看板顶/);
-  assert.doesNotMatch(staged.text, /阶段单关|OUTSIDE-STAGE/);
+  assert.match(staged.text, /【角色】\nreviewer（角色卡: .*roles\/reviewer\.md）/);
+  assert.doesNotMatch(staged.text, /当前关:|SAFE-ROLE|OUTSIDE-STAGE/);
   assert.equal(accesses.some(file => file === roleDir || file.startsWith(roleDir + path.sep)), false);
 });
 
-test('Claude compact boundary restores the map from the session cwd with no saved board', t => {
+test('Claude compact boundary does not unsolicitedly scan .map/maps/ and first prompt shows one-shot init hint', t => {
   const box = sandbox(t);
   writeJson(path.join(box.cwd, '.map', 'maps', 'tasks.json'), { summary: 'Current tasks' });
   const a = session(box);
+  assert.equal(a.init.hookSpecificOutput.additionalContext, core.INIT_HINT);
+  assert.deepEqual(a.hook('UserPromptSubmit', { prompt: 'second' }), {});
   a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
-  const { additionalContext } = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
-  assert.match(additionalContext, /项目活图（tasks\.json｜版本 [0-9a-f]{8}｜完整）―――[\s\S]*Current tasks/);
-  assert.equal(additionalContext.includes(box.cwd), false);
+  assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
 });
 
 test('Claude-only install preserves foreign config, unlinks skill junction, and verifies a recoverable backup', t => {
@@ -260,17 +260,16 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
     { params: { _meta: { 'antigravity.google/conversation_id': b.id } } });
   assert.equal(a.load().keep, keep);
   assert.equal(b.load().keep, undefined);
+  assert.equal(b.init.hookSpecificOutput.additionalContext, core.INIT_HINT);
   assert.equal(b.hook('UserPromptSubmit', { prompt: 'unrelated' }).hookSpecificOutput, undefined);
-  assert.match(a.hook('PreCompact', { trigger: 'manual' }), /user constraints.*compaction summary/);
+  assert.match(a.hook('PreCompact', { trigger: 'manual' }), /compaction summary/);
   a.append({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } });
   const first = a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput;
   assert.ok(first.additionalContext.includes(goal));
   assert.ok(first.additionalContext.includes(keep));
-  assert.match(first.additionalContext, /【已原样注入文件清单】角色：planner-lead/);
-  assert.match(first.additionalContext, /――― 角色卡 planner-lead（team\/planner-lead\/角色\.md｜版本 [0-9a-f]{8}｜完整）―――\n领队卡/);
-  assert.match(first.additionalContext, /――― 阶段单关 planner-lead\/end（team\/planner-lead\/end\.md｜版本 [0-9a-f]{8}｜完整）―――\n收尾原话/);
-  assert.match(first.additionalContext, /――― 看板顶（索引\.md｜版本 [0-9a-f]{8}｜完整）―――\n# 当前处于交付-end阶段$/);
-  for (const file of [rolePath, stagePath, board]) assert.ok(!first.additionalContext.includes(file));
+  assert.ok(first.additionalContext.includes(`${core.ROLE_MARK}\nplanner-lead（角色卡: ${rolePath.replaceAll('\\', '/')}；当前关: ${stagePath.replaceAll('\\', '/')}）`));
+  assert.ok(first.additionalContext.includes(`${core.DOCS_MARK}\n进度看板: ${board.replaceAll('\\', '/')}`));
+  for (const body of ['领队卡', '收尾原话', '# 当前处于交付-end阶段']) assert.ok(!first.additionalContext.includes(body));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
 
@@ -322,7 +321,7 @@ test('Claude UserPromptSubmit warns above 140k and on a further 60k, then resets
   assert.equal(load().highWaterWarnedTokens, 140001);
   append({ type: 'system', subtype: 'compact_boundary' });
   usage(140004);
-  assert.equal(submit().hookSpecificOutput.additionalContext, `${highContextNotice}\n\n${core.GOAL_MARK}\nseed`);
+  assert.equal(submit().hookSpecificOutput.additionalContext, highContextNotice);
   assert.equal(load().highWaterWarnedTokens, 140004);
   assert.deepEqual(submit(), {});
 });

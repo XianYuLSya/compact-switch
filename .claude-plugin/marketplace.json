@@ -1,6 +1,6 @@
 {
   "name": "compact-switch",
-  "description": "让 Claude 主对话自行压缩上下文并逐字保留关键内容，支持常驻核心目标、进度看板与团队角色卡。",
+  "description": "让 Claude 主对话用极简路径指针保存角色、文档/地图路径、目标与补充要点，自行压缩上下文并干净恢复。",
   "owner": {
     "name": "XianYuLSya"
   },

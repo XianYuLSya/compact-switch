@@ -11,10 +11,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-export const PLUGIN_VERSION = '1.4.0';
-export const KEEP_MARK = '【压缩前要求原样保留的话】';
-export const GOAL_MARK = '【本会话不可丢失的总目标】';
+export const PLUGIN_VERSION = '1.5.0';
+export const ROLE_MARK = '【角色】';
+export const DOCS_MARK = '【文档与地图】';
+export const GOAL_MARK = '【目标】';
+export const KEEP_MARK = '【补充】';
 export const CONSTRAINTS_MARK = '【用户硬约束与禁做项】';
+export const INIT_HINT = '压缩开关：首次使用请先调 compact_switch_status 存极简三要素（role 角色、docs「用途: 路径」列表、goal 一句话目标），可分批记录也可跳过；空白项不显示，后续可随时补充 keep/docs。';
+const LEGACY_GOAL_MARK = '【本会话不可丢失的总目标】';
+const LEGACY_KEEP_MARK = '【压缩前要求原样保留的话】';
 export const BOARD_LIMIT = 1500;
 export const CUT_NOTE = '（以下截断，原文见文件）';
 const HIGH_CONTEXT_TOKENS = { antigravity: 180_000, codex: 180_000, claude: 140_000 };
@@ -147,13 +152,110 @@ function isRoleName(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
 }
 
+export function isValidRole(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed) || trimmed.includes('\\')) return false;
+  return true;
+}
+
+export function normalizeRoleInput(value) {
+  if (typeof value !== 'string') throw new TypeError('role 须为单行字符串，空串清除。');
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (!isValidRole(trimmed)) {
+    throw new Error('role 不能包含换行、控制字符、反斜杠或 ..。');
+  }
+  return trimmed;
+}
+
 function matchesRolePrefix(caller, prefix) {
   return caller.startsWith(prefix) && /^(?:$|[\s_\-/:：·－—\d])/.test(caller.slice(prefix.length));
 }
 
+export function resolveRoleSlug(role, env = process.env) {
+  const trimmed = typeof role === 'string' ? role.trim() : '';
+  if (!trimmed) return undefined;
+  const caller = trimmed.toLowerCase();
+  const alias = Object.entries(loadUserRoleConfig(env).roleAliases ?? {})
+    .sort(([a], [b]) => b.length - a.length)
+    .find(([prefix]) => matchesRolePrefix(caller, prefix.toLowerCase()));
+  if (alias) return alias[1];
+  for (const [name, prefixes] of Object.entries(rolePrefixes)) {
+    if (prefixes.some(prefix => matchesRolePrefix(caller, prefix))) return name;
+  }
+  if (isRoleName(trimmed)) return trimmed;
+  return undefined;
+}
+
+export function docPathKey(entry) {
+  const text = String(entry || '').trim();
+  if (!text) return '';
+  let candidate = text;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== ':' && ch !== '：') continue;
+    const isDrive = ch === ':' && i === 1 && /^[A-Za-z]$/.test(text[0]) && (text[2] === '/' || text[2] === '\\');
+    const isScheme = ch === ':' && text.slice(i, i + 3) === '://';
+    if (isDrive || isScheme) continue;
+    const rest = text.slice(i + 1).trim();
+    if (rest) {
+      candidate = rest;
+      break;
+    }
+  }
+  candidate = candidate.replace(/^["'`]|["'`]$/g, '').replaceAll('\\', '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+}
+
+export function normalizeDocs(value) {
+  if (!Array.isArray(value)) {
+    throw new TypeError('docs 须为非空单行字符串数组（每条写明「用途: 路径」），传 [] 清除。');
+  }
+  const out = [];
+  const keyIndex = new Map();
+  for (const raw of value) {
+    if (typeof raw !== 'string') {
+      throw new TypeError('docs 须为非空单行字符串数组（每条写明「用途: 路径」），传 [] 清除。');
+    }
+    const item = raw.trim();
+    if (!item || /[\r\n\0]/.test(item)) {
+      throw new TypeError('docs 每条须为非空单行字符串（每条写明「用途: 路径」）。');
+    }
+    const key = docPathKey(item);
+    if (key && keyIndex.has(key)) {
+      out[keyIndex.get(key)] = item;
+    } else {
+      if (key) keyIndex.set(key, out.length);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function mergeDocs(existing, incoming) {
+  const clean = normalizeDocs(incoming);
+  if (clean.length === 0) return [];
+  const base = Array.isArray(existing) ? existing.filter(item => typeof item === 'string' && item.trim()) : [];
+  return normalizeDocs([...base, ...clean]);
+}
+
+export function hasSavedMemory(state, env = process.env) {
+  if (!state) return false;
+  return Boolean(
+    resolveSessionRole(state, env) ||
+    (Array.isArray(state.docs) && state.docs.length > 0) ||
+    resolveSessionBoard(state, env) ||
+    (typeof state.goal === 'string' && state.goal.trim()) ||
+    (typeof state.keep === 'string' && state.keep.trim()) ||
+    (Array.isArray(state.constraints) && state.constraints.length > 0)
+  );
+}
+
 export function resolveDefaultCallerRole(env = process.env) {
   const explicit = env.COMPACT_SWITCH_ROLE?.trim();
-  if (isRoleName(explicit)) return explicit;
+  if (isValidRole(explicit)) return explicit;
   const role = env.FUTUREAIDE_CALLER_ROLE?.trim();
   if (!role) return;
   const caller = role.toLowerCase();
@@ -762,7 +864,7 @@ export function readAppCompactJob({ conversationId, ticket, env = process.env })
   return readAppJobJson(paths.current)?.ticket === job.ticket ? job : undefined;
 }
 
-const APP_RECOVERY_FIELDS = ['goal', 'autoGoal', 'constraints', 'keep', 'keepUpdatedAt', 'role', 'board'];
+const APP_RECOVERY_FIELDS = ['role', 'docs', 'goal', 'constraints', 'keep', 'keepUpdatedAt', 'board'];
 const heldRoutes = new Set();
 
 export function withSessionRoute(conversationId, env, host, run) {
@@ -784,9 +886,7 @@ function recoverySnapshot(state) {
 
 function appHandoverWorkspace(state, env, workspaceRoot) {
   const workspace = buildWorkspaceRecovery(state, env, { workspaceRoot });
-  if (workspace.hasStage || workspace.parts.some(part => part.label === '项目活图' && part.ok)) {
-    return workspace.blocks.join('\n\n');
-  }
+  return workspace.blocks.length ? workspace.blocks.join('\n\n') : undefined;
 }
 
 function withRefreshedAppSnapshot(job, state, env) {
@@ -960,7 +1060,8 @@ function priorAppTargetUnresolved(job) {
 
 export function issueAppCompactJob({ conversationId, state, transcript, continuePrompt, workspaceRoot, receiptRequired = false,
   beforeIssue, allowEmptyKeep = false, automaticTurn, env = process.env, nowMs = Date.now(), timing = {} }) {
-  if (typeof state?.keep !== 'string' || (!allowEmptyKeep && !state.keep.trim())) throw new TypeError('App compact job requires keep');
+  if (!allowEmptyKeep && !hasSavedMemory(state, env)) throw new TypeError('App compact job requires saved memory');
+  const normalizedState = { ...state, keep: typeof state?.keep === 'string' ? state.keep : '' };
   const paths = appJobPaths(conversationId, env);
   const job = {
     version: 1,
@@ -974,11 +1075,11 @@ export function issueAppCompactJob({ conversationId, state, transcript, continue
     updatedAtMs: nowMs,
     armedAtStepIndex: transcript?.lastStepIndex ?? -1,
     sourceInputStepIndex: transcript?.lastExplicitInput?.stepIndex,
-    handoverGoal: state.goal || '',
+    handoverGoal: normalizedState.goal || '',
     ...(automaticTurn && { automaticTurn }),
     state: {
-      ...recoverySnapshot(state),
-      continuePrompt: continuePrompt ?? state.pendingContinuePrompt,
+      ...recoverySnapshot(normalizedState),
+      continuePrompt: continuePrompt ?? normalizedState.pendingContinuePrompt,
     },
     phase: 'pending',
     owner: null,
@@ -1590,6 +1691,7 @@ function hasSessionPayload(state) {
     state &&
     (state.keep !== undefined ||
       state.goal !== undefined ||
+      state.docs !== undefined ||
       state.constraints !== undefined ||
       state.role !== undefined ||
       state.board !== undefined ||
@@ -1601,12 +1703,14 @@ function hasSessionPayload(state) {
 
 const MIGRATABLE_SESSION_KEYS = [
   'paused',
+  'role',
+  'docs',
   'goal',
   'constraints',
-  'role',
   'board',
   'keep',
   'keepUpdatedAt',
+  'initPrompted',
   'armImmediateInject',
   'peakContextTokens',
   'lastContextTokens',
@@ -1677,9 +1781,11 @@ function readRawSessionState(conversationId, env, host, includeDefaultRole = tru
       autoGoal: undefined,
       goal: undefined,
       role: defaultRole,
+      docs: undefined,
       board: undefined,
       keep: undefined,
       keepUpdatedAt: undefined,
+      initPrompted: false,
       armImmediateInject: false,
       peakContextTokens: 0,
       lastContextTokens: 0,
@@ -1772,7 +1878,7 @@ export function saveSessionState(conversationId, state, env = process.env, host 
   cleanupExpiredTicketReceipts(env, host, nowMs);
   return withSessionRoute(conversationId, env, host, () => {
     const baseline = loadedSessions.get(state) || {};
-    const refresh = ['goal', 'constraints', 'keep', 'keepUpdatedAt'].some(key => !isDeepStrictEqual(state[key], baseline[key]));
+    const refresh = ['role', 'docs', 'goal', 'constraints', 'keep', 'keepUpdatedAt', 'board'].some(key => !isDeepStrictEqual(state[key], baseline[key]));
     const file = commitSessionState(conversationId, state, env, host, nowMs, (base, changes, original) => {
       const next = mergeSessionChanges(base, changes, original, conversationId, env, host);
       if (refresh && next.pendingCompact?.ticket && !next.pendingCompact.consumedAt) {
@@ -2028,22 +2134,28 @@ function hasPlainAppHandoverHeader(text) {
 export function extractCleanUserRequest(rawText) {
   if (typeof rawText !== 'string') return '';
   const appBody = appPromptText(rawText);
+  const goalMarks = [GOAL_MARK, LEGACY_GOAL_MARK];
+  const stopMarks = [DOCS_MARK, CONSTRAINTS_MARK, KEEP_MARK, LEGACY_KEEP_MARK, '【续跑指令】', '【压缩前预设的压后续跑指令】'];
   if (appBody.startsWith(APP_HANDOVER_HEADER)) {
     if (!hasPlainAppHandoverHeader(appBody) && !parseAppHandoverHeader(appBody)) return '';
     const body = appBody.replace(/\r\n/g, '\n');
-    const goalStart = body.indexOf(`\n${GOAL_MARK}\n`);
-    const afterGoal = body.slice(goalStart + GOAL_MARK.length + 2);
-    const end = afterGoal.search(new RegExp(`\\n\\n(?:${CONSTRAINTS_MARK}|${KEEP_MARK})(?:\\n|$)`));
-    const keepStart = end < 0 ? -1 : goalStart + GOAL_MARK.length + 2 + end;
-    const goal = goalStart < 0 || keepStart < 0 ? '' : body.slice(goalStart + GOAL_MARK.length + 2, keepStart).trim();
-    return goal === '（未记录）' ? '' : [...goal].slice(0, 1500).join('');
+    for (const mark of goalMarks) {
+      const marker = `\n${mark}\n`;
+      const goalStart = body.indexOf(marker);
+      if (goalStart < 0) continue;
+      const afterGoal = body.slice(goalStart + marker.length);
+      const end = afterGoal.search(new RegExp(`\\n\\n(?:${stopMarks.join('|')})(?:\\n|$)`));
+      const goal = (end < 0 ? afterGoal : afterGoal.slice(0, end)).trim();
+      return goal === '（未记录）' ? '' : [...goal].slice(0, 1500).join('');
+    }
+    return '';
   }
   const m = rawText.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   const body = (m ? m[1] : rawText).trim();
   if (!body || /^\/compact\b/i.test(body) || (!m && recoverySummary(body))) return '';
   if (body.startsWith('<environment_context>') || body.startsWith('<permissions instructions>')) return '';
   if (HANDOVER_PROMPT_HEADER_RE.test(body)) {
-    const goalMatch = body.match(/【本会话不可丢失的总目标】\s*\r?\n([\s\S]*?)(?:\r?\n\r?\n(?:【|―――)|$)/);
+    const goalMatch = body.match(/(?:【目标】|【本会话不可丢失的总目标】)\s*\r?\n([\s\S]*?)(?:\r?\n\r?\n(?:【|―――)|$)/);
     const extracted = goalMatch ? goalMatch[1].trim() : '';
     if (!extracted || extracted === '（未记录）') return '';
     return [...extracted].slice(0, 1500).join('');
@@ -3352,278 +3464,108 @@ function readResolvedRoleRecoveryFiles(role, resolved, fallbackToEntry = true) {
   return [card, !card?.ok && fallbackToEntry && read('入口', entryPath)].filter(Boolean);
 }
 
-function projectRootForBoard(board) {
-  const directory = path.dirname(path.resolve(board));
-  for (let current = directory; ; current = path.dirname(current)) {
-    const name = path.basename(current);
-    if ((process.platform === 'win32' ? name.toLowerCase() : name) === 'docs') return path.dirname(current);
-    if (current === path.dirname(current)) return directory;
-  }
-}
-
-function mapText(value) {
-  return typeof value === 'string' ? value
-    .replace(/(["'\x60])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\r\n]*?\1/giu, '〔路径〕')
-    .replace(/(\b(?!file:)[a-z][a-z0-9+.-]+:\/\/[^\s"'“”‘’\x60<>()\[\]，。；、]+)|(?<![\w./\\])(?:file:\/\/\/?|[a-z]:[\\/]|[\\/])[^\s"'“”‘’\x60<>()\[\]，。；、]+/giu,
-      (_match, url) => url && /^https?:\/\//i.test(url) ? url : '〔路径〕')
-    .replace(/(?<![0-9a-f])(?:[0-9a-f]{16,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-f])/gi, '〔标识〕')
-    .replace(/[\s\p{Cc}\u2028\u2029]+/gu, ' ').trim() : '';
-}
-
-const mapNodeCategories = new Map([
-  ['indigo', [0, '定案']], ['violet', [0, '硬约束']], ['rose', [0, '硬约束']],
-  ['amber', [1, '卡点']], ['blue', [2, '在途']], ['emerald', [4, '已验']],
-]);
-
-function projectMapOutline({ canvas, nodes, name }) {
-  const title = mapText(canvas.title) || name;
-  const summary = mapText(canvas.summary);
-  const groups = new Map(nodes.filter(node => node.kind === 'group' && node.id)
-    .map(node => [node.id, mapText(node.title)]));
-  const rows = nodes.map(node => {
-    const [priority, label] = mapNodeCategories.get(node.color) ?? [3, node.kind === 'group' ? '分组' : '待办'];
-    const group = groups.get(node.group);
-    const text = [mapText(node.title), mapText(node.summary), mapText(node.badge)].filter(Boolean).join(' · ');
-    return { priority, text: label + '｜' + (group ? group + ' / ' : '') + text };
-  }).sort((a, b) => a.priority - b.priority);
-  const heading = [title, summary].filter(Boolean).join(' — ');
-  const all = [heading, ...rows.map(row => row.text)];
-  if (all.length <= 24 && all.reduce((size, line) => size + line.length + 1, -1) <= 1200) {
-    return { text: all.join('\n'), complete: true };
-  }
-  if (rows.length && heading.length > 200) all[0] = heading.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, '') + '…';
-
-  let verified = rows.filter(row => row.priority === 4).length;
-  const folded = () => '已验｜另有 ' + verified + ' 项';
-  const lines = [];
-  let available = 1200;
-  for (const [i, line] of all.entries()) {
-    const isVerified = i > 0 && rows[i - 1].priority === 4;
-    if (isVerified) verified--;
-    const reserve = verified > 0 ? folded().length + 1 : 0;
-    const room = available - reserve;
-    if (lines.length >= (reserve ? 23 : 24) || room < 2 || (isVerified && line.length > room)) {
-      if (isVerified) verified++;
-      break;
-    }
-    const part = line.length <= room ? line : line.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
-    lines.push(part);
-    available -= part.length + 1;
-    if (part !== line) break;
-  }
-  if (verified) lines.push(folded());
-  return { text: lines.join('\n'), complete: false };
-}
-
-function selectProjectMap(maps, board) {
-  if (!maps.length) return;
-  board = board.trimStart().replaceAll('\\', '/');
-  const byRecency = (a, b) => b.mtimeMs - a.mtimeMs ||
-    (a.shortPath < b.shortPath ? -1 : a.shortPath > b.shortPath ? 1 : 0);
-  const first = board.split(/\r?\n/, 1)[0];
-  const phase = /(?:^|[^a-z0-9_])(grill|plan|doing|end)(?![a-z0-9_])/iu.exec(first);
-  const gate = phase?.[1].toLowerCase();
-  let references = board;
-  if (phase) {
-    const end = phase.index + phase[0].length;
-    const start = end - phase[1].length;
-    const before = first.slice(0, start);
-    const after = first.slice(end);
-    const statusWord = /^\s*(?:#{1,6}\s*)?$|[-·]\s*$|(?:阶段|关口|stage|phase)\s*[:：=]?\s*$/iu.test(before) ||
-      /^\s*(?:阶段|关口|关|stage\b|phase\b)/iu.test(after);
-    if (statusWord && !/["'\x60“‘「『《〈【[(（]/u.test(before.slice(-1))) {
-      references = board.slice(0, start) + ' ' + board.slice(end);
-    }
-  }
-  const names = new Map();
-  for (const map of maps) {
-    for (const name of new Set([map.name, mapText(map.canvas.title)].filter(Boolean))) {
-      names.set(name, (names.get(name) || 0) + 1);
-    }
-  }
-  const pointer = (name, text = board) => {
-    if (!name) return false;
-    const continuesName = /[\p{L}\p{N}_./·-]/u;
-    for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
-      const end = at + name.length;
-      const sentenceEnd = text[end] === '.' && (end + 1 === text.length || /\s/u.test(text[end + 1]));
-      if ((!continuesName.test(text.charAt(at - 1)) || text.endsWith('.map/maps/', at)) &&
-          (!continuesName.test(text.charAt(end)) || sentenceEnd)) return true;
-    }
-    return false;
-  };
-  const rank = map => {
-    const stem = map.shortPath.slice(0, -5);
-    if (pointer(map.shortPath) || map.folder && pointer(stem)) return 5;
-    if ([map.name, mapText(map.canvas.title)].some(name => names.get(name) === 1 &&
-        (pointer(name + '.json') || pointer(name, name.toLowerCase() === gate ? references : board)))) return 4;
-    if (!gate) return 0;
-    const exact = map.name === gate || map.name.startsWith(gate + '·');
-    const inStage = map.folder && first.includes(map.folder);
-    if (exact && inStage) return 3;
-    if (exact && map.folder) return 2;
-    if (exact || new RegExp('(?:^|[^a-z0-9_])' + gate + '(?![a-z0-9_])', 'i').test(map.name)) return inStage ? 2 : 1;
-    return 0;
-  };
-  const ranked = maps.map(map => ({ map, rank: rank(map) }));
-  const highest = Math.max(...ranked.map(row => row.rank));
-  if (highest) return ranked.filter(row => row.rank === highest).map(row => row.map).sort(byRecency)[0];
-  const specific = maps.filter(map => map.name !== '总览');
-  return specific.length === 1 ? specific[0] : maps.sort(byRecency)[0];
-}
-
-function readProjectMap(projectRoot, board, workspaceRoot) {
-  if (typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot)) return;
-  try {
-    const maps = path.join(projectRoot, '.map', 'maps');
-    if (!fs.lstatSync(maps, { throwIfNoEntry: false })?.isDirectory()) return;
-    const directory = fs.realpathSync(maps);
-    const relative = typeof workspaceRoot === 'string' && path.isAbsolute(workspaceRoot)
-      ? path.relative(workspaceRoot, projectRoot) : undefined;
-    const inWorkspace = relative !== undefined && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
-    const expected = inWorkspace ? path.join(fs.realpathSync(workspaceRoot), relative) : projectRoot;
-    if (path.relative(path.join(expected, '.map', 'maps'), directory)) return;
-    const candidates = [];
-    let scanned = 0;
-    function scan(folder) {
-      const entries = fs.readdirSync(path.join(directory, folder), { withFileTypes: true });
-      entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-      for (const entry of entries) {
-        if (scanned >= 32) break;
-        const { name } = entry;
-        if (name.startsWith('.') || entry.isSymbolicLink() || mapText(name) !== name.replace(/ +/g, ' ')) continue;
-        if (!folder && entry.isDirectory()) {
-          try { scan(name); } catch { /* Unreadable folder. */ }
-          continue;
-        }
-        if (!entry.isFile() || !name.endsWith('.json')) continue;
-        scanned++;
-        const shortPath = folder ? folder + '/' + name : name;
-        const file = path.join(directory, shortPath);
-        let fd;
-        try {
-          // Check the opened file's identity before reading through a possibly renamed directory.
-          const expected = fs.lstatSync(file);
-          if (!expected.isFile() || expected.size > 256 * 1024 || path.relative(file, fs.realpathSync(file))) continue;
-          fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-          const stat = fs.fstatSync(fd);
-          if (!stat.isFile() || stat.dev !== expected.dev || stat.ino !== expected.ino || stat.size > 256 * 1024) continue;
-          const raw = Buffer.alloc(stat.size + 1);
-          const count = fs.readSync(fd, raw);
-          if (count !== stat.size) continue;
-          const source = raw.subarray(0, count);
-          const canvas = JSON.parse(source.toString('utf8').replace(/^\uFEFF/, ''));
-          const nodes = Array.isArray(canvas?.nodes) ? canvas.nodes.filter(node =>
-            node && (mapText(node.title) || mapText(node.summary) || mapText(node.badge))) : [];
-          if (!nodes.length && !mapText(canvas?.summary)) continue;
-          candidates.push({ name: name.slice(0, -5), folder, shortPath, canvas, nodes, source, mtimeMs: stat.mtimeMs });
-        } catch { /* Incomplete or unreadable canvas. */ }
-        finally { if (fd !== undefined) fs.closeSync(fd); }
-      }
-    }
-    scan('');
-    const selected = selectProjectMap(candidates, board);
-    if (selected) return { shortPath: selected.shortPath, ...projectMapOutline(selected),
-      version: crypto.createHash('sha256').update(selected.source).digest('hex').slice(0, 8) };
-  } catch { /* The catalog is optional. */ }
-}
-
 export function buildWorkspaceRecovery(state, env = process.env, {
-  includePaths = false, fallbackToEntry = true, workspaceRoot,
+  includePaths = true,
 } = {}) {
   const blocks = [];
   const parts = [];
   let hasStage = false;
   const role = resolveSessionRole(state, env);
-  const roleFiles = role && resolveRoleFiles(role, env);
-  const completeness = complete => complete ? '完整' : '节选';
-  const add = (label, file, displayName, text, version, complete = true, chars = [...text].length, note) => {
-    const name = includePaths ? file : displayName;
-    blocks.push(`――― ${label}（${name}｜版本 ${version}｜${completeness(complete)}）―――\n${text}`);
-    parts.push({ label, path: file, displayName, version, complete, chars, ok: true, ...(note && { note }) });
-  };
-  const relative = file => path.relative(roleFiles.skillRoot, file).split(path.sep).join('/');
-  if (roleFiles) {
-    for (const { label, path: file, ok, text, error, version } of readResolvedRoleRecoveryFiles(role, roleFiles, fallbackToEntry)) {
-      if (ok) add(label, file, relative(file), text, version);
-      else parts.push({ label, ...(file ? { path: file } : {}), chars: 0, ok: false, note: error });
-    }
-  }
-
   const board = resolveSessionBoard(state, env);
-  let boardText = '';
-  if (board) {
-    const boardRes = safeReadTextFile(board, undefined, { versioned: true });
-    if (boardRes.ok) {
-      boardText = boardRes.text;
-      const rolePath = parts.find(part => part.ok && part.label === `角色卡 ${role}`)?.path;
-      const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
-      const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
-      if (rolePath && stage) {
-        const stagePath = path.join(roleFiles.skillRoot, 'team', role.trim(), `${stage}.md`);
-        const stageRes = safeReadTextFile(stagePath, roleFiles.skillRoot, { versioned: true });
-        if (stageRes.ok && stageRes.text.trim()) {
-          const label = `阶段单关 ${role}/${stage}`;
-          add(label, stagePath, relative(stagePath), stageRes.text, stageRes.version);
-          hasStage = true;
+  const formatPath = (file, root) => (includePaths || !root
+    ? file.replaceAll('\\', '/')
+    : path.relative(root, file).split(path.sep).join('/'));
+
+  if (role) {
+    const pointers = [];
+    const slug = resolveRoleSlug(role, env);
+    const roleFiles = slug ? resolveRoleFiles(slug, env) : undefined;
+    if (roleFiles?.configured && roleFiles.rolePath && !roleFiles.roleError) {
+      const cardRes = safeReadTextFile(roleFiles.rolePath, roleFiles.skillRoot);
+      if (cardRes.ok) {
+        pointers.push(`角色卡: ${formatPath(roleFiles.rolePath, roleFiles.skillRoot)}`);
+        if (board) {
+          const boardRes = safeReadTextFile(board);
+          if (boardRes.ok) {
+            const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
+            const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
+            if (stage) {
+              const stagePath = path.join(roleFiles.skillRoot, 'team', slug, `${stage}.md`);
+              const stageRes = safeReadTextFile(stagePath, roleFiles.skillRoot);
+              if (stageRes.ok && stageRes.text.trim()) {
+                pointers.push(`当前关: ${formatPath(stagePath, roleFiles.skillRoot)}`);
+                hasStage = true;
+              }
+            }
+          }
         }
       }
-      const limit = positiveInteger(env.COMPACT_SWITCH_BOARD_LIMIT, BOARD_LIMIT);
-      const top = boardTop(boardRes.text, limit);
-      add('看板顶', board, path.basename(board), top.text, boardRes.version, top.complete, top.chars,
-        top.isCut ? `超过 ${limit} 字已截断` : undefined);
-    } else {
-      parts.push({ label: '看板顶', path: board, chars: 0, ok: false, note: boardRes.error });
     }
-  } else if (state.board) {
-    parts.push({ label: '看板顶', path: state.board, chars: 0, ok: false, note: '看板须为普通文件，不能是目录' });
+    const roleLine = pointers.length ? `${role}（${pointers.join('；')}）` : role;
+    blocks.push(`${ROLE_MARK}\n${roleLine}`);
+    parts.push({ label: '角色', chars: [...roleLine].length, ok: true });
   }
-  const map = readProjectMap(board ? projectRootForBoard(board) : workspaceRoot, boardText, workspaceRoot);
-  if (map) add('项目活图', map.shortPath, map.shortPath, map.text, map.version, map.complete);
-  const files = parts.filter(part => part.ok).map(({ label, displayName, version, complete }) =>
-    `${label}（${displayName}，版本 ${version}，${completeness(complete)}）`);
-  if (files.length) blocks.unshift(`【已原样注入文件清单】角色：${role || '未绑'}｜${files.join('；')}`);
+
+  const docLines = Array.isArray(state.docs)
+    ? state.docs.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+    : [];
+  const seenKeys = new Set(docLines.map(docPathKey).filter(Boolean));
+  if (board) {
+    const boardDisplay = includePaths ? board.replaceAll('\\', '/') : path.basename(board);
+    const boardKey = docPathKey(board);
+    if (!seenKeys.has(boardKey)) {
+      docLines.push(`进度看板: ${boardDisplay}`);
+      if (boardKey) seenKeys.add(boardKey);
+    }
+  }
+  if (docLines.length) {
+    const docsText = docLines.join('\n');
+    blocks.push(`${DOCS_MARK}\n${docsText}`);
+    parts.push({ label: '文档与地图', chars: [...docsText].length, ok: true });
+  }
+
   return { blocks, parts, hasStage };
 }
 
 export function buildResidentPayload(state, env = process.env, {
   includeContinuePrompt = true,
-  restore = false,
   transcript,
-  includeWorkspacePaths = false,
+  includeWorkspacePaths = true,
   workspaceRoot,
 } = {}) {
   const blocks = [];
   const parts = [];
   const recorded = state.lastRecoveryTokenUsage;
-  const compactionRecovery = restore && (recorded || state.compactionCount > 0 || transcript?.hasCompletedCompaction);
-  const keepChars = state.keep ? [...state.keep].length : 0;
 
-  const effectiveGoal = state.goal || (compactionRecovery && !keepChars && !isFutureAideManagedCli(env) ? state.autoGoal : undefined);
-  if (effectiveGoal) {
-    blocks.push(`${GOAL_MARK}\n${effectiveGoal}`);
-    parts.push({ label: '总目标', chars: [...effectiveGoal].length, ok: true });
+  const workspace = buildWorkspaceRecovery(state, env, { includePaths: includeWorkspacePaths, workspaceRoot });
+  blocks.push(...workspace.blocks);
+  parts.push(...workspace.parts);
+
+  const goal = typeof state.goal === 'string' && state.goal.trim() ? state.goal : '';
+  if (goal) {
+    blocks.push(`${GOAL_MARK}\n${goal}`);
+    parts.push({ label: '目标', chars: [...goal].length, ok: true });
   }
 
   if (state.constraints?.length) {
     const text = state.constraints.join('\n');
     blocks.push(`${CONSTRAINTS_MARK}\n${text}`);
-    parts.push({ label: '用户硬约束与禁做项', chars: [...text].length, ok: true });
+    parts.push({ label: '硬约束', chars: [...text].length, ok: true });
   }
 
-  if (keepChars) {
+  const keep = typeof state.keep === 'string' ? state.keep.trim() : '';
+  if (keep) {
     blocks.push(`${KEEP_MARK}\n${state.keep}`);
-    parts.push({ label: '自留原话(keep)', chars: keepChars, ok: true });
+    parts.push({ label: '补充', chars: [...state.keep].length, ok: true });
   }
 
-  if (includeContinuePrompt && state.pendingContinuePrompt) {
-    blocks.push(`【压缩前预设的压后续跑指令】\n${state.pendingContinuePrompt}`);
-    parts.push({ label: '压后续跑指令', chars: [...state.pendingContinuePrompt].length, ok: true });
+  const customContinue = typeof state.pendingContinuePrompt === 'string' && state.pendingContinuePrompt.trim()
+    ? state.pendingContinuePrompt
+    : '';
+  if (includeContinuePrompt && customContinue) {
+    blocks.push(`【续跑指令】\n${customContinue}`);
+    parts.push({ label: '续跑指令', chars: [...customContinue].length, ok: true });
   }
-
-  const workspace = buildWorkspaceRecovery(state, env, { includePaths: includeWorkspacePaths, workspaceRoot });
-  blocks.push(...workspace.blocks);
-  parts.push(...workspace.parts);
 
   const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
   const current = recovery?.afterTokenStepIndex !== undefined &&
@@ -3637,35 +3579,33 @@ export function buildResidentPayload(state, env = process.env, {
 export function cleanContinuePrompt(continuePrompt) {
   return typeof continuePrompt === 'string' && continuePrompt.trim()
     ? continuePrompt.trim()
-    : '请按恢复的【压缩前要求原样保留的话】中的“下一步第一件事”直接继续推进';
+    : '按恢复的角色、文档路径、目标与补充直接继续推进';
 }
 
 export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt } = {}) {
-  const cleanContinue = cleanContinuePrompt(continuePrompt).replace(/\s+/g, ' ');
+  const custom = typeof continuePrompt === 'string' && continuePrompt.trim()
+    ? continuePrompt.trim().replace(/\s+/g, ' ')
+    : '';
+  const tail = custom ? `随后${custom}` : '随后按恢复记录直接继续';
 
   if (host === 'codex') {
-    return `/compact 请在摘要中重点保留本会话总目标、用户硬约束、已完成进展与未竟事项。压缩完成后第一步请立即调用 compact_switch_status({ restore: true }) 原样取回磁盘锁存的完整【总目标 + 用户硬约束 + keep 自留原话 + 角色卡 + 看板顶】，随后${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
+    return `/compact 摘要保留核心进展与待办。压缩后首步调 compact_switch_status({ restore: true }) 取回已保存的角色、文档路径、目标与补充，${tail}（切勿立即重复调 compact_switch_compact）。`;
   }
 
-  if (host === 'claude') {
-    return `/compact 请在摘要中重点保留本会话总目标、用户硬约束、已完成进展与未竟事项。压缩完成后会自动恢复已保存的内容，${cleanContinue}（切勿立即再次调用 compact_switch_compact）。`;
-  }
-
-  return `/compact 请在摘要中重点保留本会话总目标、用户硬约束、已完成进展与未竟事项。压缩完成后 PreInvocation 钩子会自动注回总目标、用户硬约束与 keep 原话，${cleanContinue}（刚完成原地压缩恢复，切勿立即再次重复调用 compact_switch_compact）。`;
+  return `/compact 摘要保留核心进展与待办。压缩后会自动恢复已保存的角色、文档路径、目标与补充，${tail}（切勿立即重复调 compact_switch_compact）。`;
 }
 
 export function buildHandoverPrompt({ conversationId, state, env = process.env, workspaceRoot }) {
-  const resident = buildResidentPayload(state, env, { workspaceRoot });
+  const resident = buildResidentPayload(state, env, { includeContinuePrompt: true, workspaceRoot });
   const ownerId = antigravityOwnerIdFor(conversationId);
   const adoptHint = ownerId
-    ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 将原会话名下的运行中/空闲成员、worktree 与团队黑板整包过户到本会话（若未派团队或返回 \`agent-not-found\` 则忽略）。`
+    ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 接管成员与黑板（未派团队或返回 \`agent-not-found\` 则忽略）。`
     : '';
   return [
     `【压缩开关 · 主动换新接力会话】（接棒自原会话 \`${conversationId}\`）`,
-    resident.text ||
-      `${GOAL_MARK}\n${state.goal || '（未记录）'}\n\n${KEEP_MARK}\n${state.keep || ''}`,
+    ...(resident.text ? [resident.text] : []),
     ...(adoptHint ? [adoptHint] : []),
-    '请直接从上方【压缩前要求原样保留的话】中的“下一步第一件事”无缝继续推进，无需重复寒暄。',
+    '请按上方记录继续推进。',
   ].join('\n\n');
 }
 
@@ -3679,19 +3619,20 @@ export function buildHandoverPrompt({ conversationId, state, env = process.env, 
 export function buildAppHandoverPrompt({ job }) {
   const { conversationId, opRef, state } = job;
   if (!isAppConversationId(conversationId) || !APP_JOB_ID_RE.test(opRef)) throw new TypeError('Invalid App handover source');
-  const continuePrompt = typeof state.continuePrompt === 'string' && state.continuePrompt.trim()
+  const customContinue = typeof state.continuePrompt === 'string' && state.continuePrompt.trim()
     ? state.continuePrompt
-    : cleanContinuePrompt();
-  // Older jobs may already have sent this exact body. Keep their wire text stable.
-  const legacyGoal = job.createIntent || job.targetAttempt ? state.autoGoal : undefined;
-  const goal = job.handoverGoal ?? (state.goal || legacyGoal);
+    : '';
+  const goal = typeof job.handoverGoal === 'string' && job.handoverGoal.trim()
+    ? job.handoverGoal
+    : (typeof state.goal === 'string' && state.goal.trim() ? state.goal : '');
+  const keep = typeof state.keep === 'string' && state.keep.trim() ? state.keep : '';
   return [
     `${APP_HANDOVER_HEADER}\n原会话无法原地压缩，已自动换新会话接续`,
-    `${GOAL_MARK}\n${goal || '（未记录）'}`,
-    ...(state.constraints?.length ? [`${CONSTRAINTS_MARK}\n${state.constraints.join('\n')}`] : []),
-    `${KEEP_MARK}\n${state.keep ?? ''}`,
     ...(job.handoverWorkspace ? [job.handoverWorkspace] : []),
-    `【压缩前预设的压后续跑指令】\n${continuePrompt}`,
+    ...(goal ? [`${GOAL_MARK}\n${goal}`] : []),
+    ...(state.constraints?.length ? [`${CONSTRAINTS_MARK}\n${state.constraints.join('\n')}`] : []),
+    ...(keep ? [`${KEEP_MARK}\n${keep}`] : []),
+    ...(customContinue ? [`【续跑指令】\n${customContinue}`] : []),
   ].join('\n\n');
 }
 
@@ -3826,11 +3767,11 @@ function registerAppHandoverTarget({ conversationId, ticket, owner, newConversat
       if (target.appHandover && (pendingHook || target.appHandover.firstPromptDeliveredAtMs !== undefined)) return null;
       const merged = { ...target, conversationId: newConversationId, host: 'antigravity' };
       for (const key of APP_RECOVERY_FIELDS) {
-        if (key === 'goal' && target.autoGoal !== undefined) continue;
         if (key === 'keepUpdatedAt' && target.keep !== undefined) continue;
         if (key === 'board' && target.role && target.role !== job.state.role) continue;
         if (target[key] === undefined && job.state[key] !== undefined) merged[key] = job.state[key];
       }
+      merged.initPrompted = true;
       merged.appHandover = {
         sourceConversationId: conversationId,
         sourceTicket: job.ticket,
@@ -4389,14 +4330,15 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     if (isRegularFile(sessionFilePath(handoverSourceId, env, 'antigravity'))) {
       const sourceState = readRawSessionState(handoverSourceId, env, 'antigravity');
       if (state.goal === undefined) state.goal = sourceState.goal;
+      if (state.docs === undefined && Array.isArray(sourceState.docs)) state.docs = sourceState.docs;
       if (state.constraints === undefined) state.constraints = sourceState.constraints;
-      if (!state.autoGoal) state.autoGoal = sourceState.autoGoal;
       if (!state.board && sourceState.board && (!state.role || state.role === sourceState.role)) state.board = sourceState.board;
       if (!state.role && sourceState.role) state.role = sourceState.role;
       if (!state.keep && sourceState.keep) {
         state.keep = sourceState.keep;
         state.keepUpdatedAt = sourceState.keepUpdatedAt || new Date(nowMs).toISOString();
       }
+      state.initPrompted = true;
       if (!state.pendingHandoverCleanup) {
         const opts = sourceState.pendingHandoverOptions || {};
         const nextMode = opts.cleanupOld === 'delete' || opts.cleanupOld === 'keep' ? opts.cleanupOld : 'archive';
@@ -4420,13 +4362,6 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
     }
     state.handoverFrom = handoverSourceId;
     state.handoverInheritedAt = new Date(nowMs).toISOString();
-    dirty = true;
-  }
-
-  const candidateGoal = (!automaticHandover || state.appHandover ? transcript.firstUserRequest : '') ||
-    extractInitialUserGoal(lastInput);
-  if (!managed && !state.autoGoal && candidateGoal) {
-    state.autoGoal = candidateGoal;
     dirty = true;
   }
 
@@ -4648,6 +4583,14 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   const host = 'antigravity';
   const current = resident?.currentContextTokens ?? transcript.latestContextTokens;
   const aboveHard = contextWatermark(current, host, undefined, env).hard;
+  let initHint = '';
+  if (!compactionReason && !slashInput && !automaticHandover && !state.initPrompted) {
+    state.initPrompted = true;
+    dirty = true;
+    if (!hasSavedMemory(state, env) && !aboveHard && current <= HIGH_CONTEXT_TOKENS[host]) {
+      initHint = INIT_HINT;
+    }
+  }
   const checkWarning = actualCompaction || (!aboveHard && current <= HIGH_CONTEXT_TOKENS[host]) ||
     (canRecover && (resident || freshTelemetry));
   const warningTokens = actualCompaction ? 0 : current;
@@ -4687,7 +4630,7 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
   }
   const missed = native?.endpoint === 'antigravity' && !appCandidate && !isManagedSingleTurnCli(env)
     ? claimAppCompactMiss({ conversationId, env, nowMs }) : '';
-  const text = [warning, resident?.text, missed].filter(Boolean).join('\n\n');
+  const text = [initHint, warning, resident?.text, missed].filter(Boolean).join('\n\n');
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
 }
 
@@ -5420,13 +5363,14 @@ export async function performProactiveHandover({
       {
         conversationId: newId,
         paused: false,
-        autoGoal: state.autoGoal,
+        role: state.role,
+        docs: state.docs,
         goal: state.goal,
         constraints: state.constraints,
-        role: state.role,
         board: state.board,
         keep: state.keep,
         keepUpdatedAt: new Date().toISOString(),
+        initPrompted: true,
         peakContextTokens: 0,
         compactionCount: 0,
         ...(conversationId ? { handoverFrom: conversationId } : {}),

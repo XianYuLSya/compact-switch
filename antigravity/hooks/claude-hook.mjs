@@ -4,8 +4,8 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
-  armPendingCompactTicket, bindClaudeTurnInput, buildResidentPayload, compactExecutableAvailable, contextWatermark,
-  hasDispatchedCompact, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
+  INIT_HINT, armPendingCompactTicket, bindClaudeTurnInput, buildResidentPayload, compactExecutableAvailable, contextWatermark,
+  hasDispatchedCompact, hasSavedMemory, highContextWarning, inspectHostTranscript, isClaudeSessionId, isManagedSingleTurnCli,
   recordConfirmedCompactions, resolveClaudeExecutable, resolveClaudeTranscriptPath, resolveHomeDir, reusableCompactTicket,
   sameClaudePath, settleCompactWorker, startClaudeTurn, updateClaudeSessionState,
   updateHighWaterWarning,
@@ -47,8 +47,8 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
 
   const result = updateClaudeSessionState(id, env, (state, { writable }) => {
     if (event === 'PreCompact') {
-      return state.goal || state.autoGoal || state.keep || state.constraints?.length
-        ? 'Preserve the session goal, user constraints, progress and the next action in the compaction summary.' : undefined;
+      return hasSavedMemory(state, env)
+        ? 'Preserve core progress and next steps in the compaction summary.' : undefined;
     }
     if (nativeProbe) return;
 
@@ -120,7 +120,6 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       state.claudeLaunch.turn = { ...turn, beforeInputStep: input?.stepIndex ?? -1,
         ...(flushedInput && { inputStepIndex: input.stepIndex }), compactStep: transcript.lastCompactStepIndex,
         noAutomaticCompact: Boolean(stage) || /^\s*\//.test(prompt) };
-      if (!prompt.startsWith('/')) state.autoGoal ||= transcript.firstUserRequest || prompt;
     }
 
     const boundary = transcript.compactBoundary;
@@ -151,19 +150,24 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
     let text;
     if (clean || recovered || (event === 'UserPromptSubmit' && state.armImmediateInject)) {
       const recovery = deliveryMatches && delivery.snapshot ? delivery.snapshot : state;
-      text = buildResidentPayload({ ...recovery, goal: recovery.goal || recovery.autoGoal }, env, {
+      text = buildResidentPayload(recovery, env, {
         includeContinuePrompt: false, workspaceRoot: cwd,
       }).text;
       if (recovered) {
         state.lastClaudeRecoveryBoundary = boundary;
         state.compactionCount += 1;
       }
-      if (text || clean) {
-        if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
+      if (clean || (deliveryMatches && delivery.boundary === boundary && recovered)) delivery.delivered = true;
+      if (text || clean || recovered) {
         state.armImmediateInject = false;
       }
     }
-    const additionalContext = [accepted ? highContextWarning(transcript.latestContextTokens, 'claude', undefined, env, true) : warning,
+    let initHint = '';
+    if (promptSubmit && !stage && !state.paused && !turn.noAutomaticCompact && !clean && !recovered && !state.initPrompted) {
+      state.initPrompted = true;
+      if (!hasSavedMemory(state, env) && !warning && !accepted) initHint = INIT_HINT;
+    }
+    const additionalContext = [initHint, accepted ? highContextWarning(transcript.latestContextTokens, 'claude', undefined, env, true) : warning,
       text].filter(Boolean).join('\n\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
   }, { allowReadOnly: event === 'UserPromptSubmit' || event === 'SessionStart' || event === 'PreCompact' }) ?? {};

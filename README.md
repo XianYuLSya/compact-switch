@@ -1,22 +1,24 @@
 # compact-switch（压缩开关）
 
-让 Agent 保存目标与后续所需信息、一键压缩上下文并原样恢复的工具（Antigravity / Codex / Claude Code 通用）。
+让 Agent 用极简指针保存角色、文档/地图路径、目标与补充要点，一键压缩上下文并干净恢复的工具（Antigravity / Codex / Claude Code 通用）。
 
 ## 解决什么问题
 
-任务推进中，前期排查、试错和讨论的过程一旦走完，留着只会白占上下文、干扰后续判断；但直接 `/compact` 又容易把总目标、关键红线和下一步安排压丢。
+任务推进中，前期排查、试错和讨论的过程一旦走完，留着只会白占上下文、干扰后续判断；但直接 `/compact` 又容易把角色、文档/地图入口、核心目标和关键进展压丢。如果把全文、看板或地图节选整段塞进恢复通知，又会浪费大量上下文且与磁盘真源脱节。
 
-`compact-switch` 提供一条精简技能说明和两个工具。手头步骤做完且旧记录已无用时，可以保存目标、硬约束和后续所需信息，再发起压缩。压缩后会话会收到保存的原文。
+`compact-switch` 改为极简路径指针模式：对话首次使用提示先存三要素（角色、带用途标注的文档/地图路径、一句话目标），可分批记录也可跳过，空白项不显示；后续可随时补充极简 `docs` / `keep`。压缩后只恢复紧凑指针卡，具体细则直接按路径现读。
 
 ## Agent 工具与恢复
 
 | 入口 | Agent 看到的内容 | 调用返回 |
 | --- | --- | --- |
-| MCP `compact_switch_status` / Claude SDK `mcp__compact-switch__status`（`goal?`, `constraints?`, `keep?`, `restore?`） | `保存或取回目标、硬约束与后续所需` | `已保存` / 原样内容 |
-| MCP `compact_switch_compact({ keep?, goal?, constraints? })` | `保存后续所需信息并自动压缩续跑` | `停止后自动压缩续跑` |
-| Claude SDK `mcp__compact-switch__compact({ keep?, goal?, constraints? })` | `保存后续所需信息并自动压缩` | `停止后自动压缩` |
+| MCP `compact_switch_status` / Claude SDK `mcp__compact-switch__status`（`role?`, `docs?`, `goal?`, `keep?`, `restore?`） | `首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容` | `已保存` / 极简指针卡 |
+| MCP `compact_switch_compact({ role?, docs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩续跑` | `停止后自动压缩续跑` |
+| Claude SDK `mcp__compact-switch__compact({ role?, docs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩` | `停止后自动压缩` |
 
-初次设置或用户明确变更时更新 `goal` 与 `constraints`。执行中只把后续所需信息写入 `keep`。例如 `compact_switch_status({ constraints: ["保留现有接口路径"] })` 返回 `已保存`。省略 `constraints` 保留原值，传 `[]` 清空。压后或受管换窗恢复时，硬约束随目标恢复。
+- **极简三要素**：`role`（角色名，中英文均可）、`docs`（文档/地图路径数组，每条写明「用途: 路径」防压后不认识，自动追加并按路径去重，传 `[]` 清空）、`goal`（一句话目标）。
+- **分批补充与跳过**：所有字段均可选，省略保留已存、空串（或 `docs: []`）清除，空白项不在恢复卡中显示。后续可随时通过 `keep` 补充极简要点（不死卡字数，但须极简且文中路径须写明用途、禁抄大段正文）。
+- 仅恢复四块精简指针（`【角色】` / `【文档与地图】` / `【目标】` / `【补充】`），不再灌入角色卡全文、看板正文或活图节选。旧会话遗留的 `constraints` 后台静默兼容恢复。
 
 Antigravity 和 Codex 的软线为 180,000 tokens，Claude 为 140,000。硬线取宿主硬线和窗口的 85% 两者中的较低值，默认 Antigravity 和 Codex 为 250,000，Claude 为 200,000。默认窗口 Antigravity 为 512,000、Claude 为 1,000,000。Codex 读取 rollout 中的窗口，独立 Claude SDK 读取宿主窗口。提示显示已用量、上限、比例和余量，窗口未知时仅显示已用量及未知的上限和余量。
 
@@ -37,7 +39,7 @@ node compact-switch/antigravity/install.mjs
 
 ## 可选进阶与测试
 
-- **团队看板与角色常驻（可选）** 通过 `~/.agents/compact-switch/config.json` 或环境变量绑定项目看板和角色卡。Node 插件支持 `roleAliases` 自定义岗位前缀，以及 `COMPACT_SWITCH_BOARD` 显式绑定看板。受管子岗的看板需显式绑定，换窗按角色继承。常驻与恢复文本列出已注入文件的逻辑文件名、角色、8 位 SHA-256 内容指纹和 `完整` / `节选` 标记。
+- **角色目录与可选绑定** 通过 `~/.agents/compact-switch/config.json` 或环境变量（`COMPACT_SWITCH_SKILL_DIR`、`COMPACT_SWITCH_ROLE`、`COMPACT_SWITCH_BOARD`）可为角色自动附带 1 行角色卡/当前关路径指针，不灌入正文。Node 插件支持 `roleAliases` 自定义岗位前缀。
 - **运行测试**：Node 用 `node --test "antigravity/tests/*.test.mjs"`。独立 Claude SDK 用 `claude plugin test .`。
 
 ## 交流

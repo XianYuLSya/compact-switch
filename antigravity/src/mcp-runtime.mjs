@@ -234,23 +234,34 @@ const cardResource = {
   _meta: { ui: { prefersBorder: true } },
 };
 
-const constraintsSchema = { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' };
+const roleSchema = {
+  type: 'string',
+  description: '角色名，中英文均可，可选；省略保留已存，空串清除',
+};
+const docsSchema = {
+  type: 'array',
+  items: { type: 'string' },
+  description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+};
+const goalSchema = {
+  type: 'string',
+  description: '一句话核心目标，可选；省略保留已存，空串清除',
+};
+const keepSchema = {
+  type: 'string',
+  description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+};
 const MODEL_TOOLS = [
   {
     name: 'compact_switch_status',
-    description: '保存或取回目标、硬约束与后续所需',
+    description: '首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容',
     inputSchema: {
       type: 'object',
       properties: {
-        constraints: constraintsSchema,
-        goal: {
-          type: 'string',
-          description: '总目标，仅用户改时更新，空串清除',
-        },
-        keep: {
-          type: 'string',
-          description: '后续要用的关键信息',
-        },
+        role: roleSchema,
+        docs: docsSchema,
+        goal: goalSchema,
+        keep: keepSchema,
         restore: {
           type: 'boolean',
           description: '取回已保存内容',
@@ -260,19 +271,14 @@ const MODEL_TOOLS = [
   },
   {
     name: 'compact_switch_compact',
-    description: '保存后续所需信息并自动压缩续跑',
+    description: '可选更新角色、文档路径、目标或极简补充，并自动压缩续跑',
     inputSchema: {
       type: 'object',
       properties: {
-        constraints: constraintsSchema,
-        keep: {
-          type: 'string',
-          description: '后续要用的关键信息，省略用已存',
-        },
-        goal: {
-          type: 'string',
-          description: '总目标，仅用户改时更新，空串清除',
-        },
+        role: roleSchema,
+        docs: docsSchema,
+        goal: goalSchema,
+        keep: keepSchema,
       },
     },
     _meta: {
@@ -367,11 +373,6 @@ export function createMcpRuntime(core, {
     };
   }
 
-  function compactKeep(args, state) {
-    const keep = args.keep === undefined ? state.keep : args.keep;
-    return typeof keep === 'string' && keep.trim() ? keep : undefined;
-  }
-
   const appNow = appTiming.nowMs ?? Date.now;
 
   function settleReceipt(key, reason) {
@@ -446,7 +447,7 @@ export function createMcpRuntime(core, {
   async function requestAppCompact(conversationId, args, automatic, existingOnly = false) {
     if (!conversationId) return appReply(false, { reason: 'native_id_missing' });
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
-    const continuePrompt = typeof args.continuePrompt === 'string' ? args.continuePrompt : cleanContinuePrompt();
+    const continuePrompt = requestedContinue;
     const directory = core.appCompactDirectory(env);
     const automaticTurnKey = automatic && `${automatic.endpoint}:${automatic.turn}`;
     let autoHost;
@@ -467,8 +468,9 @@ export function createMcpRuntime(core, {
         if (!autoHost?.generation ||
             core.appCompactOwnerIsCurrent(autoHost, Date.parse(autoHost.observedAt)) !== true) return {};
       }
-      const keep = compactKeep(args, state) ?? (automatic ? state.keep ?? '' : undefined);
       const changed = applyUpdates(state, args);
+      const keep = typeof args.keep === 'string' ? args.keep : state.keep;
+      const hasPayload = Boolean(automatic || core.hasSavedMemory({ ...state, ...(typeof keep === 'string' ? { keep } : {}) }, env));
       const transcript = core.readAppCompactTranscript({ conversationId, env });
       if (automatic) {
         const input = transcript.lastExplicitInput;
@@ -484,21 +486,22 @@ export function createMcpRuntime(core, {
           !core.appCompactLifecycleReason(active, appNow(), {})) {
         if (automatic && (active.automaticTurn && active.automaticTurn !== automatic.turn ||
           state.pendingCompact?.appInputStepIndex !== transcript.lastExplicitInput?.stepIndex)) return {};
-        if (typeof args.keep === 'string' && keep !== undefined) {
-          state.keep = keep;
+        if (typeof args.keep === 'string') {
+          state.keep = args.keep;
           state.keepUpdatedAt = new Date(appNow()).toISOString();
+          state.initPrompted = true;
         }
-        if (changed || typeof args.keep === 'string' && keep !== undefined) saveSessionState(conversationId, state, env, 'antigravity');
+        if (changed || typeof args.keep === 'string') saveSessionState(conversationId, state, env, 'antigravity');
         const job = core.readAppCompactJob({ conversationId, env });
         return { job, keepChars: [...(job.state.keep ?? '')].length };
       }
-      if ((existingOnly && !replaced) || keep === undefined) return {};
-      state.autoGoal ||= transcript.firstUserRequest || undefined;
+      if ((existingOnly && !replaced) || !hasPayload) return {};
       state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
       const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
       const nowMs = Math.max(appNow(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
-      state.keep = keep;
+      state.keep = typeof keep === 'string' ? keep : '';
       state.keepUpdatedAt = new Date(nowMs).toISOString();
+      state.initPrompted = true;
       state.pendingContinuePrompt = requestedContinue;
       state.lastRecoveryModelStepIndex = null;
       state.pendingCompact = {
@@ -540,7 +543,7 @@ export function createMcpRuntime(core, {
       }
     } catch (err) {
       if (automatic) return false;
-      if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
+      if (err instanceof TypeError || /^(?:role|docs|board|MCP)/.test(err.message)) throw err;
       return appReply(false, { conversationId, reason: 'request_not_saved' });
     }
     if (automatic) {
@@ -643,11 +646,13 @@ export function createMcpRuntime(core, {
     if (!directory) return false;
     try {
       const board = resolveSessionBoard(state, env);
+      const role = resolveSessionRole(state, env);
+      const docs = Array.isArray(state.docs) && state.docs.length ? state.docs : undefined;
       const constraints = state.constraints?.length ? state.constraints : undefined;
-      const workspace = buildWorkspaceRecovery(state, env, { fallbackToEntry: false, workspaceRoot });
+      const workspace = buildWorkspaceRecovery(state, env, { workspaceRoot });
       const roleCard = [
-        ...(constraints ? [`${core.CONSTRAINTS_MARK}\n${constraints.join('\n')}`] : []),
         ...workspace.blocks,
+        ...(constraints ? [`${core.CONSTRAINTS_MARK}\n${constraints.join('\n')}`] : []),
       ].join('\n\n');
       writeJsonAtomically(path.join(directory, 'compact-switch-request.json'), {
         version: 1,
@@ -662,8 +667,13 @@ export function createMcpRuntime(core, {
         continuePrompt: args.continuePrompt || null,
         keepChars,
         recovery: {
-          goal: typeof state.goal === 'string' ? state.goal : '', keep: state.keep, roleCard,
-          ...(constraints && { constraints }), ...(board && { board }),
+          ...(role && { role }),
+          ...(docs && { docs }),
+          goal: typeof state.goal === 'string' ? state.goal : '',
+          keep: state.keep ?? '',
+          roleCard,
+          ...(constraints && { constraints }),
+          ...(board && { board }),
         },
         requestedAt: new Date().toISOString(),
       });
@@ -723,22 +733,21 @@ export function createMcpRuntime(core, {
     */
   function applyUpdates(state, args) {
     const constraints = args.constraints === undefined ? undefined : core.normalizeConstraints(args.constraints);
-    let nextRole;
+    const nextDocs = args.docs === undefined ? undefined : core.mergeDocs(state.docs, args.docs);
+    const hasRole = args.role !== undefined;
+    const nextRole = hasRole ? (core.normalizeRoleInput(args.role) || undefined) : undefined;
     let nextBoard;
     let nextGoal;
     let nextPaused;
 
-    if (typeof args.role === 'string' && args.role.trim()) {
-      const r = args.role.trim();
-      if (!/^[A-Za-z0-9_-]+$/.test(r)) {
-        throw new Error('role 只能包含字母、数字、下划线或连字符。');
-      }
-      nextRole = r;
+    if (args.board !== undefined) {
+      if (typeof args.board !== 'string') throw new TypeError('board 须为文件路径字符串。');
+      nextBoard = args.board.trim() ? validateAndResolveBoardPath(args.board) : undefined;
     }
-    if (typeof args.board === 'string' && args.board.trim()) {
-      nextBoard = validateAndResolveBoardPath(args.board);
+    if (args.goal !== undefined) {
+      if (typeof args.goal !== 'string') throw new TypeError('goal 须为字符串，空串清除。');
+      nextGoal = args.goal;
     }
-    if (typeof args.goal === 'string') nextGoal = args.goal;
     if (typeof args.paused === 'boolean') {
       nextPaused = args.paused;
     }
@@ -748,11 +757,15 @@ export function createMcpRuntime(core, {
       state.constraints = constraints;
       changed = true;
     }
-    if (nextRole !== undefined && state.role !== nextRole) {
+    if (nextDocs !== undefined && !isDeepStrictEqual(state.docs ?? [], nextDocs)) {
+      state.docs = nextDocs;
+      changed = true;
+    }
+    if (hasRole && state.role !== nextRole) {
       state.role = nextRole;
       changed = true;
     }
-    if (nextBoard !== undefined && state.board !== nextBoard) {
+    if (args.board !== undefined && state.board !== nextBoard) {
       state.board = nextBoard;
       changed = true;
     }
@@ -764,6 +777,7 @@ export function createMcpRuntime(core, {
       state.paused = nextPaused;
       changed = true;
     }
+    if (changed) state.initPrompted = true;
     return changed;
   }
 
@@ -782,16 +796,18 @@ export function createMcpRuntime(core, {
       host === 'codex'
         ? '开启（真实 rollout Token 直读 + CLI/App 自主触发 /compact + restore 一键原样恢复）'
         : host === 'antigravity'
-          ? '开启（自动捕获首轮目标 + 高水位预警 + 自动检测压缩并原样恢复）'
+          ? '开启（首用提示三要素 + 高水位预警 + 自动检测压缩并原样恢复）'
           : '开启';
 
+    const docsCount = Array.isArray(state.docs) ? state.docs.length : 0;
     const lines = [
       `压缩开关（${hostTitle} v${PLUGIN_VERSION}）${transcript.model ? `｜模型：${transcript.model}` : ''}`,
       `- 当前上下文用量：${ctxStr}`,
       `- 守护状态：${state.paused ? '已暂停' : guardDesc}`,
-      `- 锁定总目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
-      `- 角色 / 看板：role=${resolveSessionRole(state, env) ?? '未报'} ｜ 看板${resolveSessionBoard(state, env) ? '已设' : '未设'}`,
-      `- 自留原话（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
+      `- 角色：${resolveSessionRole(state, env) ?? '未设'}`,
+      `- 文档与地图：${docsCount ? `已存 ${docsCount} 条` : '未设'}${resolveSessionBoard(state, env) ? '（另绑看板）' : ''}`,
+      `- 核心目标：${state.goal ? `${[...state.goal].slice(0, 100).join('')}${[...state.goal].length > 100 ? '…' : ''}` : '未设'}`,
+      `- 极简补充（keep）：${state.keep ? `已存（${[...state.keep].length} 字，更新于 ${state.keepUpdatedAt ?? '未知'}）` : '未存'}`,
       ...(host === 'antigravity'
         ? [
             `- 已拦截恢复压缩次数：${state.compactionCount || 0}`,
@@ -851,8 +867,9 @@ export function createMcpRuntime(core, {
       throw new Error('Claude Code did not provide a session ID.');
     }
     if (name === 'compact_switch_status') {
-      const writesState = typeof args.goal === 'string' || typeof args.keep === 'string' || args.constraints !== undefined || typeof args.role === 'string' ||
-        typeof args.board === 'string' || typeof args.paused === 'boolean';
+      const writesState = args.role !== undefined || args.docs !== undefined || args.goal !== undefined ||
+        typeof args.keep === 'string' || args.constraints !== undefined || args.board !== undefined ||
+        typeof args.paused === 'boolean';
       const readOrUpdate = () => {
           const state = loadSessionState(convId, env, host);
           const changed = applyUpdates(state, args);
@@ -860,6 +877,7 @@ export function createMcpRuntime(core, {
           if (writesKeep) {
             state.keep = args.keep;
             state.keepUpdatedAt = new Date().toISOString();
+            state.initPrompted = true;
           }
           if (changed || writesKeep) saveSessionState(convId, state, env, host);
           const recovery = host === 'codex' && args.restore === true ? core.claimCodexRecovery(convId, env, transcript) : {};
@@ -902,16 +920,17 @@ export function createMcpRuntime(core, {
       prepared = core.updateSessionTransaction(convId, env, host, state => {
         const activeApp = host === 'antigravity' && core.isAppConversationId(convId) && core.readAppCompactJob({ conversationId: convId, env });
         if (mode === 'compact' && activeApp && activeApp.finishedAtMs === undefined) return { routeApp: true };
-        if (!managed && !state.autoGoal && transcript.firstUserRequest) state.autoGoal = transcript.firstUserRequest;
         state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
         applyUpdates(state, args);
         const reusable = mode === 'compact' && !managed && core.reusableCompactTicket(state, transcript, env);
-        const keep = compactKeep(args, state);
-        if (!reusable && (!keep || (mode === 'compact' && !managed && core.hasDispatchedCompact(state, transcript, env)))) return;
+        const keep = typeof args.keep === 'string' ? args.keep : state.keep;
+        const hasPayload = core.hasSavedMemory({ ...state, ...(typeof keep === 'string' ? { keep } : {}) }, env);
+        if (!reusable && (!hasPayload || (mode === 'compact' && !managed && core.hasDispatchedCompact(state, transcript, env)))) return;
         const now = new Date().toISOString();
-        if (!reusable || typeof args.keep === 'string' && keep !== undefined) {
-          state.keep = keep;
+        if (!reusable || typeof args.keep === 'string') {
+          state.keep = typeof keep === 'string' ? keep : '';
           state.keepUpdatedAt = now;
+          state.initPrompted = true;
         }
         if (reusable) {
           if (!reusable.consumedAt) core.refreshCompactTicketSnapshot(reusable, state);
@@ -945,7 +964,7 @@ export function createMcpRuntime(core, {
         return { state, pending };
       });
     } catch (err) {
-      if (err instanceof TypeError || /^(?:role|board|MCP)/.test(err.message)) throw err;
+      if (err instanceof TypeError || /^(?:role|docs|board|MCP)/.test(err.message)) throw err;
       return { content: [{ type: 'text', text: unavailable }] };
     }
     if (!prepared) return { content: [{ type: 'text', text: unavailable }] };

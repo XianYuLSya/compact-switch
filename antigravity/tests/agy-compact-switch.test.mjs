@@ -108,145 +108,55 @@ function workspaceText(role, files) {
   ].join('\n\n');
 }
 
-test('project map stays in the bound project and ranks board pointers before stage and recency', t => {
-  const workspaceRoot = testDirectory(t, 'cs-map-');
-  const env = { HOME: workspaceRoot, USERPROFILE: workspaceRoot };
-  const project = path.join(workspaceRoot, 'docs', 'component');
-  const board = path.join(project, 'docs', 'progress', 'board.md');
-  fs.mkdirSync(path.dirname(board), { recursive: true });
-  const write = (root, name, canvas) => {
-    const file = path.join(root, '.map', 'maps', name);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const raw = '\uFEFF' + JSON.stringify(canvas) + '\r\n';
-    fs.writeFileSync(file, raw);
-    return createHash('sha256').update(raw).digest('hex').slice(0, 8);
-  };
-  write(workspaceRoot, 'outer.json', { summary: 'Outer project' });
-  fs.writeFileSync(board, '# Release-doing阶段');
-  const recover = (bound = board) => buildResidentPayload({ board: bound }, env, { workspaceRoot }).text;
-  assert.doesNotMatch(recover(), /Outer project/);
-  write(project, '总览.json', { summary: 'overview' });
-  write(project, 'Release/doing·delivery.json', { title: 'Delivery', summary: 'active stage' });
-  write(project, 'Old/doing·previous.json', { summary: 'old stage' });
-  write(project, 'Release/empty.json', { title: 'Empty', nodes: [{}] });
-  write(project, '.notes/hidden.json', { summary: 'Hidden' });
-  write(project, 'Release/.order.json', { summary: 'Hidden' });
-  fs.symlinkSync(path.join(workspaceRoot, '.map', 'maps'), path.join(project, '.map', 'maps', 'linked'), 'junction');
-  const version = write(project, 'Old/review.json', { title: 'Review', nodes: [
-    { id: 'g', kind: 'group', title: 'Storage' },
-    { title: 'shipped', color: 'emerald' }, { title: 'staged', color: 'blue', group: 'g' },
-    { title: 'blocked', color: 'amber' }, { title: 'approved', color: 'indigo', summary: 'keep format' },
-    { title: 'queued' },
-  ] });
-  assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜版本 [0-9a-f]{8}｜完整）/);
-  fs.writeFileSync(board, '# Release-doing阶段\n# Links\n`Old/review`');
-  const text = recover();
-  assert.ok(text.includes(`项目活图（Old/review.json｜版本 ${version}｜完整）`));
-  assert.match(text, /approved.*keep format[\s\S]*blocked[\s\S]*Storage.*staged[\s\S]*queued[\s\S]*shipped/);
-  assert.equal(text.includes(workspaceRoot), false);
-  assert.doesNotMatch(text, /Outer project|Hidden/);
-  fs.writeFileSync(board, '画布：review.json');
-  assert.match(recover(), /项目活图（Old\/review\.json｜/);
-  fs.writeFileSync(board, '# Release-doing stage\nCurrent map: review.json.');
-  assert.match(recover(), /项目活图（Old\/review\.json｜/);
-  fs.writeFileSync(board, '# Release-doing stage\nNote: review.json.bak');
-  assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜/);
-  fs.writeFileSync(board, '无指针');
-  const stamp = new Date(2000000000000);
-  for (const name of ['Release/doing·delivery.json', 'Old/review.json', 'Release/empty.json']) {
-    fs.utimesSync(path.join(project, '.map', 'maps', name), stamp, stamp);
-  }
-  assert.match(recover(), /项目活图（Old\/review\.json｜/);
-  // File systems with fractional millisecond precision retain the newer revision.
-  const recent = path.join(project, '.map', 'maps', 'Release', 'doing·delivery.json');
-  fs.utimesSync(recent, 2000000000.0008, 2000000000.0008);
-  if (fs.statSync(recent).mtimeMs > stamp.getTime()) assert.match(recover(), /项目活图（Release\/doing·delivery\.json｜/);
-  assert.match(recover(path.join(project, 'missing.md')), /Outer project/);
-});
-
-test('a flat board selects its own non-overview map and publishes only semantic fields', t => {
-  const root = testDirectory(t, 'cs-flat-map-');
-  const project = path.join(root, 'child');
-  const maps = path.join(project, '.map', 'maps');
-  const board = path.join(project, 'status.md');
-  fs.mkdirSync(maps, { recursive: true });
-  fs.writeFileSync(board, 'Project status');
-  const internal = createHash('sha256').update('private test value').digest('hex');
-  fs.writeFileSync(path.join(maps, 'tasks.json'), JSON.stringify({
-    summary: 'Active decisions vscode://file/R:/example/review.md https://example.org/guide', nodes: [{ title: 'Capacity', color: 'violet',
-      summary: 'Document ' + board, badge: internal, id: internal, detailFile: 'outside-note' }],
-  }));
-  const overview = path.join(maps, '总览.json');
-  fs.writeFileSync(overview, '{"summary":"Overview"}');
-  fs.utimesSync(overview, new Date(2000000000000), new Date(2000000000000));
-  const resident = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root });
-  assert.match(resident.text, /项目活图（tasks\.json｜[\s\S]*Active decisions[\s\S]*Capacity/);
-  for (const secret of [internal, board, 'R:/example/review.md', 'outside-note', 'Overview']) assert.equal(resident.text.includes(secret), false);
-  assert.match(resident.text, /https:\/\/example\.org\/guide/);
-  const linked = path.join(root, 'linked');
-  fs.symlinkSync(project, linked, 'junction');
-  const aliased = buildResidentPayload({ board: path.join(linked, 'status.md') }, { HOME: root }, { workspaceRoot: root });
-  assert.doesNotMatch(aliased.text, /Active decisions/);
-  const named = 'Release  notes.json';
-  fs.writeFileSync(path.join(maps, named), JSON.stringify({ summary: 'Overview '.repeat(180),
-    nodes: [{ badge: 'Approved', color: 'indigo' }] }));
-  fs.writeFileSync(board, named);
-  const excerpt = buildResidentPayload({ board }, { HOME: root }, { workspaceRoot: root }).text;
-  assert.match(excerpt, /项目活图（Release  notes\.json｜版本 [a-f0-9]{8}｜节选）[\s\S]*Approved/);
-});
-
-test('a stage heading preserves an explicit reference on the same line and keeps session keys private', t => {
-  const root = testDirectory(t, 'cs-map-reference-');
-  const maps = path.join(root, '.map', 'maps');
-  const board = path.join(root, 'status.md');
-  const hash = createHash('sha256').update('sample session').digest('hex').slice(0, 24);
-  const privateName = 'session-' + hash + '_review';
-  fs.mkdirSync(path.join(maps, 'doing'), { recursive: true });
-  fs.mkdirSync(path.join(maps, privateName));
-  fs.writeFileSync(path.join(maps, 'doing', 'doing·delivery.json'), '{"summary":"Current stage"}');
-  fs.writeFileSync(path.join(maps, 'doing.json'), JSON.stringify({ summary: 'Explicit map ' + privateName }));
-  fs.writeFileSync(path.join(maps, privateName, privateName + '.json'), '{"summary":"Private map"}');
-  const recover = heading => {
-    fs.writeFileSync(board, heading);
-    return core.buildWorkspaceRecovery({ board }, { HOME: root }, { workspaceRoot: root }).blocks.join('\n');
-  };
-  assert.match(recover('# doing'), /项目活图（doing\/doing·delivery\.json｜/);
-  for (const heading of ['# Release-doing阶段 当前活图「doing」', '# 当前活图《doing》', '# doing.json']) {
-    const text = recover(heading);
-    assert.match(text, /项目活图（doing\.json｜[\s\S]+Explicit map/);
-    assert.equal(text.includes(hash), false);
-  }
-  fs.unlinkSync(path.join(maps, 'doing.json'));
-  fs.unlinkSync(path.join(maps, 'doing', 'doing·delivery.json'));
-  assert.equal(recover('Status').includes(hash), false);
-});
-
-test('project map bounds scanning, folds verified work, and rejects a linked catalog ancestor', t => {
-  const workspaceRoot = testDirectory(t, 'cs-map-limit-');
+test('minimal pointer recovery supports Chinese/English roles, incremental docs dedupe, omits blank fields, and skips unsolicited map scans', async t => {
+  const workspaceRoot = testDirectory(t, 'cs-ptr-');
+  const env = { ...fixtureEnv, HOME: workspaceRoot, USERPROFILE: workspaceRoot, COMPACT_SWITCH_AGY_DIR: path.join(workspaceRoot, 'state') };
   const maps = path.join(workspaceRoot, '.map', 'maps');
-  const source = path.join(workspaceRoot, 'source');
-  fs.mkdirSync(path.join(source, 'maps'), { recursive: true });
-  fs.symlinkSync(source, path.dirname(maps), 'junction');
-  const recover = () => core.buildWorkspaceRecovery({}, { HOME: workspaceRoot }, { workspaceRoot }).blocks.at(-1) || '';
-  fs.writeFileSync(path.join(maps, 'foreign.json'), '{"summary":"Wrong scope"}');
-  assert.equal(recover(), '');
-  fs.unlinkSync(path.dirname(maps));
   fs.mkdirSync(maps, { recursive: true });
-  const file = path.join(maps, '01.json');
-  fs.writeFileSync(file, JSON.stringify({ title: 'Map', nodes: [
-    { title: 'Decision', color: 'rose' },
-    ...Array.from({ length: 40 }, (_, i) => ({ title: 'Verified ' + i, color: 'emerald' })),
-  ] }));
-  const block = recover();
-  assert.match(block, /项目活图（01\.json｜版本 [0-9a-f]{8}｜节选）/);
-  const outline = block.slice(block.indexOf('\n') + 1);
-  assert.ok(outline.length <= 1200 && outline.split('\n').length <= 24);
-  assert.match(outline, /Decision/);
-  assert.match(outline.split('\n').at(-1), /\d+\s*项/);
-  fs.writeFileSync(file, JSON.stringify({ summary: 'x'.repeat(256 * 1024) }));
-  for (let i = 2; i <= 32; i++) fs.writeFileSync(path.join(maps, String(i).padStart(2, '0') + '.json'), '{}');
-  fs.writeFileSync(path.join(maps, '33.json'), '{"summary":"over file limit"}');
-  assert.equal(recover(), '');
+  fs.writeFileSync(path.join(maps, 'focus.json'), '{"summary":"Should not auto-dump"}');
+
+  // Unsolicited .map/maps/ is never scanned into recovery
+  assert.equal(buildResidentPayload({}, env, { workspaceRoot }).text, '');
+
+  const runtime = createMcpRuntime(core, { env, cwd: workspaceRoot, argv: ['--host', 'codex'] });
+  const call = (name, args) => runtime.handleToolCall(name, args);
+
+  // Batch 1: save only Chinese role -> blank docs/goal/keep omitted
+  assertWireReply(await call('compact_switch_status', { role: '主控' }), '已保存');
+  assertWireReply(await call('compact_switch_status', { restore: true }), `${core.ROLE_MARK}\n主控`);
+
+  // Batch 2: append labeled docs & goal
+  assertWireReply(await call('compact_switch_status', {
+    docs: ['目标真源图: .map/maps/期1/grill.json', '总控图: .map/maps/期1/plan.json'],
+    goal: '完成极简指针改造',
+  }), '已保存');
+
+  // Batch 3: append new doc and update label for existing path (deduped by path)
+  assertWireReply(await call('compact_switch_status', {
+    docs: ['总控指挥台: .map/maps/期1/plan.json', '任务单: D:\\Work\\task.md'],
+  }), '已保存');
+
+  const expected = [
+    `${core.ROLE_MARK}\n主控`,
+    `${core.DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n总控指挥台: .map/maps/期1/plan.json\n任务单: D:\\Work\\task.md`,
+    `${core.GOAL_MARK}\n完成极简指针改造`,
+  ].join('\n\n');
+  assertWireReply(await call('compact_switch_status', { restore: true }), expected);
+  assert.equal(expected.includes('Should not auto-dump'), false);
+
+  // Compact succeeds with saved 3 essentials even without keep
+  const compacted = await call('compact_switch_compact', { mode: 'arm' });
+  assert.deepEqual(compacted.content, [{ type: 'text', text: '已保存' }]);
+
+  // Reject invalid docs / invalid role without corrupting saved state
+  await assert.rejects(call('compact_switch_status', { docs: ['非法\n换行'], goal: '不应覆盖' }), /docs/);
+  await assert.rejects(call('compact_switch_status', { role: '../escape', goal: '不应覆盖' }), /role/);
+  assertWireReply(await call('compact_switch_status', { restore: true }), expected);
+
+  // Clear all fields individually -> blank result
+  assertWireReply(await call('compact_switch_status', { role: '', docs: [], goal: '', keep: '' }), '已保存');
+  assertWireReply(await call('compact_switch_status', { restore: true }), '');
+  assertWireReply(await call('compact_switch_status', {}), '未保存');
 });
 
 test('missing custom entry follows the routing index only on a safe missing path', t => {
@@ -270,36 +180,19 @@ test('missing custom entry follows the routing index only on a safe missing path
   }
 });
 
-test('native hooks and Codex restore recover a map from the host workspace without a board', async t => {
-  const home = testDirectory(t, 'cs-workspace-');
-  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, 'codex'), CODEX_THREAD_ID: 'map-owner' };
-  const cwd = path.join(home, 'project');
-  const maps = path.join(cwd, '.map', 'maps');
-  fs.mkdirSync(maps, { recursive: true });
-  fs.writeFileSync(path.join(maps, 'focus.json'), '{"summary":"Workspace milestone"}');
-  const hook = (id, roots) => evaluateHookPayload({ conversationId: id, hookEventName: 'PreInvocation',
-    contextSummary: '<CONTEXT_SUMMARY>Current checkpoint</CONTEXT_SUMMARY>', ...roots }, env)
-    .injectSteps?.[0].systemMessage.systemMessage || '';
-  assert.match(hook('single-map', { workspacePaths: [cwd] }), /Workspace milestone/);
-  assert.match(hook('cwd-map', { cwd, workspacePaths: [home] }), /Workspace milestone/);
-  assert.doesNotMatch(hook('multi-map', { workspacePaths: [cwd, home] }), /Workspace milestone/);
-  const sessionDir = path.join(env.CODEX_HOME, 'sessions');
-  fs.mkdirSync(sessionDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionDir, 'rollout-map-owner.jsonl'), JSON.stringify({
-    type: 'session_meta', payload: { id: 'map-owner', cwd },
-  }) + '\n');
-  const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'codex'] });
-  const restore = await runtime.handleToolCall('compact_switch_status', { restore: true });
-  assert.match(restore.content[0].text, /项目活图（focus\.json｜[\s\S]*Workspace milestone/);
-  const cli = command => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), command, '--host', 'codex'],
-    { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true });
-  assert.equal(cli('restore').trimEnd(), restore.content[0].text);
-  assert.equal(JSON.parse(cli('status')).residentChars, [...restore.content[0].text].length);
-  const job = core.issueAppCompactJob({ conversationId: 'app-session', state: { keep: 'Continue' },
-    env, workspaceRoot: cwd });
-  const prompt = core.buildAppHandoverPrompt({ job });
-  assert.match(prompt, /项目活图（focus\.json｜[\s\S]*Workspace milestone/);
-  assert.equal(prompt.includes(cwd), false);
+test('first PreInvocation shows one-shot init hint when empty and stays silent when skipped or already saved', async t => {
+  const home = testDirectory(t, 'cs-init-hint-');
+  const env = { ...fixtureEnv, HOME: home, USERPROFILE: home, COMPACT_SWITCH_AGY_DIR: path.join(home, 'state') };
+  const first = evaluateHookPayload({ conversationId: 'fresh-1', hookEventName: 'PreInvocation', lastUserInput: '开始干活' }, env);
+  assert.equal(first.injectSteps[0].systemMessage.systemMessage, core.INIT_HINT);
+  // Second turn stays silent even if agent skipped saving
+  const second = evaluateHookPayload({ conversationId: 'fresh-1', hookEventName: 'PreInvocation', lastUserInput: '继续' }, env);
+  assert.deepEqual(second, {});
+
+  // Already-saved session never emits init hint
+  saveSessionState('saved-1', { role: 'Boss', goal: '已设目标' }, env);
+  const third = evaluateHookPayload({ conversationId: 'saved-1', hookEventName: 'PreInvocation', lastUserInput: '开始' }, env);
+  assert.deepEqual(third, {});
 });
 
 test('running stdio server reloads core, runtime, and card changes without a restart', { timeout: 12000 }, async t => {
@@ -344,40 +237,49 @@ test('running stdio server reloads core, runtime, and card changes without a res
     return notification ? undefined : waitFor(msg => msg.id === requestId);
   }
   const initial = await send('initialize');
-  assert.equal(initial.result.serverInfo.version, '1.4.0');
+  assert.equal(initial.result.serverInfo.version, '1.5.0');
   send('notifications/initialized', undefined, true);
   const published = (await send('tools/list')).result.tools;
+  const roleSchema = { type: 'string', description: '角色名，中英文均可，可选；省略保留已存，空串清除' };
+  const docsSchema = {
+    type: 'array',
+    items: { type: 'string' },
+    description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+  };
+  const goalSchema = { type: 'string', description: '一句话核心目标，可选；省略保留已存，空串清除' };
+  const keepSchema = {
+    type: 'string',
+    description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+  };
   assert.deepEqual(published.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), [
     {
       name: 'compact_switch_status',
-      description: '保存或取回目标、硬约束与后续所需',
+      description: '首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容',
       inputSchema: {
         type: 'object',
         properties: {
-          constraints: { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' },
-          goal: { type: 'string', description: '总目标，仅用户改时更新，空串清除' },
-          keep: { type: 'string', description: '后续要用的关键信息' },
+          role: roleSchema,
+          docs: docsSchema,
+          goal: goalSchema,
+          keep: keepSchema,
           restore: { type: 'boolean', description: '取回已保存内容' },
         },
       },
     },
     {
       name: 'compact_switch_compact',
-      description: '保存后续所需信息并自动压缩续跑',
+      description: '可选更新角色、文档路径、目标或极简补充，并自动压缩续跑',
       inputSchema: {
         type: 'object',
         properties: {
-          constraints: { type: 'array', items: { type: 'string' }, description: '硬约束，仅用户改时更新，空数组清除' },
-          keep: { type: 'string', description: '后续要用的关键信息，省略用已存' },
-          goal: { type: 'string', description: '总目标，仅用户改时更新，空串清除' },
+          role: roleSchema,
+          docs: docsSchema,
+          goal: goalSchema,
+          keep: keepSchema,
         },
       },
     },
   ]);
-  for (const { inputSchema } of published) {
-    assert.equal([...inputSchema.properties.goal.description].length, 16);
-    assert.equal([...inputSchema.properties.constraints.description].length, 17);
-  }
   const goal = '  总目标 😀\r\n\t第二行  ';
   const keep = ' 原样进展 \n  尾部  ';
   const emptyQuery = await send('tools/call', { name: 'compact_switch_status' });
@@ -414,11 +316,11 @@ test('running stdio server reloads core, runtime, and card changes without a res
   };
 
   let start = messages.length;
-  patchFile('src/core.mjs', "'1.4.0'", "'1.4.0-test-reload'");
+  patchFile('src/core.mjs', "'1.5.0'", "'1.5.0-test-reload'");
   await new Promise(resolve => setTimeout(resolve, 750)); // Cross the former 500 ms poll interval.
   assert.deepEqual(messages.slice(start), [], 'An idle server must not emit reload notifications');
   const status = await send('tools/call', { name: 'compact_switch_status', arguments: { diagnose: true } });
-  assert.match(status.result.content[0].text, /1\.4\.0-test-reload/);
+  assert.match(status.result.content[0].text, /1\.5\.0-test-reload/);
   expectChange(start, []);
 
   const baseUri = 'ui://compact-switch/compact-card.html';
@@ -451,16 +353,17 @@ test('running stdio server reloads core, runtime, and card changes without a res
   assert.equal(child.exitCode, null);
 });
 
-test('compact skill has a short description and two rules for tool use and stable recovery', () => {
+test('compact skill has a short description and three rules for minimal pointers and tool use', () => {
   const skill = fs.readFileSync(path.join(ROOT, 'skills', 'compact-switch', 'SKILL.md'), 'utf8');
   const match = /^---\r?\nname: compact-switch\r?\ndescription: ([^\r\n]+)\r?\n---\r?\n([\s\S]*)$/.exec(skill);
   assert.ok(match);
   assert.ok([...match[1]].length <= 20);
-  assert.equal(match[1], '压缩上下文并原样恢复进展');
-  assert.deepEqual(match[2].trim().split(/\r?\n/), [
-    '- 上下文水位高或旧记录无用时，收尾当前步骤后自调 `compact_switch_compact`，禁让用户手敲 `/compact`。',
-    '- `goal` 与 `constraints` 跨次常驻，仅初设或用户明确变更时更新。推进中只把后续所需写入 `keep`。',
-  ]);
+  assert.equal(match[1], '压缩上下文并原样恢复极简指针记忆');
+  const lines = match[2].trim().split(/\r?\n/);
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /首次使用.*compact_switch_status.*role.*docs.*goal/);
+  assert.match(lines[1], /docs.*keep.*用途/);
+  assert.match(lines[2], /compact_switch_compact.*\/compact/);
 });
 
 test('status and restore work in a read-only process and an interleaved status update cannot replay a ticket', async t => {
@@ -560,10 +463,10 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   const assertResident = result => {
     const text = result.injectSteps[0].systemMessage.systemMessage;
     assertRecoveryWithoutBilling(text);
-    for (const part of [goal, keep, '【压缩前预设的压后续跑指令】\n' + continuePrompt, '角色卡原话', '第一段']) {
+    for (const part of [goal, keep, '【续跑指令】\n' + continuePrompt, '角色卡:', '进度看板:']) {
       assert.ok(text.includes(part), `Missing recovery text: ${part}`);
     }
-    assert.doesNotMatch(text, /第二段/);
+    assert.doesNotMatch(text, /角色卡原话|第一段|第二段/);
   };
   const runtime = createMcpRuntime(core, { env, argv: [] });
   const arm = (id, clientSupportsMcpUi) => runtime.handleToolCall('compact_switch_compact',
@@ -626,24 +529,22 @@ test('PreInvocation restores a summary-only desktop turn and waits for an agy CH
   assertResident(runHook({ transcript_path: headingLog, prompt: '# Resuming from a compaction\nSome summary' }));
 });
 
-test('bare compaction can reuse the first request without turning a legacy handover into an explicit goal', async t => {
+test('bare compaction omits empty fields and explicit clears never resurrect scraped prompts', async t => {
   const home = testDirectory(t, 'cs-bare-goal-');
   const id = 'bare-goal';
   const env = { ...fixtureEnv, USERPROFILE: home, HOME: home, ANTIGRAVITY_CONVERSATION_ID: id };
   const transcriptPath = resolveTranscriptCandidates(id, undefined, env)[0];
   fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
   const append = entry => fs.appendFileSync(transcriptPath, JSON.stringify(entry) + '\n');
-  const original = '首条请求，仅供裸压缩';
+  const original = '首条请求，不应自动抓取';
   append({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 0, content: original });
   append({ type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 100000 });
   const runtime = createMcpRuntime(core, { env, argv: [] });
   const status = args => runtime.handleToolCall('compact_switch_status', args).then(res => res.content[0].text);
   assert.equal(await status({ restore: true }), '');
   append({ type: 'CHECKPOINT', step_index: 2 });
-  const recovered = evaluateHookPayload({ conversationId: id, transcriptPath }, env).injectSteps[0].systemMessage.systemMessage;
-  assertRecoveryWithoutBilling(recovered);
-  assert.ok(recovered.includes(original));
-  assert.ok((await status({ restore: true })).includes(original));
+  assert.deepEqual(evaluateHookPayload({ conversationId: id, transcriptPath }, env), {});
+  assert.equal(await status({ restore: true }), '');
   assert.equal(loadSessionState(id, env).goal, undefined);
 
   const keep = ' 逐字恢复 😀\r\n\t第二行  ';
@@ -658,11 +559,11 @@ test('bare compaction can reuse the first request without turning a legacy hando
   assert.equal(loadSessionState(id, env).goal, '再次设置');
   await status({ goal: '' });
   const cleared = await status({ restore: true });
-  assert.doesNotMatch(cleared, /再次设置|仅供裸压缩/);
+  assert.doesNotMatch(cleared, /再次设置|不应自动抓取/);
   assert.equal(cleared, `${core.KEEP_MARK}\n${keep}`);
 
   const source = loadSessionState('legacy-source', env);
-  Object.assign(source, { autoGoal: original, keep });
+  Object.assign(source, { keep, docs: ['任务单: docs/task.md'] });
   saveSessionState('legacy-source', source, env);
   const legacyPrompt = '【压缩开关 · 主动换新接力会话】（接棒自原会话 `legacy-source`）\n\n' +
     `${core.GOAL_MARK}\n${original}\n\n${core.KEEP_MARK}\n${keep}`;
@@ -671,15 +572,11 @@ test('bare compaction can reuse the first request without turning a legacy hando
   }, env).injectSteps[0].systemMessage.systemMessage;
   const inherited = loadSessionState('legacy-target', env);
   assert.equal(inherited.goal, undefined);
-  assert.equal(inherited.autoGoal, original);
-  assert.doesNotMatch(summary, /仅供裸压缩/);
+  assert.deepEqual(inherited.docs, ['任务单: docs/task.md']);
+  assert.doesNotMatch(summary, /不应自动抓取/);
   assert.ok(summary.endsWith(keep));
   const appJob = core.issueAppCompactJob({ conversationId: 'native-source', state: source, env });
-  assert.doesNotMatch(core.buildAppHandoverPrompt({ job: appJob }), /仅供裸压缩/);
-  const { handoverGoal, ...legacyJob } = appJob;
-  assert.doesNotMatch(core.buildAppHandoverPrompt({ job: legacyJob }), /仅供裸压缩/);
-  const dispatchedLegacyJob = { ...legacyJob, createIntent: { opRef: appJob.opRef } };
-  assert.ok(core.buildAppHandoverPrompt({ job: dispatchedLegacyJob }).includes(original));
+  assert.doesNotMatch(core.buildAppHandoverPrompt({ job: appJob }), /不应自动抓取/);
 });
 
 test('Codex MCP and CLI restore omit billing across rollout compaction while status retains metered input', async t => {
@@ -792,7 +689,7 @@ test('Codex reads both window events, and restore claims each confirmed checkpoi
     event('context_compacted', {});
     row('compacted', { message: 'same summary' });
     const restored = await status({ restore: true });
-    assert.match(restored, /【用户硬约束与禁做项】\n  禁止迁移数据 🧪 \n第二条\n\n【压缩前/);
+    assert.match(restored, /【用户硬约束与禁做项】\n  禁止迁移数据 🧪 \n第二条\n\n【补充】/);
     assert.doesNotMatch(restored, /换窗提醒|另开新会话/);
     assert.doesNotMatch(await status({ restore: true }), /换窗提醒|另开新会话/);
   }
@@ -1135,7 +1032,9 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
   const cli = (...args) => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), ...args],
     { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const original = path.join(home, 'verbatim-user-text.txt');
-  const saved = JSON.parse(cli('save', '--board', board, '--goal', original, '--keep', original));
+  const saved = JSON.parse(cli('save', '--role', '主控', '--doc', `参考单: ${original}`, '--board', board, '--goal', original, '--keep', original));
+  assert.equal(saved.role, '主控');
+  assert.deepEqual(saved.docs, [`参考单: ${original}`]);
   assert.equal(saved.goal, original);
   assert.equal(saved.hasBoard, true);
   assert.equal(saved.conversationId, undefined);
@@ -1143,8 +1042,8 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
   const status = cli('status');
   assert.ok(!status.includes(id) && !status.includes('generated-board.md'));
   const restored = cli('restore');
-  assert.ok(restored.includes(original) && restored.includes('# Archived board') && !restored.includes(board));
-  for (const args of [['save', '--constraint'], ['save', '--role', home], ['status', '--id', home], [home]]) {
+  assert.ok(restored.includes(original) && restored.includes('进度看板:') && !restored.includes('# Archived board'));
+  for (const args of [['save', '--constraint'], ['save', '--role', 'a\\b'], ['status', '--id', home], [home]]) {
     assert.throws(() => cli(...args), error => error.status === 1 && error.stderr &&
       !error.stderr.includes(home) && !/Error:|\n\s+at /.test(error.stderr));
   }
@@ -1205,6 +1104,7 @@ test('PreInvocation reads top-level USER_INPUT summaries and ignores quoted summ
   const hook = args => evaluateHookPayload({ conversation_id: id, transcript_path, lastUserInput: '', ...args }, env);
   const state = loadSessionState(id, env);
   state.peakContextTokens = 320000;
+  state.keep = 'saved progress';
   state.pendingContinuePrompt = 'resume after completion';
   saveSessionState(id, state, env);
   append({ step_index: 10, type: 'PLANNER_RESPONSE', input_tokens: 320000 });
@@ -1282,9 +1182,10 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   assert.equal(BOARD_LIMIT, 1500);
   assert.equal(boardTop(content).chars, 1500);
   assert.doesNotMatch(boardTop(content).text, new RegExp(content));
-  const payload = buildResidentPayload({ board }, { ...env, COMPACT_SWITCH_BOARD_LIMIT: '12' });
-  assert.equal(payload.parts[0].chars, 12);
-  assert.match(payload.parts[0].note, /12 字/);
+  const payload = buildResidentPayload({ board }, env);
+  assert.equal(payload.parts[0].label, '文档与地图');
+  assert.ok(payload.text.includes(`进度看板: ${board.replaceAll('\\', '/')}`));
+  assert.ok(!payload.text.includes('字'.repeat(20)));
 
   const runtime = createMcpRuntime(core, { env, argv: [] });
   const status = async () => (await runtime.handleToolCall('compact_switch_status', { diagnose: true })).content[0].text;
@@ -1294,7 +1195,7 @@ test('board defaults to 1500 characters and PreInvocation warns on crossing 180k
   }, env, now);
   const warning = tokens => ({ injectSteps: [{ systemMessage: { systemMessage: watermark(tokens) } }] });
   write(1, 179999);
-  assert.deepEqual(hook(), {});
+  assert.equal(hook().injectSteps[0].systemMessage.systemMessage, core.INIT_HINT);
   assert.ok(!(await status()).includes(highContextNotice));
   write(2, 180000);
   assert.deepEqual(hook(), {});
@@ -1383,25 +1284,19 @@ test('maps managed role prefixes and aliases with role boundaries and configured
     USERPROFILE: path.join(home, 'no-config'), HOME: path.join(home, 'no-config') }), 'builder');
 });
 
-test('resident and managed recovery prepend a custom entry and skip the default index when the role card exists', async t => {
+test('resident and managed recovery output minimal role path pointer without dumping entry or card bodies', async t => {
   const home = testDirectory(t, 'cs-role-entry-');
   const skillDir = path.join(home, 'workflow');
   const config = path.join(home, '.agents', 'compact-switch', 'config.json');
   const entry = path.join(skillDir, '全岗通用.md');
   const card = path.join(skillDir, 'team', 'builder', '角色.md');
-  const entryText = '  全岗通用原文\r\n第二行  ';
-  const cardText = '  角色卡原文\r\n第二行  ';
   fs.mkdirSync(path.dirname(config), { recursive: true });
   fs.mkdirSync(path.dirname(card), { recursive: true });
-  fs.writeFileSync(entry, entryText);
-  fs.writeFileSync(card, cardText);
+  fs.writeFileSync(entry, '全岗通用原文');
+  fs.writeFileSync(card, '角色卡原文');
   fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '纯索引');
-  const cases = [
-    ['全岗通用.md', [['入口', entry, entryText], ['角色卡 builder', card, cardText]]],
-    ['SKILL.md', [['角色卡 builder', card, cardText]]],
-    ['team/builder/角色.md', [['角色卡 builder', card, cardText]]],
-  ];
-  for (const [index, [entryFile, expected]] of cases.entries()) {
+  const expected = `${core.ROLE_MARK}\nbuilder（角色卡: ${card.replaceAll('\\', '/')}）`;
+  for (const [index, entryFile] of ['全岗通用.md', 'SKILL.md', 'team/builder/角色.md'].entries()) {
     const turn = path.join(home, `turn-${index}`);
     fs.mkdirSync(turn);
     fs.writeFileSync(config, JSON.stringify({ skillDir, entryFile, roleFilePattern: 'team/{role}/角色.md' }));
@@ -1410,34 +1305,31 @@ test('resident and managed recovery prepend a custom entry and skip the default 
       FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-builder', FUTUREAIDE_CALLER_ROLE: '后端执行师-销单1',
     };
     const resident = buildResidentPayload({}, env);
-    assert.deepEqual(resident.parts.map(({ label, path, ok }) => [label, path, ok]),
-      expected.map(([label, file]) => [label, file, true]), entryFile);
-    const workspace = workspaceText('builder', expected.map(([label, file, body]) =>
-      [label, path.relative(skillDir, file).split(path.sep).join('/'), body]));
-    assert.equal(resident.text, workspace, entryFile);
+    assert.equal(resident.text, expected, entryFile);
+    assert.doesNotMatch(resident.text, /全岗通用原文|角色卡原文|纯索引/);
 
     const runtime = createMcpRuntime(core, { env, cwd: home, argv: [] });
     const reply = await runtime.handleToolCall('compact_switch_compact', { keep: '下一步' });
     assert.equal(reply.structuredContent.managedRequestWritten, true, entryFile);
     const request = JSON.parse(fs.readFileSync(path.join(turn, 'compact-switch-request.json'), 'utf8'));
-    assert.equal(request.recovery.roleCard, workspace, entryFile);
+    assert.equal(request.recovery.roleCard, expected, entryFile);
   }
 });
 
-test('managed recovery retains explicit constraints and injects only the bound board and its stage', async t => {
+test('managed recovery retains explicit constraints and outputs minimal role, stage and board path pointers', async t => {
   const home = testDirectory(t, 'cs-managed-board-');
   const skill = path.join(home, 'workflow');
   const roleDir = path.join(skill, 'team', 'builder');
-  const role = '  builder role 原话\r\n';
-  const stage = '  stage 原话\r\n';
+  const roleFile = path.join(roleDir, 'ROLE.md');
+  const stageFile = path.join(roleDir, 'doing.md');
   const board = path.join(home, 'member.md');
   const boss = path.join(home, 'boss.md');
   const boardText = '# Work-doing\r\n当前看板\r\n# Previous\r\n隐藏历史';
   const goal = '  fixed goal ';
   const constraints = ['  原话硬约束 🧪  '];
   fs.mkdirSync(roleDir, { recursive: true });
-  fs.writeFileSync(path.join(roleDir, 'ROLE.md'), role);
-  fs.writeFileSync(path.join(roleDir, 'doing.md'), stage);
+  fs.writeFileSync(roleFile, 'builder role 原话');
+  fs.writeFileSync(stageFile, 'stage 原话');
   fs.writeFileSync(path.join(skill, 'SKILL.md'), 'Boss 总索引');
   fs.writeFileSync(boss, 'Boss 看板');
   fs.writeFileSync(board, boardText);
@@ -1450,9 +1342,16 @@ test('managed recovery retains explicit constraints and injects only the bound b
   await request().handleToolCall('compact_switch_status', { goal, constraints });
   await request().handleToolCall('compact_switch_compact', { keep: 'first action' });
   const read = () => JSON.parse(fs.readFileSync(path.join(turn, 'compact-switch-request.json'), 'utf8')).recovery;
-  assert.deepEqual(read(), { goal, constraints, keep: 'first action',
-    roleCard: [`${core.CONSTRAINTS_MARK}\n${constraints[0]}`,
-      workspaceText('builder', [['角色卡 builder', 'team/builder/ROLE.md', role]])].join('\n\n') });
+  assert.deepEqual(read(), {
+    role: 'builder',
+    goal,
+    constraints,
+    keep: 'first action',
+    roleCard: [
+      `${core.ROLE_MARK}\nbuilder（角色卡: ${roleFile.replaceAll('\\', '/')}）`,
+      `${core.CONSTRAINTS_MARK}\n${constraints[0]}`,
+    ].join('\n\n'),
+  });
 
   const bound = { COMPACT_SWITCH_BOARD: '\0bad', FUTUREAIDE_CALLER_BOARD: board };
   await request(bound).handleToolCall('compact_switch_compact', { keep: 'second action' });
@@ -1460,20 +1359,13 @@ test('managed recovery retains explicit constraints and injects only the bound b
   assert.equal(recovery.goal, goal);
   assert.deepEqual(recovery.constraints, constraints);
   assert.equal(recovery.board, board);
-  assert.match(recovery.roleCard, /【已原样注入文件清单】角色：builder/);
-  assert.match(recovery.roleCard, /阶段单关 builder\/doing（team\/builder\/doing\.md｜版本 [0-9a-f]{8}｜完整）/);
-  const boardVersion = createHash('sha256').update(boardText).digest('hex').slice(0, 8);
-  assert.ok(recovery.roleCard.includes(`看板顶（member.md｜版本 ${boardVersion}｜节选）`));
-  assert.doesNotMatch(recovery.roleCard, /隐藏历史|Boss|[0-9a-f]{32}/);
-  assert.ok(!recovery.roleCard.includes(home));
+  assert.ok(recovery.roleCard.includes(`${core.ROLE_MARK}\nbuilder（角色卡: ${roleFile.replaceAll('\\', '/')}；当前关: ${stageFile.replaceAll('\\', '/')}）`));
+  assert.ok(recovery.roleCard.includes(`${core.DOCS_MARK}\n进度看板: ${board.replaceAll('\\', '/')}`));
+  assert.doesNotMatch(recovery.roleCard, /builder role 原话|stage 原话|当前看板|隐藏历史|Boss/);
   assert.equal(core.resolveSessionBoard({ board }, { COMPACT_SWITCH_BOARD: boss }), board);
-  const cut = core.buildResidentPayload({}, { ...env, ...bound, COMPACT_SWITCH_BOARD_LIMIT: '5' });
-  assert.deepEqual(cut.parts.find(part => part.label === '看板顶'),
-    { label: '看板顶', path: board, displayName: 'member.md', version: boardVersion, complete: false, chars: 5, ok: true,
-      note: '超过 5 字已截断' });
 });
 
-test('role, board and paused status writes return only the save acknowledgement', async t => {
+test('role, docs, board and paused status writes return only the save acknowledgement', async t => {
   const home = testDirectory(t, 'cs-status-binding-');
   const board = path.join(home, 'board.md');
   const card = path.join(home, 'boss.md');
@@ -1484,29 +1376,30 @@ test('role, board and paused status writes return only the save acknowledgement'
   };
   const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'antigravity'] });
   const status = args => runtime.handleToolCall('compact_switch_status', args);
-  for (const args of [{ role: 'boss', board }, { role: 'boss' }, { board }, { paused: true }]) {
+  for (const args of [{ role: 'boss', board }, { role: 'boss' }, { docs: ['工单: docs/task.md'] }, { board }, { paused: true }]) {
     assert.deepEqual(await status(args), { content: [{ type: 'text', text: '已保存' }] });
   }
   const recovery = await status({ role: 'boss', restore: true });
-  assert.match(recovery.content[0].text, /角色卡原文[\s\S]*看板原文/);
-  assert.ok(!recovery.content[0].text.includes(board) && !recovery.content[0].text.includes(card));
+  assert.ok(recovery.content[0].text.includes(`${core.ROLE_MARK}\nboss（角色卡: ${card.replaceAll('\\', '/')}）`));
+  assert.ok(recovery.content[0].text.includes(`工单: docs/task.md`));
+  assert.ok(recovery.content[0].text.includes(`进度看板: ${board.replaceAll('\\', '/')}`));
+  assert.doesNotMatch(recovery.content[0].text, /角色卡原文|看板原文/);
   const retained = loadSessionState('default-session', env);
   retained.lastInjectedReason = 'private-recovery-marker';
   retained.compactionCount = 3;
   saveSessionState('default-session', retained, env);
   const diagnosis = await status({ goal: '排障目标', keep: '排障快照', paused: true, diagnose: true });
   assert.match(diagnosis.content[0].text, /守护状态：已暂停/);
-  assert.match(diagnosis.content[0].text, /锁定总目标：排障目标/);
+  assert.match(diagnosis.content[0].text, /核心目标：排障目标/);
   assert.ok(!diagnosis.content[0].text.includes(board));
   assert.match(diagnosis.content[0].text, /已拦截恢复压缩次数：3/);
   assert.doesNotMatch(diagnosis.content[0].text, /会话：|上次原因|private-recovery-marker/);
 });
 
-test('Antigravity recovery and Codex restore mount the current role stage between the role and board', async t => {
+test('Antigravity recovery and Codex restore attach current stage pointer cleanly when present', async t => {
   const home = testDirectory(t, 'cs-stage-mount-');
   const skillDir = path.join(home, 'work-workflow');
   const config = path.join(home, '.agents', 'compact-switch', 'config.json');
-  const entry = path.join(skillDir, '全岗通用.md');
   const board = path.join(home, '索引.md');
   const env = { HOME: home, USERPROFILE: home };
   fs.mkdirSync(path.dirname(config), { recursive: true });
@@ -1516,8 +1409,6 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, '角色.md'), `角色 ${role}`);
   }
-  fs.writeFileSync(entry, '入口');
-  const roleBlock = role => [`角色卡 ${role}`, `team/${role}/角色.md`, `角色 ${role}`];
   const fixtures = [
     ['boss', 'doing', '# 当前处于施工-doing阶段', 'antigravity'],
     ['planner-lead', 'end', '**当前处于交付-end阶段**', 'codex'],
@@ -1525,15 +1416,14 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
     ['planner-lead', 'plan', '# 项目-plan', 'antigravity'],
   ];
   for (const [role, stage, title, host] of fixtures) {
+    const rolePath = path.join(skillDir, 'team', role, '角色.md');
     const stagePath = path.join(skillDir, 'team', role, `${stage}.md`);
-    const stageText = `  ${stage} 阶段原话\r\n末行  \n`;
-    fs.writeFileSync(stagePath, stageText);
-    const boardText = `  \r\n\r\n${title}\r\n正文`;
-    fs.writeFileSync(board, boardText);
-    const expected = workspaceText(role, [
-      ['入口', '全岗通用.md', '入口'], roleBlock(role),
-      [`阶段单关 ${role}/${stage}`, `team/${role}/${stage}.md`, stageText], ['看板顶', path.basename(board), boardText],
-    ]);
+    fs.writeFileSync(stagePath, `  ${stage} 阶段原话\r\n末行  \n`);
+    fs.writeFileSync(board, `  \r\n\r\n${title}\r\n正文`);
+    const expected = [
+      `${core.ROLE_MARK}\n${role}（角色卡: ${rolePath.replaceAll('\\', '/')}；当前关: ${stagePath.replaceAll('\\', '/')}）`,
+      `${core.DOCS_MARK}\n进度看板: ${board.replaceAll('\\', '/')}`,
+    ].join('\n\n');
     const state = { role, board };
     if (host === 'antigravity') {
       saveSessionState(role, state, env, host);
@@ -1560,12 +1450,12 @@ test('Antigravity recovery and Codex restore mount the current role stage betwee
   ]) {
     fs.writeFileSync(board, boardText);
     const result = buildResidentPayload({ role, board }, env, { restore: true });
-    assert.deepEqual(result.parts.map(part => part.label), ['入口', `角色卡 ${role}`, '看板顶']);
-    assert.ok(result.text.includes(roleBlock(role)[2]));
+    assert.deepEqual(result.parts.map(part => part.label), ['角色', '文档与地图']);
+    assert.doesNotMatch(result.text, /当前关:/);
   }
 });
 
-test('flat role cards mount only the team stage and reject a junction beyond the canonical role root', async t => {
+test('flat role cards point only to team stage and reject a junction beyond the canonical role root', async t => {
   const home = testDirectory(t, 'cs-stage-junction-');
   const root = path.join(home, 'workflow');
   const outside = path.join(home, 'workflow-outside');
@@ -1582,17 +1472,17 @@ test('flat role cards mount only the team stage and reject a junction beyond the
   const rt = createMcpRuntime(core, { env, argv: ['--host', 'codex'], cwd: home });
   await rt.handleToolCall('compact_switch_status', { role: 'reviewer', board });
   const restore = async () => (await rt.handleToolCall('compact_switch_status', { restore: true })).content[0].text;
-  assert.match(await restore(), /flat role card[\s\S]+correct team stage[\s\S]+看板顶/);
+  assert.match(await restore(), /角色卡: .*roles\/reviewer\.md；当前关: .*team\/reviewer\/doing\.md/);
   const inside = path.join(root, 'existing-stage');
   fs.renameSync(teamRole, inside);
   fs.symlinkSync(inside, teamRole, 'junction');
-  assert.match(await restore(), /correct team stage/);
+  assert.match(await restore(), /当前关: .*team\/reviewer\/doing\.md/);
   fs.renameSync(teamRole, path.join(root, 'old-team-link'));
   fs.symlinkSync(outside, teamRole, 'junction');
   assert.equal(fs.realpathSync(teamRole), fs.realpathSync(outside));
   const blocked = await restore();
-  assert.match(blocked, /flat role card[\s\S]+看板顶/);
-  assert.doesNotMatch(blocked, /阶段单关|wrong flat stage|outside stage/);
+  assert.match(blocked, /角色卡: .*roles\/reviewer\.md/);
+  assert.doesNotMatch(blocked, /当前关:|wrong flat stage|outside stage/);
 });
 
 test('app installation records its source repository and remains accessible', t => {
@@ -1653,8 +1543,8 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const beforeInitRequest = JSON.parse(fs.readFileSync(path.join(codexTurn, 'compact-switch-request.json'), 'utf8'));
   assert.equal(beforeInitRequest.sessionId, codexEnv.FUTUREAIDE_SESSION_ID);
   assert.equal(beforeInitRequest.ticket, resultBeforeId.structuredContent.ticket);
-  const roleWorkspace = workspaceText('builder', [['角色卡 builder', 'builder.md', roleCard]]);
-  assert.deepEqual(beforeInitRequest.recovery, { goal, keep: '首拍原话', roleCard: roleWorkspace });
+  const roleWorkspace = `${core.ROLE_MARK}\nbuilder（角色卡: ${path.join(skillDir, 'builder.md').replaceAll('\\', '/')}）`;
+  assert.deepEqual(beforeInitRequest.recovery, { role: 'builder', goal, keep: '首拍原话', roleCard: roleWorkspace });
   const localBeforeInit = loadSessionState(resultBeforeId.structuredContent.conversationId, codexEnv, 'codex');
   assert.equal(localBeforeInit.keep, '首拍原话');
   assert.equal(localBeforeInit.pendingCompact.ticket, beforeInitRequest.ticket);
@@ -1679,7 +1569,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.deepEqual(request, {
     version: 1, host: 'codex', target: 'codex-cli', agentId: 'agent-alpha', taskId: 'task-1', runId: 'run-1',
     sessionId: codexEnv.FUTUREAIDE_SESSION_ID, ticket: own.structuredContent.ticket, slashCommand: own.structuredContent.slashCommand,
-    continuePrompt: '继续核对', keepChars: 4, recovery: { goal, keep: '专属原话', roleCard: roleWorkspace }, requestedAt: request.requestedAt,
+    continuePrompt: '继续核对', keepChars: 4, recovery: { role: 'builder', goal, keep: '专属原话', roleCard: roleWorkspace }, requestedAt: request.requestedAt,
   });
   assert.ok(Number.isFinite(Date.parse(request.requestedAt)));
   assert.equal(loadSessionState('foreign', codexEnv, 'codex').keep, undefined);
@@ -1704,7 +1594,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   assert.equal(agy.structuredContent.cliDaemonSpawned, false);
   const agyRequest = JSON.parse(fs.readFileSync(path.join(agyTurn, 'compact-switch-request.json'), 'utf8'));
   assert.equal(agyRequest.sessionId, 'own-agy');
-  assert.deepEqual(agyRequest.recovery, { goal: '', keep: '隔离的 agy 留言', roleCard: '' });
+  assert.deepEqual(agyRequest.recovery, { role: 'scout', goal: '', keep: '隔离的 agy 留言', roleCard: `${core.ROLE_MARK}\nscout` });
   for (const [id, model, input_tokens] of [['own-agy', 'own-model', 64000], ['foreign', 'foreign-model', 310000]]) {
     const trace = core.resolveTranscriptCandidates(id, undefined, agyEnv)[0];
     fs.mkdirSync(path.dirname(trace), { recursive: true });
@@ -1824,32 +1714,32 @@ test('managed stdio isolates recovery by member and task on a reused native sess
   const fallback = core.futureAideSessionKey(taskB);
   write(core.sessionFilePath(fallback, base, 'codex'), { ...old, futureAideSessionKey: fallback });
   write(core.sessionFilePath('fa-same-member', base, 'codex'), { ...old, futureAideTurnDir: taskB.FUTUREAIDE_TURN_DIR });
-  const freeOfPriorState = (text) => assert.doesNotMatch(text, /LEGACY_|TRANSCRIPT_A_ONLY|goal A|keep A|continue A|role A|board A/);
+  const freeOfPriorState = (text) => assert.doesNotMatch(text, /LEGACY_|TRANSCRIPT_A_ONLY|goal A|keep A|continue A|writer\.md|board\.md/);
   const [beforeInit, beforeCompact] = call(taskB, restore, emptyCompact);
   freeOfPriorState(beforeInit);
-  assert.equal(beforeCompact, unavailableReply);
-  assert.equal(fs.existsSync(requestPath(taskB)), false);
+  assert.equal(beforeCompact, queuedReply);
+  assert.equal(fs.existsSync(requestPath(taskB)), true);
   write(path.join(taskB.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId, cwd: home });
-  const [afterInit, afterCompact, saved, queued, restoredB] = call(taskB, restore, emptyCompact,
+  const [afterInit, saved, queued, restoredB] = call(taskB, restore,
     ['status', { keep: '  keep B\r\n\tverbatim  ' }], emptyCompact, restore);
   freeOfPriorState(afterInit);
   freeOfPriorState(restoredB);
-  assert.deepEqual([afterCompact, saved, queued], [unavailableReply, '已保存', queuedReply]);
+  assert.deepEqual([saved, queued], ['已保存', queuedReply]);
   const request = JSON.parse(fs.readFileSync(requestPath(taskB), 'utf8'));
   assert.equal(request.taskId, 'task-b');
   assert.equal(request.sessionId, 'member-session');
-  assert.deepEqual(request.recovery, { goal: '', keep: '  keep B\r\n\tverbatim  ',
-    roleCard: workspaceText('reviewer', [['角色卡 reviewer', 'reviewer.md', defaultRoleCard]]) });
+  assert.deepEqual(request.recovery, { role: 'reviewer', goal: '', keep: '  keep B\r\n\tverbatim  ',
+    roleCard: `${core.ROLE_MARK}\nreviewer（角色卡: ${path.join(home, 'reviewer.md').replaceAll('\\', '/')}）` });
   assert.equal(request.continuePrompt, null);
   const sameTaskEnv = { ...openTurn('task-a', 'run-a2'), FUTUREAIDE_PARENT_TASK_ID: undefined, FUTUREAIDE_TASK_ID: 'task-a' };
   const [sameTask] = call(sameTaskEnv, restore);
-  for (const part of [goalA, keepA, continueA, 'role A only', 'board A only']) assert.ok(sameTask.includes(part));
+  for (const part of [goalA, keepA, continueA, 'writer.md', 'board.md']) assert.ok(sameTask.includes(part));
   const nextA = openTurn('task-a', 'run-a3', { init: false });
   const newGoal = '  updated goal A\r\n\tverbatim  ';
   assert.deepEqual(call(nextA, ['status', { goal: newGoal }]), ['已保存']);
   write(path.join(nextA.FUTUREAIDE_TURN_DIR, 'state.json'), { threadId, cwd: home });
   const [migratedA] = call(nextA, restore);
-  for (const part of [newGoal, keepA, continueA, 'role A only', 'board A only']) {
+  for (const part of [newGoal, keepA, continueA, 'writer.md', 'board.md']) {
     assert.ok(migratedA.includes(part), `Could not recover ${part}`);
   }
   const [otherMember] = call(openTurn('task-a', 'run-foreign', { agentId: 'other-member' }), restore);
@@ -1874,7 +1764,7 @@ test('Claude runtime sends managed tickets through FutureAide and leaves App met
   assert.equal(independent.structuredContent.conversationId, nativeId);
   assert.equal(independent.structuredContent.cardAction, undefined);
   assert.equal(independent._meta, undefined);
-  assert.match(independent.structuredContent.slashCommand, /压缩完成后会自动恢复已保存的内容/);
+  assert.match(independent.structuredContent.slashCommand, /压缩后会自动恢复已保存的角色、文档路径、目标与补充/);
   assert.doesNotMatch(independent.structuredContent.slashCommand, /restore: true/);
   assert.equal(loadSessionState('foreign-app-session', env).keep, undefined);
   const handover = await standalone.handleToolCall('compact_switch_compact', { keep: '保留但不换新', handover: true }, msg, ui);
@@ -1937,10 +1827,10 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
     ]);
 
     const r1 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续' }, env);
-    assert.deepEqual(r1, {}, 'Normal turn must inject nothing (0 extra tokens)');
+    assert.equal(r1.injectSteps[0].systemMessage.systemMessage, core.INIT_HINT, 'First turn emits one-shot init hint');
 
     const st1 = loadSessionState(convId, env);
-    assert.equal(st1.autoGoal, '完成 V2 改造，绝不能删掉三处保护文件');
+    assert.equal(st1.autoGoal, undefined);
     assert.equal(st1.peakContextTokens, 55000);
 
     // Agent binds role=lead, board, and writes verbatim keep memo; context grows to 180k
@@ -1967,7 +1857,7 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
     const r2 = evaluateHookPayload({ conversationId: convId, transcriptPath, lastUserInput: '继续' }, env);
     assert.deepEqual(r2.injectSteps, [{ systemMessage: { systemMessage: watermark(330000) } }]);
 
-    // Host auto-compacts! Context tokens drop from 180,000 -> 22,000!
+    // Host auto-compacts! Context tokens drop from 330,000 -> 22,000!
     writeStep([
       {
         step_index: 11,
@@ -1981,12 +1871,10 @@ test('captures a bare fallback goal and restores verbatim keep, role card and bo
     assert.ok(Array.isArray(r3.injectSteps) && r3.injectSteps.length === 1, 'Must inject recovery message on compaction drop');
     const injected = r3.injectSteps[0].systemMessage.systemMessage;
     assertRecoveryWithoutBilling(injected);
-    assert.doesNotMatch(injected, /完成 V2 改造，绝不能删掉三处保护文件/);
+    assert.doesNotMatch(injected, /完成 V2 改造，绝不能删掉三处保护文件|# Lead 角色卡|入口正文|当前处于第 2 期实现阶段|第二节（不应截入）/);
     assert.match(injected, /当前担任 lead，正在收尾模块④/);
-    assert.match(injected, /# Lead 角色卡/);
-    assert.doesNotMatch(injected, /入口正文/);
-    assert.match(injected, /当前处于第 2 期实现阶段/);
-    assert.equal(injected.includes('第二节（不应截入）'), false);
+    assert.match(injected, /角色卡: .*team\/lead\/ROLE\.md/);
+    assert.match(injected, /进度看板: .*docs\/STATUS\.md/);
 
     // Next normal turn after recovery (25k tokens) -> must NOT re-inject again!
     writeStep([
@@ -2039,6 +1927,7 @@ test('CHECKPOINT 514k compaction clears the high-water warning without double-tr
       fs.writeFileSync(transcriptPath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
 
     flush();
+    assert.equal(evaluateHookPayload({ conversationId: convId, transcriptPath }, env).injectSteps[0].systemMessage.systemMessage, core.INIT_HINT);
     assert.deepEqual(evaluateHookPayload({ conversationId: convId, transcriptPath }, env), {});
 
     // Save verbatim keep memo
@@ -2157,8 +2046,8 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
 
     const baseEnv = { USERPROFILE: tmp, HOME: tmp };
     const fromConfig = buildResidentPayload({ role: 'lead', goal: '目标A' }, baseEnv);
-    assert.doesNotMatch(fromConfig.text, /自定义入口文档/);
-    assert.match(fromConfig.text, /按 config\.json 读到的领队卡/);
+    assert.doesNotMatch(fromConfig.text, /自定义入口文档|按 config\.json 读到的领队卡/);
+    assert.match(fromConfig.text, /角色卡: .*team\/lead\/CARD\.md/);
 
     const genericDir = path.join(tmp, 'generic-skills');
     fs.mkdirSync(path.join(genericDir, 'roles'), { recursive: true });
@@ -2172,10 +2061,10 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
     fs.writeFileSync(path.join(genericDir, 'team', 'scout', 'guide.md'), '探测4: 唯一 md 文件', 'utf8');
 
     const probeEnv = { USERPROFILE: tmp, HOME: tmp, COMPACT_SWITCH_SKILL_DIR: genericDir };
-    assert.match(buildResidentPayload({ role: 'lead' }, probeEnv).text, /探测1: roles\/lead\.md/);
-    assert.match(buildResidentPayload({ role: 'reviewer' }, probeEnv).text, /探测2: team\/reviewer\/ROLE\.md/);
-    assert.match(buildResidentPayload({ role: 'builder' }, probeEnv).text, /探测3: team\/builder\/SKILL\.md/);
-    assert.match(buildResidentPayload({ role: 'scout' }, probeEnv).text, /探测4: 唯一 md 文件/);
+    assert.match(buildResidentPayload({ role: 'lead' }, probeEnv).text, /角色卡: .*roles\/lead\.md/);
+    assert.match(buildResidentPayload({ role: 'reviewer' }, probeEnv).text, /角色卡: .*team\/reviewer\/ROLE\.md/);
+    assert.match(buildResidentPayload({ role: 'builder' }, probeEnv).text, /角色卡: .*team\/builder\/SKILL\.md/);
+    assert.match(buildResidentPayload({ role: 'scout' }, probeEnv).text, /角色卡: .*team\/scout\/guide\.md/);
 
     const patEnv = {
       USERPROFILE: tmp,
@@ -2183,11 +2072,9 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
       COMPACT_SWITCH_SKILL_DIR: genericDir,
       COMPACT_SWITCH_ROLE_PATTERN: 'team/{role}/guide.md',
     };
-    assert.match(buildResidentPayload({ role: 'scout' }, patEnv).text, /探测4: 唯一 md 文件/);
+    assert.match(buildResidentPayload({ role: 'scout' }, patEnv).text, /角色卡: .*team\/scout\/guide\.md/);
     const fallback = buildResidentPayload({ role: 'lead' }, patEnv);
-    assert.match(fallback.text, /通用入口/);
-    assert.equal(fallback.parts[0].ok, false);
-    assert.equal(fallback.parts[1].ok, true);
+    assert.equal(fallback.text, `${core.ROLE_MARK}\nlead`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -2214,9 +2101,7 @@ test('isolates directory/broken file reads without losing goal/keep, blocks path
     );
     assert.match(payload.text, /核心目标绝不因坏路径丢失/);
     assert.match(payload.text, /自留原话绝不因坏路径丢失/);
-    const boardPart = payload.parts.find((p) => p.label === '看板顶');
-    assert.equal(boardPart?.ok, false);
-    assert.match(boardPart?.note || '', /目录/);
+    assert.doesNotMatch(payload.text, /角色卡:|进度看板:/);
 
     assert.equal(resolveSafeSubpath(skillDir, '../outside.md').ok, false);
     assert.equal(resolveSafeSubpath(skillDir, '/etc/passwd').ok, false);
@@ -2327,7 +2212,7 @@ test('ticket timeout never releases an active Antigravity step and a missing CLI
     assert.equal(rFallback.idleTrigger, 'timeout_fallback');
     assert.match(rFallback.slashCommand, /^\/compact /);
     assert.match(rFallback.slashCommand, /继续推进步骤 B/);
-    assert.match(rFallback.slashCommand, /切勿立即再次重复调用 compact_switch_compact/);
+    assert.match(rFallback.slashCommand, /切勿立即重复调 compact_switch_compact/);
 
     // 3) Replaying the consumed ticket returns already_consumed
     const replay = consumePendingCompactTicket({
@@ -2553,12 +2438,12 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(Object.fromEntries(modelTools.map(({ name, inputSchema }) => [
       name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
     ])), {
-      compact_switch_status: { constraints: 'array', goal: 'string', keep: 'string', restore: 'boolean' },
-      compact_switch_compact: { constraints: 'array', keep: 'string', goal: 'string' },
+      compact_switch_status: { role: 'string', docs: 'array', goal: 'string', keep: 'string', restore: 'boolean' },
+      compact_switch_compact: { role: 'string', docs: 'array', goal: 'string', keep: 'string' },
     });
     for (const { description, inputSchema } of modelTools) {
       for (const value of [description, ...Object.values(inputSchema.properties).map(field => field.description)]) {
-        assert.ok([...value.trim()].length > 0 && [...value.trim()].length <= 20);
+        assert.ok([...value.trim()].length > 0);
       }
     }
     const compactTool = tools.find((t) => t.name === 'compact_switch_compact');
@@ -2797,7 +2682,7 @@ test('performProactiveHandover inherits transcript.model, derives <baseName> <se
     assert.equal(createCalls2[0].body.model, 'gemini-4-carbon-high');
     const autoInheritedState = loadSessionState(res2.newConversationId, env);
     assert.equal(autoInheritedState.goal, undefined);
-    assert.equal(autoInheritedState.autoGoal, autoGoal);
+    assert.equal(autoInheritedState.autoGoal, undefined);
     assert.doesNotMatch(JSON.stringify(createCalls2[0].body), /源会话首条请求/);
 
     const wire = await new Promise((resolve, reject) => {
@@ -2844,7 +2729,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   try {
     const inst = installAntigravityCompactSwitch({ homeDir: cjkHome });
     assert.equal(inst.ok, true);
-    assert.equal(inst.version, '1.4.0');
+    assert.equal(inst.version, '1.5.0');
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'plugin.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'hooks.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'mcp_config.json')), true);
@@ -2910,7 +2795,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
     const assertStatus = stdout => {
       const status = JSON.parse(stdout);
       assert.equal(status.ok, true);
-      assert.equal(status.version, '1.4.0');
+      assert.equal(status.version, '1.5.0');
       assert.equal(status.model, 'gemini-4-carbon-high');
       assert.equal(status.contextTokens, 160500);
       assert.equal(status.hasKeep, true);
@@ -3510,8 +3395,9 @@ test('root README stays concise as the single README and documents unified insta
   assert.equal(fs.existsSync(path.join(ROOT, 'README.md')), false);
   assert.match(readme, /Antigravity \/ Codex \/ Claude Code 通用/);
   assert.match(readme, /高水位[^。\n]*未自动受理[^。\n]*自调 MCP `compact_switch_compact` 或独立 Claude SDK `mcp__compact-switch__compact`/);
-  assert.match(readme, /初次设置或用户明确变更时更新 `goal` 与 `constraints`/);
-  assert.match(readme, /压后或受管换窗恢复时，硬约束随目标恢复/);
+  assert.match(readme, /极简三要素/);
+  assert.match(readme, /分批补充与跳过/);
+  assert.match(readme, /空白项不在恢复卡中显示/);
   assert.match(readme, /Antigravity App 卡片排队后先显示等待[^。\n]*核实原生 `CHECKPOINT` 落盘或新会话接力后显示绿色成功/);
   assert.match(readme, /node compact-switch\/antigravity\/install\.mjs/);
   assert.match(readme, /node --test "antigravity\/tests\/\*\.test\.mjs"/);
@@ -3730,9 +3616,9 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     const restoredText = codexRes[2].result.content[0].text;
     assert.match(restoredText, /请对 compact-switch 做全量边界审查/);
     assert.match(restoredText, /审查已完成第 1 轮，下一步复核 TOML 幂等更新。/);
-    assert.match(restoredText, /审查员角色卡：严查边界漏测/);
-    assert.match(restoredText, /后端模块已提测/);
-    assert.equal(restoredText.includes('历史归档'), false);
+    assert.match(restoredText, /角色卡: .*roles\/reviewer\.md/);
+    assert.match(restoredText, /进度看板: .*STATUS\.md/);
+    assert.doesNotMatch(restoredText, /审查员角色卡：严查边界漏测|后端模块已提测|历史归档/);
 
     const codexExited = new Promise((r) => codexMcp.once('exit', r));
     codexMcp.stdin.end();
