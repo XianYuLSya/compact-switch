@@ -28,7 +28,7 @@ Antigravity App、Antigravity CLI 和 Claude Code 在具备自动执行能力并
 
 ## 安装
 
-需要 Node.js ≥ 22（零第三方依赖）。一条命令自动识别本机已安装的 **Antigravity（App / CLI）、Codex（App / CLI）、Claude Code** 并一步配齐：
+需要 Node.js ≥ 22（零第三方依赖）。一条命令配齐 **Antigravity（App / CLI）、Codex（App / CLI）、Claude Code**（Codex、Claude Code 仅在本机已有其配置时配置）：
 
 ```sh
 git clone https://github.com/XianYuLSya/compact-switch.git
@@ -36,6 +36,23 @@ node compact-switch/antigravity/install.mjs
 ```
 
 仅安装 Claude Code 端可运行 `node compact-switch/antigravity/install.mjs --claude-only`。
+
+### 安装位置
+
+代码只装一份，放在宿主中立目录，各宿主从那里引用：
+
+| 位置 | 内容 |
+| --- | --- |
+| `~/.agents/compact-switch/plugin/` | Node 运行时（MCP 服务、钩子、命令行、App 卡片、技能），Antigravity 与 Codex 共用 |
+| `~/.agents/compact-switch/` 下的 `antigravity/`、`codex/`、`claude/`、`config.json` | 各宿主的会话状态与可选配置 |
+| `~/.gemini/config/plugins/compact-switch/` | 只放 Antigravity 注册所需的 `plugin.json`、`assets/logo.svg`、技能、`hooks.json`、`mcp_config.json`、`sidecars/app-auto-compact/sidecar.json`，均指向中立目录（Antigravity 只在这里发现插件） |
+| `~/.codex/config.toml`、`~/.codex/skills/compact-switch/` | Codex 的 `[mcp_servers.compact-switch]` 与技能；`$CODEX_HOME` 与 `~/.agents/codex-homes/*/` 里仍指向旧副本的 MCP 条目只改路径 |
+| `~/.claude/local-plugins/compact-switch/` | Claude Code 的进程内插件（仓库根的 `.claude-plugin`、`hooks`、`types`），经本地市场 `work-workflow` 以 `compact-switch@work-workflow` 启用 |
+| `~/.local/bin/compact-switch.cmd`、`compact-switch.ps1` | 命令行入口 |
+
+Claude Code 只用进程内插件：Node 运行时不再给它注册钩子或 MCP，也不装 `~/.claude/skills/compact-switch`（同名技能会占住插件的 `/compact-switch` 命令）。发布前先用 `claude plugin validate` 在一次性配置目录里校验，不通过就不改 Claude Code；找不到 Claude Code 时跳过校验并在输出的 `validation` 里注明。发布后再用 `claude plugin install compact-switch --marketplace ~/.claude/local-plugins --scope user` 登记（全新的 Claude Code 要先这样加上本地市场；已装过则 `claude plugin update compact-switch@work-workflow`），失败只记在 `registration` 里；找不到 Claude Code 时那里给出这条命令。已发布的版本更高时保留不动，确需降级加 `--allow-downgrade`。Claude Code 这一步出错不影响其余宿主，结果记为 `claude.ok: false`；`--skip-claude` 跳过这一步。
+
+从旧版升级直接重跑安装命令：各宿主配置改指中立目录（改前备份）；旧版给 Claude Code 装的 Node 钩子、`compact-switch` MCP 与技能会被移除；旧版放在 `~/.gemini/config/plugins/compact-switch/` 与 `~/.claude/compact-switch/` 的代码副本移到 `~/.agents/compact-switch-install-backups/`。只要还有安装器认得的配置指向旧副本、有在跑的进程从旧副本启动，或列不出在跑的进程，旧副本就先留着，原因写在输出的 `legacyRuntime.deferred`；重启 Antigravity、Codex 与 Claude Code 会话后再跑一次即可清走。
 
 ## 可选进阶与测试
 

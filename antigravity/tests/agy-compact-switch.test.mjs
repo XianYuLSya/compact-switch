@@ -43,7 +43,7 @@ import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR)$)/i.test(key)));
+  !/^(FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_(THREAD_ID|CI|HOME)$|CLAUDE_(CODE_SESSION_ID|CONFIG_DIR|PID|CODE_ENTRYPOINT|CODE_SESSION_ATTENDED)$)/i.test(key)));
 const watermark = (tokens, host) => core.highContextWarning(tokens, host, undefined, {});
 const highContextNotice = watermark(180001);
 const codexSoftNotice = '上下文偏高（18.0万/未知，余 未知）：手头这步做完后，只把后续所需写入 keep 自调 compact_switch_compact 压缩，禁让用户执行 /compact；没做完别压。';
@@ -237,7 +237,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
     return notification ? undefined : waitFor(msg => msg.id === requestId);
   }
   const initial = await send('initialize');
-  assert.equal(initial.result.serverInfo.version, '1.5.0');
+  assert.equal(initial.result.serverInfo.version, '1.6.0');
   send('notifications/initialized', undefined, true);
   const published = (await send('tools/list')).result.tools;
   const roleSchema = { type: 'string', description: '角色名，中英文均可，可选；省略保留已存，空串清除' };
@@ -316,11 +316,11 @@ test('running stdio server reloads core, runtime, and card changes without a res
   };
 
   let start = messages.length;
-  patchFile('src/core.mjs', "'1.5.0'", "'1.5.0-test-reload'");
+  patchFile('src/core.mjs', "'1.6.0'", "'1.6.0-test-reload'");
   await new Promise(resolve => setTimeout(resolve, 750)); // Cross the former 500 ms poll interval.
   assert.deepEqual(messages.slice(start), [], 'An idle server must not emit reload notifications');
   const status = await send('tools/call', { name: 'compact_switch_status', arguments: { diagnose: true } });
-  assert.match(status.result.content[0].text, /1\.5\.0-test-reload/);
+  assert.match(status.result.content[0].text, /1\.6\.0-test-reload/);
   expectChange(start, []);
 
   const baseUri = 'ui://compact-switch/compact-card.html';
@@ -1054,11 +1054,12 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
   const env = { ...fixtureEnv, HOME: home, USERPROFILE: home };
   const config = path.join(home, '.gemini', 'config');
   const plugin = path.join(config, 'plugins', 'compact-switch');
+  const runtimeRoot = path.join(home, '.agents', 'compact-switch', 'plugin');
   const write = (file, body) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, body);
   };
-  const manifest = buildAppCompactManifest({ pluginRoot: plugin, revision: `${Date.now()}-fixture` });
+  const manifest = buildAppCompactManifest({ pluginRoot: runtimeRoot, revision: `${Date.now()}-fixture` });
   write(core.appCompactManifestPath(plugin), JSON.stringify(manifest));
   write(manifest.args[0], '');
   write(path.join(plugin, 'plugin.json'), '{}');
@@ -1066,9 +1067,9 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
     sidecars: { 'compact-switch/app-auto-compact': { enabled: true } },
   }));
   for (const file of ['core.mjs', 'mcp-runtime.mjs']) {
-    write(path.join(plugin, 'src', file), fs.readFileSync(path.join(ROOT, 'src', file)));
+    write(path.join(runtimeRoot, 'src', file), fs.readFileSync(path.join(ROOT, 'src', file)));
   }
-  const installed = await import(pathToFileURL(path.join(plugin, 'src', 'mcp-runtime.mjs')).href);
+  const installed = await import(pathToFileURL(path.join(runtimeRoot, 'src', 'mcp-runtime.mjs')).href);
   const runtime = installed.createMcpRuntime(core, { env, argv: [], appTiming: { warmMs: 500, coldMs: 1500, readMs: 5 } });
   const conversationId = 'native-no-card';
   const params = { _meta: { 'antigravity.google/conversation_id': conversationId } };
@@ -2729,10 +2730,10 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   try {
     const inst = installAntigravityCompactSwitch({ homeDir: cjkHome });
     assert.equal(inst.ok, true);
-    assert.equal(inst.version, '1.5.0');
-    assert.equal(fs.existsSync(path.join(inst.targetRoot, 'plugin.json')), true);
-    assert.equal(fs.existsSync(path.join(inst.targetRoot, 'hooks.json')), true);
-    assert.equal(fs.existsSync(path.join(inst.targetRoot, 'mcp_config.json')), true);
+    assert.equal(inst.version, '1.6.0');
+    assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'plugin.json')), true);
+    assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'hooks.json')), true);
+    assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'mcp_config.json')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'bin', 'handover-reconciler.mjs')), true);
     assert.equal(fs.existsSync(path.join(inst.targetRoot, 'ui', 'compact-card.html')), true);
     assert.equal(fs.existsSync(inst.cmdShimPath), true);
@@ -2753,7 +2754,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
     );
 
     const cmdText = cmdBytes.toString('utf8');
-    assert.match(cmdText, /%USERPROFILE%\\\.gemini\\config\\plugins\\compact-switch\\bin\\compact-cli\.mjs/);
+    assert.match(cmdText, /%USERPROFILE%\\\.agents\\compact-switch\\plugin\\bin\\compact-cli\.mjs/);
     assert.equal(cmdText.includes('中文测试'), false);
 
     // Seed a real Antigravity transcript for `env-conv-no-flag` and invoke WITHOUT `--id`!
@@ -2795,7 +2796,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
     const assertStatus = stdout => {
       const status = JSON.parse(stdout);
       assert.equal(status.ok, true);
-      assert.equal(status.version, '1.5.0');
+      assert.equal(status.version, '1.6.0');
       assert.equal(status.model, 'gemini-4-carbon-high');
       assert.equal(status.contextTokens, 160500);
       assert.equal(status.hasKeep, true);

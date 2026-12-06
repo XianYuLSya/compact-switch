@@ -194,9 +194,11 @@ async function remember(
   return { saved: next }
 }
 
-async function readWatermark($: EngineInterface) {
+// The plain usage call reads the status-line figures. A breakdown estimates the system prompt, so asking
+// for one while prompt.compose is still assembling that prompt never settles; only the status tool asks.
+async function readWatermark($: EngineInterface, withBreakdown = false) {
   const [usage, config] = await Promise.all([
-    $.session.usage({ breakdown: 'summary' }).catch(() => undefined),
+    (withBreakdown ? $.session.usage({ breakdown: 'summary' }) : $.session.usage()).catch(() => undefined),
     homeDir($).then(home => loadUserConfig($, home)),
   ])
   const context = usage?.context
@@ -550,10 +552,15 @@ export const register: Register = on => {
       description: '首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容',
       inputSchema: STATUS_SCHEMA,
     })
-    await $.command.register({
-      name: 'compact-switch',
-      description: '压缩开关：off 暂停，on 恢复，status 看现状',
-    })
+    try {
+      await $.command.register({
+        name: 'compact-switch',
+        description: '压缩开关：off 暂停，on 恢复，status 看现状',
+      })
+    } catch {
+      // The name can be taken by a user command or skill; the tools still work without it.
+      $.ui.status('压缩开关：/compact-switch 命令名已被占用，暂停与恢复命令不可用')
+    }
     try {
       await recover($)
     } catch {
@@ -635,7 +642,7 @@ export const register: Register = on => {
       e.goal === undefined && e.keep === undefined && !writesBoard) {
       return { result: SAVED }
     }
-    const usage = await readWatermark($)
+    const usage = await readWatermark($, true)
     const warning = watermarkNotice(usage)
     if (e.restore === true || changesSnapshot) {
       if (e.restore !== true) return { result: [warning, SAVED].filter(Boolean).join('\n\n') }

@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-export const PLUGIN_VERSION = '1.5.0';
+export const PLUGIN_VERSION = '1.6.0';
 export const ROLE_MARK = '【角色】';
 export const DOCS_MARK = '【文档与地图】';
 export const GOAL_MARK = '【目标】';
@@ -2714,8 +2714,12 @@ export function contextWatermark(tokens, host = 'antigravity', nativeWindow, env
   return { hard, window, reading, soft: tokens > HIGH_CONTEXT_TOKENS[host] };
 }
 
-export function highContextWarning(contextTokens, host = 'antigravity', nativeWindow, env = process.env, accepted = false) {
+// A live interactive Claude process keeps its conversation in memory, so nothing outside it can compact it.
+export const CLAUDE_LIVE_SESSION_NOTICE = '本会话由交互进程持有，无法代压；请启用 compact-switch@work-workflow 插件';
+
+export function highContextWarning(contextTokens, host = 'antigravity', nativeWindow, env = process.env, accepted = false, live = false) {
   const { hard, soft, reading } = contextWatermark(contextTokens, host, nativeWindow, env);
+  if ((hard || soft) && live) return `上下文${hard ? '超线' : '偏高'}（${reading}）：${CLAUDE_LIVE_SESSION_NOTICE}。`;
   if (hard) return `上下文超线（${reading}）：${accepted ? '本轮结束自动压缩，要留的现在写 keep，禁让用户执行 /compact。' : '当前步骤收口后立即写 keep 自调 compact_switch_compact 压缩，禁让用户执行 /compact。'}`;
   return soft ? `上下文偏高（${reading}）：手头这步做完后，只把后续所需写入 keep 自调 compact_switch_compact 压缩，禁让用户执行 /compact；没做完别压。` : '';
 }
@@ -2760,18 +2764,18 @@ function nextHighWaterWarningTokens(state, contextTokens, host) {
   return !warned || contextTokens - warned >= HIGH_CONTEXT_WARNING_INTERVAL ? contextTokens : warned;
 }
 
-export function updateHighWaterWarning(state, contextTokens, host, nativeWindow, env) {
+export function updateHighWaterWarning(state, contextTokens, host, nativeWindow, env, live = false) {
   if (contextWatermark(contextTokens, host, nativeWindow, env).hard) {
     if (state.hardWaterWarned && contextTokens - state.highWaterWarnedTokens < HIGH_CONTEXT_WARNING_INTERVAL) return '';
     state.hardWaterWarned = true;
     state.highWaterWarnedTokens = contextTokens;
-    return highContextWarning(contextTokens, host, nativeWindow, env);
+    return highContextWarning(contextTokens, host, nativeWindow, env, false, live);
   }
   delete state.hardWaterWarned;
   const next = nextHighWaterWarningTokens(state, contextTokens, host);
   if (next === (state.highWaterWarnedTokens || 0)) return '';
   state.highWaterWarnedTokens = next;
-  return next ? highContextWarning(contextTokens, host, nativeWindow, env) : '';
+  return next ? highContextWarning(contextTokens, host, nativeWindow, env, false, live) : '';
 }
 
 export function resolveCodexHome(env = process.env) {
@@ -3193,7 +3197,8 @@ export function inspectClaudeTranscript({ id, cwd, explicitPath, env, home }) {
   for (const [stepIndex, line] of lines.entries()) {
     let row;
     try { row = JSON.parse(line); } catch { continue; }
-    if (row?.sessionId !== id || row.isSidechain || (row.cwd && !sameClaudePath(row.cwd, cwd))) continue;
+    // Rows follow a Bash `cd` while the file stays under the launch project, so row.cwd is not identity.
+    if (row?.sessionId !== id || row.isSidechain) continue;
     view.validSession = true;
     view.lastStepIndex = stepIndex;
     view.lastStepCreatedAtMs = Date.parse(row.timestamp) || 0;
@@ -3317,16 +3322,16 @@ export function inspectHostTranscript({
     return inspectCodexTranscript({ threadId: conversationId, cwd, explicitPath, env });
   }
   if (host === 'claude') {
+    // A session is its id plus the transcript recorded at launch; the current cwd moves with Bash `cd`.
     const launch = isClaudeSessionId(conversationId)
       ? loadSessionState(conversationId, env, host).claudeLaunch : undefined;
-    const local = launch && sameClaudePath(launch.cwd, cwd) ? launch : undefined;
     const view = inspectClaudeTranscript({
-      id: conversationId, cwd, explicitPath: explicitPath ?? local?.transcriptPath,
+      id: conversationId, cwd, explicitPath: explicitPath ?? launch?.transcriptPath,
       env, home: resolveHomeDir(env),
     });
-    if (local && sameClaudePath(local.transcriptPath, view.path)) {
-      view.activeTurnId = local.turn?.id;
-      view.claudeTurn = local.turn;
+    if (launch && sameClaudePath(launch.transcriptPath, view.path)) {
+      view.activeTurnId = launch.turn?.id;
+      view.claudeTurn = launch.turn;
     }
     return view;
   }
@@ -3970,6 +3975,48 @@ export async function awaitCompactWorker(conversationId, pending, env, host) {
   return !pending.workerState || ['launched', 'deferred'].includes(pending.workerState);
 }
 
+// Claude registers each long-lived process (Desktop stream-json, terminal TUI, background) as
+// <config>/sessions/<pid>.json and deletes it on exit; print-mode (-p) runs never register.
+// Such a process keeps the conversation in memory, so an external `--resume <id> -p` cannot
+// compact it: it only appends a foreign boundary and an unseen turn to the same transcript.
+const LIVE_CLAUDE_KINDS = new Set(['interactive', 'bg', 'daemon', 'daemon-worker']);
+const LIVE_CLAUDE_ENTRYPOINTS = new Set(['claude-desktop', 'cli']);
+
+export function findLiveClaudeSessionHolder({ id, env = process.env }) {
+  if (!isClaudeSessionId(id)) return;
+  const same = value => isClaudeSessionId(value) && value.toLowerCase() === id.toLowerCase();
+  // Claude hands its children its own pid and current session, naming the caller's owner.
+  const ownerPid = Number(env.CLAUDE_PID);
+  const owner = validAppPid(ownerPid) && same(env.CLAUDE_CODE_SESSION_ID) ? ownerPid : undefined;
+  const dir = path.join(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(resolveHomeDir(env), '.claude')), 'sessions');
+  let names;
+  try { names = fs.readdirSync(dir); } catch { /* this install keeps no registry */ }
+  if (names) {
+    for (const name of names) {
+      const pid = Number(/^(\d+)\.json$/.exec(name)?.[1]);
+      if (!validAppPid(pid) || !appCompactPidIsAlive(pid)) continue;
+      let record;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) sleepSync(25);
+        const read = safeReadTextFile(path.join(dir, name));
+        if (!read.ok) { record = undefined; break; }
+        // Claude rewrites the record in place, so a reader can catch it half written.
+        try { record = JSON.parse(read.text); break; } catch { record = null; }
+      }
+      if (record === null && pid === owner) return { pid, kind: 'interactive', basis: 'registry' };
+      if (record?.pid !== pid || (record.kind !== undefined && !LIVE_CLAUDE_KINDS.has(record.kind))) continue;
+      if (same(record.sessionId) || pid === owner) {
+        return { pid, kind: record.kind ?? 'interactive', entrypoint: record.entrypoint, basis: 'registry' };
+      }
+    }
+    return;
+  }
+  // Without a registry, trust only markers the owning process gave this session's children.
+  if (!same(env.CLAUDE_CODE_SESSION_ID) || !LIVE_CLAUDE_ENTRYPOINTS.has(env.CLAUDE_CODE_ENTRYPOINT) ||
+      env.CLAUDE_CODE_SESSION_ATTENDED === '0' || (env.CLAUDE_PID !== undefined && !appCompactPidIsAlive(owner))) return;
+  return { pid: owner, kind: 'interactive', entrypoint: env.CLAUDE_CODE_ENTRYPOINT, basis: 'env' };
+}
+
 function ticketExpiry(pending, env) {
   return pending.expiresAtMs ??
     pending.createdAtMs + positiveInteger(env.COMPACT_SWITCH_TICKET_TTL_MS, DEFAULT_TICKET_TTL_MS);
@@ -4117,7 +4164,7 @@ function consumeCompactTicket(state, { host, conversationId, ticket, action, for
     transcript = native.transcript;
     automaticAgy = true;
   }
-  if (effectiveHost === 'claude' && !state.claudeLaunch?.closed && sameClaudePath(state.claudeLaunch?.cwd, cwd) &&
+  if (effectiveHost === 'claude' && !state.claudeLaunch?.closed &&
       sameClaudePath(state.claudeLaunch?.transcriptPath, transcript.path)) transcript.claudeTurn = state.claudeLaunch.turn;
 
   const codex = effectiveHost === 'codex';

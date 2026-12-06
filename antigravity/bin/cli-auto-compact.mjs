@@ -6,6 +6,7 @@
 //   consumes the single-use ticket, and invokes `codex.exe queue --thread <threadId> --message "/compact ..." --resume`.
 // - Claude Code: waits for the source turn's Stop hook and transcript tail, then checks for
 //   an actual native compact boundary before resuming the source or starting a clean session.
+//   It never launches `claude` while a live interactive process (Desktop, terminal) holds the session.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ import path from 'node:path';
 import {
   cleanContinuePrompt,
   consumePendingCompactTicket,
+  findLiveClaudeSessionHolder,
   inspectHostTranscript,
   isManagedSingleTurnCli,
   resolveAgyExecutable,
@@ -106,6 +108,8 @@ async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
       !updateClaudeSessionState(id, env, state => binding(state) ? true : undefined)) {
     return { ok: false, reason: 'source_changed' };
   }
+  // A resumed copy cannot reach a live owner's in-memory conversation; it would only fork the transcript.
+  if (findLiveClaudeSessionHolder({ id, env })) return { ok: false, reason: 'live_session' };
 
   async function invoke(sessionArgs, prompt, stage) {
     const timeout = deadline - Date.now();
@@ -126,6 +130,7 @@ async function runClaudeCompact({ id, ticket, ready, cwd, env, deadline }) {
   const native = after.compactBoundary && after.compactBoundary !== source.compactBoundary &&
     after.lastCompactStepIndex > source.lastCompactStepIndex && after.compactTrigger === 'manual';
   if (after.claudeTurn?.id !== ready.turnId) return { ok: false, reason: 'source_changed' };
+  if (findLiveClaudeSessionHolder({ id, env })) return { ok: false, reason: 'live_session' };
 
   const stage = native ? 'resume' : 'clean';
   const targetId = native ? id : randomUUID();

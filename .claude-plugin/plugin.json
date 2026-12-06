@@ -1,6 +1,6 @@
 {
   "name": "compact-switch",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "压缩开关：首次使用提示保存极简三要素（角色、带用途标注的文档/地图路径、一句话目标），可分批补充或跳过、空白项不显示，支持自主发起压缩并原样恢复。",
   "author": {
     "name": "XianYuLSya"

@@ -11,6 +11,7 @@ import {
   updateHighWaterWarning,
 } from '../src/core.mjs';
 import { spawnDetachedCliAutoCompact } from '../src/mcp-runtime.mjs';
+import { findLiveClaudeSessionHolder } from '../src/core.mjs';
 
 const hookFile = fileURLToPath(import.meta.url);
 
@@ -23,10 +24,13 @@ function hasStopHook(env) {
   } catch { return false; }
 }
 
-function boundTrace(id, cwd, transcriptPath, env) {
-  const expected = resolveClaudeTranscriptPath({ id, cwd, env, home: resolveHomeDir(env) });
-  try { return sameClaudePath(expected, transcriptPath) && sameClaudePath(realpathSync(expected), expected); }
-  catch { return false; }
+// Bash `cd` moves the payload cwd but not the transcript, and the waiter resumes from the launch cwd.
+function boundTrace(id, launch, transcriptPath, env) {
+  try {
+    const expected = resolveClaudeTranscriptPath({ id, cwd: launch.cwd, env, home: resolveHomeDir(env) });
+    return sameClaudePath(launch.transcriptPath, transcriptPath) && sameClaudePath(expected, transcriptPath) &&
+      sameClaudePath(realpathSync(expected), expected);
+  } catch { return false; }
 }
 
 export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
@@ -40,10 +44,13 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
   const transcript = event === 'PreCompact' ? undefined :
     inspectHostTranscript({ host: 'claude', conversationId: id, cwd, explicitPath: transcriptPath, env });
   const hard = transcript && contextWatermark(transcript.latestContextTokens, 'claude', undefined, env).hard;
+  let live;
+  const liveHolder = () => (live ??= Boolean(findLiveClaudeSessionHolder({ id, env })));
   const canQueue = !stage && env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1' &&
-    (event === 'Stop' || event === 'SessionEnd' || hard && hasStopHook(env)) && boundTrace(id, cwd, transcriptPath, env) &&
-    compactExecutableAvailable(resolveClaudeExecutable(env), env);
+    (event === 'Stop' || event === 'SessionEnd' || hard && hasStopHook(env)) &&
+    compactExecutableAvailable(resolveClaudeExecutable(env), env) && !liveHolder();
   let worker;
+  let workerCwd;
 
   const result = updateClaudeSessionState(id, env, (state, { writable }) => {
     if (event === 'PreCompact') {
@@ -52,8 +59,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
     }
     if (nativeProbe) return;
 
-    const matchesLaunch = sameClaudePath(state.claudeLaunch?.cwd, cwd) &&
-      sameClaudePath(state.claudeLaunch?.transcriptPath, transcriptPath);
+    const matchesLaunch = sameClaudePath(state.claudeLaunch?.transcriptPath, transcriptPath);
     if (event === 'Stop' || event === 'SessionEnd') {
       const turn = matchesLaunch && state.claudeLaunch.turn;
       if (turn && event === 'SessionEnd' && ['clear', 'resume', 'logout'].includes(payload.reason)) {
@@ -83,7 +89,8 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
         if (!stopped) turn.ended = true;
         delete turn.stopObservation;
       }
-      if (!canQueue || !onWorker || !writable || turn.noAutomaticCompact || state.paused || turn.workerClaimed) return {};
+      if (!canQueue || !boundTrace(id, state.claudeLaunch, transcriptPath, env) || !onWorker || !writable ||
+          turn.noAutomaticCompact || state.paused || turn.workerClaimed) return {};
       const pending = reusableCompactTicket(state, { ...transcript, activeTurnId: turn.id, claudeTurn: turn }, env);
       if (!pending && !hard) return {};
       if (pending && (pending.consumedAt || pending.workerState !== 'deferred')) return {};
@@ -96,6 +103,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       turn.workerClaimed = true;
       claimed.workerState = 'starting';
       worker = claimed.ticket;
+      workerCwd = state.claudeLaunch.cwd;
       return {};
     }
 
@@ -134,12 +142,15 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       updateHighWaterWarning(state, 0, 'claude');
     }
     const turn = state.claudeLaunch.turn;
+    // A session held by a live interactive process is told why nothing can compact it here, not to call compact.
+    const level = contextWatermark(transcript.latestContextTokens, 'claude', undefined, env);
     const warning = promptSubmit && !stage && !state.paused && !turn.noAutomaticCompact
-      ? updateHighWaterWarning(state, transcript.latestContextTokens, 'claude', undefined, env)
+      ? updateHighWaterWarning(state, transcript.latestContextTokens, 'claude', undefined, env,
+        (level.hard || level.soft) && liveHolder())
       : '';
     let accepted = false;
-    if (promptSubmit && hard && canQueue && writable && !state.paused && !turn.noAutomaticCompact && transcript.validSession &&
-      !hasDispatchedCompact(state, transcript, env)) {
+    if (promptSubmit && hard && canQueue && boundTrace(id, state.claudeLaunch, transcriptPath, env) && writable &&
+      !state.paused && !turn.noAutomaticCompact && transcript.validSession && !hasDispatchedCompact(state, transcript, env)) {
       state.keep ??= '';
       const pending = armPendingCompactTicket({ host: 'claude', state, transcript: { ...transcript, activeTurnId: turn.id, claudeTurn: turn },
         env, automatic: true, automaticTurn: turn.id });
@@ -171,7 +182,7 @@ export function runClaudeHook(payload, env = process.env, { onWorker } = {}) {
       text].filter(Boolean).join('\n\n');
     return additionalContext ? { hookSpecificOutput: { hookEventName: event, additionalContext } } : {};
   }, { allowReadOnly: event === 'UserPromptSubmit' || event === 'SessionStart' || event === 'PreCompact' }) ?? {};
-  if (worker) onWorker({ host: 'claude', convId: id, ticket: worker, cwd, env, transcriptPath });
+  if (worker) onWorker({ host: 'claude', convId: id, ticket: worker, cwd: workerCwd, env, transcriptPath });
   return result;
 }
 

@@ -1024,6 +1024,19 @@ test('prompt.compose 超过 140k 时按当前用量在会话段首节警示', as
   expect((await sections()).map(section => section.id)).toEqual(['intro', 'compact-switch:resident'])
 })
 
+test('prompt.compose 只读状态栏用量，不在组装提示时要上下文细分', async ($, on) => {
+  const { world } = setup(on, FILES)
+  await start($)
+  world.breakdowns.length = 0
+  world.contextTokens = 140_001
+  await $.prompt.compose(compose)
+  expect(world.breakdowns.length).toBeGreaterThan(0)
+  expect(world.breakdowns.every(detail => detail === undefined)).toBe(true)
+  world.breakdowns.length = 0
+  await $.tool.call({ tool: STATUS })
+  expect(world.breakdowns).toContain('summary')
+})
+
 test('SDK 水位使用原生窗口和整数硬线，配置小窗优先且提示不代发', async ($, on) => {
   const { world, clock } = setup(on, FILES)
   await start($)

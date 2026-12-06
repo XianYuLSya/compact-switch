@@ -36,9 +36,19 @@ export function buildAppCompactManifest({ pluginRoot, nodeExec = process.execPat
   };
 }
 
+// Every host loads the runtime from one host-neutral folder; Antigravity's plugin folder only holds
+// the manifests that point at it.
+export function compactSwitchRoots(home) {
+  return {
+    runtimeRoot: path.resolve(home, '.agents', 'compact-switch', 'plugin'),
+    antigravityRoot: path.resolve(home, '.gemini', 'config', 'plugins', 'compact-switch'),
+  };
+}
+
 export function appCompactAccess(core, env, pluginRoot, nodeExec = process.execPath) {
-  const configRoot = path.resolve(core.resolveHomeDir(env), '.gemini', 'config');
-  const installedRoot = path.join(configRoot, 'plugins', 'compact-switch');
+  const home = core.resolveHomeDir(env);
+  const configRoot = path.resolve(home, '.gemini', 'config');
+  const { runtimeRoot, antigravityRoot: installedRoot } = compactSwitchRoots(home);
   const config = readAppCompactJson(path.join(configRoot, 'config.json'));
   const sidecar = config?.sidecars?.[`compact-switch/${core.APP_COMPACT_SIDECAR_ID}`];
   const plugin = config?.plugins?.['compact-switch'];
@@ -49,13 +59,13 @@ export function appCompactAccess(core, env, pluginRoot, nodeExec = process.execP
   const manifestPath = core.appCompactManifestPath(installedRoot);
   const manifest = readAppCompactJson(manifestPath);
   const revision = manifest?.env?.[APP_REVISION];
-  const expected = buildAppCompactManifest({ pluginRoot: installedRoot, nodeExec, revision });
+  const expected = buildAppCompactManifest({ pluginRoot: runtimeRoot, nodeExec, revision });
   try {
-    const bound = samePath(fs.realpathSync(pluginRoot), fs.realpathSync(installedRoot));
-    const ownFile = file => samePath(fs.realpathSync(file),
-      path.join(fs.realpathSync(installedRoot), path.relative(installedRoot, file)));
-    if (!bound || !ownFile(manifestPath) || !ownFile(expected.args[0]) ||
-      !ownFile(path.join(installedRoot, 'plugin.json')) || typeof revision !== 'string' ||
+    const bound = samePath(fs.realpathSync(pluginRoot), fs.realpathSync(runtimeRoot));
+    const ownFile = (root, file) => samePath(fs.realpathSync(file),
+      path.join(fs.realpathSync(root), path.relative(root, file)));
+    if (!bound || !ownFile(installedRoot, manifestPath) || !ownFile(runtimeRoot, expected.args[0]) ||
+      !ownFile(installedRoot, path.join(installedRoot, 'plugin.json')) || typeof revision !== 'string' ||
       !isRecord(manifest) || !isDeepStrictEqual(manifest, expected)) {
       return { reason: 'installation_unverified' };
     }
@@ -894,7 +904,10 @@ export function createMcpRuntime(core, {
       if (args.constraints !== undefined && Object.keys(args).length === 1) {
         return { content: [{ type: 'text', text: [missed, saved].filter(Boolean).join('\n\n') }] };
       }
-      const warning = highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens, env);
+      // A live interactive Claude process cannot be compacted from here, so the warning must not ask for compact.
+      const live = host === 'claude' && !managed && !singleTurnCli && hasRealSessionId &&
+        Boolean(core.findLiveClaudeSessionHolder?.({ id: convId, env }));
+      const warning = highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens, env, false, live);
       const reply = text => ({ content: [{ type: 'text', text: [warning, missed, text].filter(Boolean).join('\n\n') }] });
       if (writesState && args.restore !== true && args.diagnose !== true) {
         return reply(saved);
@@ -914,6 +927,9 @@ export function createMcpRuntime(core, {
     const hasLs = host === 'antigravity' && hasRealSessionId && !singleTurnCli &&
       Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim() && env.ANTIGRAVITY_CSRF_TOKEN?.trim());
     const slashCommand = buildCompactSlashCommand({ host, continuePrompt: args.continuePrompt });
+    // A live interactive Claude process keeps the conversation in memory; only native compaction reaches it.
+    const liveHolder = mode === 'compact' && host === 'claude' && !managed && !singleTurnCli && hasRealSessionId &&
+      core.findLiveClaudeSessionHolder({ id: convId, env });
     let prepared;
     try {
       if (managed) loadSessionState(convId, env, host);
@@ -922,6 +938,14 @@ export function createMcpRuntime(core, {
         if (mode === 'compact' && activeApp && activeApp.finishedAtMs === undefined) return { routeApp: true };
         state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
         applyUpdates(state, args);
+        if (liveHolder) {
+          if (typeof args.keep === 'string') {
+            state.keep = args.keep;
+            state.keepUpdatedAt = new Date().toISOString();
+            state.initPrompted = true;
+          }
+          return { state, native: true };
+        }
         const reusable = mode === 'compact' && !managed && core.reusableCompactTicket(state, transcript, env);
         const keep = typeof args.keep === 'string' ? args.keep : state.keep;
         const hasPayload = core.hasSavedMemory({ ...state, ...(typeof keep === 'string' ? { keep } : {}) }, env);
@@ -969,7 +993,7 @@ export function createMcpRuntime(core, {
     }
     if (!prepared) return { content: [{ type: 'text', text: unavailable }] };
     if (prepared.routeApp) return requestAppCompact(convId, args, undefined, true);
-    const { state, pending, reused } = prepared;
+    const { state, pending, reused, native } = prepared;
     const keepChars = [...(pending?.snapshot?.keep ?? state.keep ?? '')].length;
     const resident = buildResidentPayload(state, env, { transcript, workspaceRoot });
     const result = {
@@ -1033,6 +1057,8 @@ export function createMcpRuntime(core, {
       }
       if (singleTurnCli || !hasRealSessionId) return reply(unavailable);
       if (app) return reply(queued);
+      // The Node server cannot reach a conversation a live interactive Claude process holds: say so and how to fix it.
+      if (native) return reply(core.CLAUDE_LIVE_SESSION_NOTICE);
       if (reused) return reply(await core.awaitCompactWorker(convId, pending, env, host) ? queued : unavailable);
       result.cliDaemonSpawned = await spawnDetachedCliAutoCompact({ host, convId, ticket: pending.ticket, cwd, env });
       if (env.COMPACT_SWITCH_DISABLE_CLI_DAEMON !== '1') core.settleCompactWorker(convId, pending.ticket,

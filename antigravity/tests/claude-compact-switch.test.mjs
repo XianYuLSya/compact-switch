@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildResident } from '../../hooks/resident.ts';
 import { runCliAutoCompact } from '../bin/cli-auto-compact.mjs';
 import { runClaudeHook } from '../hooks/claude-hook.mjs';
-import { installAntigravityAppPlugin, installClaudeCompactSwitch } from '../install.mjs';
+import { installClaudeCompactSwitch, installCompactSwitchRuntime } from '../install.mjs';
 import * as core from '../src/core.mjs';
 import { createMcpRuntime } from '../src/mcp-runtime.mjs';
 
@@ -69,6 +69,19 @@ function sandbox(t, { trackWorkers = false } = {}) {
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
   });
   return { base, home, cwd, env, workers };
+}
+
+// Claude Code runs the in-process plugin; these cases drive the Node hook and MCP server, registered by hand.
+function registerNodeClaude(home) {
+  const { targetRoot } = installCompactSwitchRuntime({ homeDir: home });
+  const command = fs.realpathSync(process.execPath);
+  const args = [path.join(targetRoot, 'hooks', 'claude-hook.mjs')];
+  writeJson(path.join(home, '.claude', 'settings.json'), { hooks: Object.fromEntries(
+    ['SessionStart', 'PreCompact', 'UserPromptSubmit', 'Stop', 'SessionEnd'].map(event => [event, [{
+      ...(event === 'SessionStart' && { matcher: 'startup|resume|clear|compact|fork' }),
+      hooks: [{ type: 'command', command, args, timeout: 5 }],
+    }]])) });
+  return { targetRoot, mcpServerPath: path.join(targetRoot, 'src', 'mcp-server.mjs') };
 }
 
 function session(box, id = randomUUID(), { delayedInput = false } = {}) {
@@ -160,81 +173,332 @@ test('Claude compact boundary does not unsolicitedly scan .map/maps/ and first p
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
 });
 
-test('Claude-only install preserves foreign config, unlinks skill junction, and verifies a recoverable backup', t => {
+const pluginSource = rel => fs.readFileSync(new URL(`../../${rel}`, import.meta.url));
+const pluginFiles = ['.claude-plugin/plugin.json', 'hooks/hooks.json', 'hooks/register.ts', 'hooks/resident.ts',
+  'types/index.d.ts', 'README.md', 'LICENSE'];
+const nodeSkill = () => fs.readFileSync(new URL('../skills/compact-switch/SKILL.md', import.meta.url));
+const listFiles = root => fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+  .map(entry => path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join('/')).sort();
+
+test('Claude install publishes and enables the in-process plugin, keeps foreign config and unlinks a linked skill', t => {
   const { base, home } = sandbox(t);
   const configPath = path.join(home, '.claude.json');
   const settingsPath = path.join(home, '.claude', 'settings.json');
   const plugins = path.join(home, '.claude', 'plugins');
-  const legacy = 'compact-switch@work-workflow';
   const registryPath = path.join(plugins, 'installed_plugins.json');
-  const cache = path.join(plugins, 'cache', 'work-workflow', 'compact-switch');
+  const cache = path.join(plugins, 'cache', 'work-workflow', 'compact-switch', '0.2.0', 'plugin.json');
   const skillDir = path.join(home, '.claude', 'skills', 'compact-switch');
   const linked = path.join(base, 'keep-original');
   fs.mkdirSync(linked);
-  fs.writeFileSync(path.join(linked, 'SKILL.md'), 'outside skill');
+  fs.writeFileSync(path.join(linked, 'SKILL.md'), nodeSkill());
   fs.mkdirSync(path.dirname(skillDir), { recursive: true });
   fs.symlinkSync(linked, skillDir, process.platform === 'win32' ? 'junction' : 'dir');
-  writeJson(path.join(cache, '0.2.0', 'plugin.json'), { version: '0.2.0' });
-  writeJson(path.join(cache, '0.2.1', 'plugin.json'), { version: '0.2.1' });
+  writeJson(cache, { version: '0.2.0' });
   const other = { type: 'command', command: 'independent' };
-  const oldSettings = { env: { ACCEPT: 'yes' }, enabledPlugins: { [legacy]: true, 'other@work-workflow': true },
-    hooks: { UserPromptSubmit: [{ hooks: [other] }] } };
+  const futureaide = { source: { source: 'directory', path: path.join(base, 'elsewhere') } };
+  const oldSettings = { env: { ACCEPT: 'yes' }, enabledPlugins: { 'other@work-workflow': true },
+    extraKnownMarketplaces: { futureaide }, hooks: { UserPromptSubmit: [{ hooks: [other] }] } };
   const oldConfig = { custom: { abc: 1 }, mcpServers: { other: { command: 'other' } } };
-  const oldRegistry = { version: 2, plugins: { [legacy]: [{ version: '0.2.0' }],
-    'other@work-workflow': [{ version: '0.2.0' }] } };
+  const oldRegistry = { version: 2, plugins: { 'compact-switch@work-workflow': [{ version: '0.2.0' }] } };
   writeJson(configPath, oldConfig);
   writeJson(settingsPath, oldSettings);
   writeJson(registryPath, oldRegistry);
 
-  const install = installClaudeCompactSwitch({ homeDir: home });
-  const config = readJson(configPath);
-  assert.deepEqual(config.mcpServers.other, oldConfig.mcpServers.other);
-  assert.deepEqual(config.custom, oldConfig.custom);
-  assert.deepEqual(config.mcpServers['compact-switch'].args, [install.mcpServerPath, '--host', 'claude']);
-  const settings = readJson(settingsPath);
-  assert.deepEqual(settings.env, oldSettings.env);
-  assert.deepEqual(settings.hooks.UserPromptSubmit[0].hooks, [other]);
-  assert.deepEqual(settings.enabledPlugins, { 'other@work-workflow': true });
-  assert.deepEqual(readJson(registryPath).plugins, { 'other@work-workflow': [{ version: '0.2.0' }] });
-  assert.equal(fs.existsSync(path.join(cache, '0.2.0')), false);
-  assert.equal(fs.existsSync(path.join(cache, '0.2.1', 'plugin.json')), true);
-  assert.equal(fs.lstatSync(skillDir).isSymbolicLink(), false);
-  assert.equal(fs.readFileSync(path.join(linked, 'SKILL.md'), 'utf8'), 'outside skill');
-  assert.equal(fs.readFileSync(install.skillPath, 'utf8'),
-    fs.readFileSync(new URL('../skills/compact-switch/SKILL.md', import.meta.url), 'utf8'));
-  assert.deepEqual(readJson(path.join(install.backupPath, 'files', '.claude.json')), oldConfig);
+  const install = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  const local = path.join(home, '.claude', 'local-plugins');
+  assert.equal(install.plugin, 'compact-switch@work-workflow');
+  assert.equal(install.pluginRoot, path.join(local, 'compact-switch'));
+  assert.deepEqual(install.validation, { status: 'skipped', reason: 'disabled' });
+  assert.deepEqual(readJson(settingsPath), { ...oldSettings,
+    enabledPlugins: { 'other@work-workflow': true, 'compact-switch@work-workflow': true },
+    extraKnownMarketplaces: { futureaide, 'work-workflow': { source: { source: 'directory', path: local } } } });
+  // No Node server or hook for Claude, and the plugin's own registration and cache stay as they were.
+  assert.deepEqual(readJson(configPath), oldConfig);
+  assert.deepEqual(readJson(registryPath), oldRegistry);
+  assert.equal(readJson(cache).version, '0.2.0');
+  // The skill would take the plugin's /compact-switch command: the link goes, its target stays.
+  assert.equal(fs.existsSync(skillDir), false);
+  assert.deepEqual(fs.readFileSync(path.join(linked, 'SKILL.md')), nodeSkill());
+  assert.equal(install.removed.skill, true);
+  assert.equal(install.skillConflict, null);
+  // The published plugin is the in-process plugin only, listed in the local marketplace.
+  assert.deepEqual(listFiles(install.pluginRoot), [...pluginFiles].sort());
+  for (const rel of pluginFiles) assert.deepEqual(fs.readFileSync(path.join(install.pluginRoot, rel)), pluginSource(rel));
+  assert.deepEqual(readJson(install.marketplacePath), {
+    name: 'work-workflow', owner: { name: JSON.parse(pluginSource('.claude-plugin/plugin.json')).author.name },
+    plugins: [{ name: 'compact-switch', source: './compact-switch' }],
+  });
+  assert.equal(install.version, JSON.parse(pluginSource('.claude-plugin/plugin.json')).version);
   assert.deepEqual(readJson(path.join(install.backupPath, 'files', '.claude', 'settings.json')), oldSettings);
-  assert.equal(readJson(path.join(install.backupPath, 'legacy-cache', 'plugin.json')).version, '0.2.0');
-  assert.ok(core.sameClaudePath(readJson(path.join(install.backupPath, 'restore.json')).skillLink.target, linked));
-  assert.equal(fs.existsSync(path.join(home, '.gemini')), false);
-  assert.equal(install.sharedRuntime, false);
-  assert.equal(installClaudeCompactSwitch({ homeDir: home }).changed, false);
+  const restore = readJson(path.join(install.backupPath, 'restore.json'));
+  assert.deepEqual(restore.files, [path.join('.claude', 'settings.json')]);
+  assert.ok(core.sameClaudePath(restore.skillLink.target, linked));
+  for (const item of ['.gemini', path.join('.agents', 'compact-switch')]) assert.equal(fs.existsSync(path.join(home, item)), false);
+  assert.equal(installClaudeCompactSwitch({ homeDir: home, claudeExe: false }).changed, false);
 });
 
-test('Claude-only reuses the installed App runtime and safely retires an earlier standalone copy', t => {
+test('Claude install removes the Node hook, server and skill of earlier releases and retires the standalone copy', t => {
   const { home } = sandbox(t);
-  const standalone = installClaudeCompactSwitch({ homeDir: home });
-  const unrelated = path.join(standalone.targetRoot, 'unrelated.txt');
-  const previousServer = fs.readFileSync(standalone.mcpServerPath);
-  fs.writeFileSync(unrelated, 'keep');
-  const app = installAntigravityAppPlugin({ homeDir: home });
-  const hookPath = path.join(app.targetRoot, 'hooks', 'claude-hook.mjs');
-  const appHook = fs.readFileSync(hookPath);
-  const config = installClaudeCompactSwitch({ homeDir: home });
-  assert.equal(config.sharedRuntime, true);
-  assert.equal(config.targetRoot, app.targetRoot);
-  assert.equal(config.mcpServerPath, app.mcpServerPath);
-  assert.deepEqual(readJson(config.configPath).mcpServers['compact-switch'].args, [app.mcpServerPath, '--host', 'claude']);
-  for (const groups of Object.values(readJson(config.settingsPath).hooks)) {
-    assert.deepEqual(groups.flatMap(group => group.hooks.map(hook => hook.args)), [[hookPath]]);
+  const standaloneRoot = path.join(home, '.claude', 'compact-switch');
+  const appRoot = path.join(home, '.gemini', 'config', 'plugins', 'compact-switch');
+  const previousServer = Buffer.from('// standalone server from an earlier release\n');
+  fs.mkdirSync(standaloneRoot, { recursive: true });
+  fs.writeFileSync(path.join(standaloneRoot, 'unrelated.txt'), 'keep');
+  fs.mkdirSync(path.join(standaloneRoot, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(standaloneRoot, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(standaloneRoot, 'src', 'mcp-server.mjs'), previousServer);
+  fs.writeFileSync(path.join(standaloneRoot, 'hooks', 'claude-hook.mjs'), '// standalone hook\n');
+  const other = { type: 'command', command: 'independent' };
+  const node = hook => ({ type: 'command', command: process.execPath, args: [hook], timeout: 5 });
+  const standaloneHook = node(path.join(standaloneRoot, 'hooks', 'claude-hook.mjs'));
+  // The App copy as an earlier release stored it, here in a different letter case.
+  const appHookPath = path.join(appRoot, 'hooks', 'claude-hook.mjs');
+  const appHook = node(process.platform === 'win32' ? appHookPath.toUpperCase() : appHookPath);
+  const settingsPath = path.join(home, '.claude', 'settings.json');
+  writeJson(settingsPath, { hooks: {
+    SessionStart: [{ matcher: 'startup', hooks: [appHook, other] }],
+    Stop: [{ hooks: [standaloneHook] }],
+    SessionEnd: [{ hooks: [appHook] }],
+    UserPromptSubmit: [{ hooks: [other] }],
+    PreCompact: [],
+  } });
+  const configPath = path.join(home, '.claude.json');
+  const appServer = { type: 'stdio', command: process.execPath,
+    args: [path.join(appRoot, 'src', 'mcp-server.mjs'), '--host', 'claude'] };
+  writeJson(configPath, { mcpServers: { 'compact-switch': appServer, other: { command: 'other' } } });
+  const skillPath = path.join(home, '.claude', 'skills', 'compact-switch', 'SKILL.md');
+  const oldSkill = nodeSkill();
+  fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+  fs.writeFileSync(skillPath, oldSkill);
+  // An older publication of the plugin, with files this release no longer ships.
+  const pluginRoot = path.join(home, '.claude', 'local-plugins', 'compact-switch');
+  writeJson(path.join(pluginRoot, '.claude-plugin', 'plugin.json'), { name: 'compact-switch', version: '0.0.1' });
+  writeJson(path.join(pluginRoot, '.claude-plugin', 'marketplace.json'), { name: 'inner' });
+  fs.mkdirSync(path.join(pluginRoot, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(pluginRoot, 'tests', 'old.test.ts'), 'stale');
+
+  const install = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  assert.deepEqual(install.removed, { hooks: 3, mcpServer: true, skill: true, standalone: 2 });
+  assert.deepEqual(readJson(settingsPath).hooks, {
+    SessionStart: [{ matcher: 'startup', hooks: [other] }],
+    UserPromptSubmit: [{ hooks: [other] }],
+    PreCompact: [],
+  });
+  assert.deepEqual(readJson(configPath).mcpServers, { other: { command: 'other' } });
+  assert.equal(fs.existsSync(path.dirname(skillPath)), false);
+  for (const dir of ['src', 'hooks']) assert.equal(fs.existsSync(path.join(standaloneRoot, dir)), false);
+  assert.equal(fs.readFileSync(path.join(standaloneRoot, 'unrelated.txt'), 'utf8'), 'keep');
+  const backup = rel => fs.readFileSync(path.join(install.backupPath, 'files', rel));
+  assert.deepEqual(backup(path.join('.claude', 'compact-switch', 'src', 'mcp-server.mjs')), previousServer);
+  assert.deepEqual(backup(path.join('.claude', 'skills', 'compact-switch', 'SKILL.md')), oldSkill);
+  assert.deepEqual(JSON.parse(backup('.claude.json')).mcpServers['compact-switch'], appServer);
+  assert.deepEqual(listFiles(pluginRoot), [...pluginFiles].sort());
+  assert.equal(readJson(settingsPath).enabledPlugins['compact-switch@work-workflow'], true);
+  assert.equal(installClaudeCompactSwitch({ homeDir: home, claudeExe: false }).changed, false);
+});
+
+test('Claude plugin publication stops on a failed check, runs unchecked without Claude Code and keeps a newer copy', t => {
+  const { base, home } = sandbox(t);
+  const settingsPath = path.join(home, '.claude', 'settings.json');
+  const pluginRoot = path.join(home, '.claude', 'local-plugins', 'compact-switch');
+  writeJson(settingsPath, {});
+  // Node stands in for a validator that rejects the plugin.
+  assert.throws(() => installClaudeCompactSwitch({ homeDir: home, claudeExe: process.execPath }),
+    /plugin validate rejected/);
+  assert.deepEqual(readJson(settingsPath), {});
+  assert.equal(fs.existsSync(path.join(home, '.claude', 'local-plugins')), false);
+
+  const unchecked = installClaudeCompactSwitch({ homeDir: home, claudeExe: path.join(base, 'missing', 'claude.exe') });
+  assert.equal(unchecked.validation.status, 'skipped');
+  assert.equal(unchecked.validation.reason, 'claude_not_found');
+  assert.deepEqual(fs.readFileSync(path.join(pluginRoot, 'hooks', 'register.ts')), pluginSource('hooks/register.ts'));
+
+  const manifest = path.join(pluginRoot, '.claude-plugin', 'plugin.json');
+  const newer = { ...readJson(manifest), version: '999.0.0' };
+  writeJson(manifest, newer);
+  const kept = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  assert.equal(kept.kept, 'newer_published');
+  assert.equal(kept.publishedVersion, '999.0.0');
+  assert.deepEqual(readJson(manifest), newer);
+  assert.equal(readJson(settingsPath).enabledPlugins['compact-switch@work-workflow'], true);
+  installClaudeCompactSwitch({ homeDir: home, claudeExe: false, allowDowngrade: true });
+  assert.deepEqual(fs.readFileSync(manifest), pluginSource('.claude-plugin/plugin.json'));
+});
+
+test('Claude install removes its skill under either tool naming and reports a foreign one holding /compact-switch', t => {
+  const { home } = sandbox(t);
+  const skillPath = path.join(home, '.claude', 'skills', 'compact-switch', 'SKILL.md');
+  const write = text => {
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, text);
+  };
+  // The skill with the tool names adjusted to the plugin's, as hand-edited after the switch.
+  write(nodeSkill().toString().replaceAll('compact_switch_status', 'mcp__compact-switch__status')
+    .replaceAll('compact_switch_compact', 'mcp__compact-switch__compact'));
+  const adjusted = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  assert.equal(adjusted.removed.skill, true);
+  assert.equal(adjusted.skillConflict, null);
+  assert.equal(fs.existsSync(path.dirname(skillPath)), false);
+  const foreign = ['---', 'name: compact-switch', 'description: something else', '---', '', 'Unrelated instructions.', '']
+    .join('\n');
+  write(foreign);
+  const kept = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  assert.equal(kept.removed.skill, false);
+  assert.equal(kept.skillConflict, skillPath);
+  assert.equal(kept.changed, false);
+  assert.equal(fs.readFileSync(skillPath, 'utf8'), foreign);
+});
+
+// Node, preloaded with this module, stands in for claude.exe: it logs each call with the home and config dir it ran
+// with, writes the Claude configs during `plugin validate` the way a running Claude Code would when asked to, and
+// fails the subcommand named in FAKE_CLAUDE_FAIL.
+function fakeClaude(t, base, env = {}) {
+  const log = path.join(base, 'fake-claude.jsonl');
+  const script = path.join(base, 'fake-claude.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "const call = [path.basename(process.argv[1] ?? ''), ...process.argv.slice(2)];",
+    'fs.appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ call, home: process.env.USERPROFILE,',
+    '  config: process.env.CLAUDE_CONFIG_DIR ?? null, session: process.env.CLAUDE_CODE_SESSION_ID ?? null }) + "\\n");',
+    "const touch = process.env.FAKE_CLAUDE_TOUCH;",
+    "if (call[1] === 'validate' && touch) {",
+    "  const configFile = path.join(touch, '.claude.json');",
+    "  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));",
+    '  config.numStartups += 1;',
+    "  config.mcpServers.addedDuringValidation = { command: 'added-by-claude' };",
+    '  fs.writeFileSync(configFile, JSON.stringify(config, null, 2));',
+    "  const settingsFile = path.join(touch, '.claude', 'settings.json');",
+    "  const settings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));",
+    "  settings.model = 'changed-during-validation';",
+    '  fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));',
+    '}',
+    'process.exit(call[1] === process.env.FAKE_CLAUDE_FAIL ? 1 : 0);',
+  ].join('\n'));
+  const keys = ['NODE_OPTIONS', 'FAKE_CLAUDE_LOG', 'FAKE_CLAUDE_TOUCH', 'FAKE_CLAUDE_FAIL', 'CLAUDE_CODE_SESSION_ID'];
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  // A session marker the nested claude must not inherit.
+  Object.assign(process.env, { NODE_OPTIONS: `--import=${pathToFileURL(script).href}`, FAKE_CLAUDE_LOG: log,
+    CLAUDE_CODE_SESSION_ID: randomUUID(), ...env });
+  t.after(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  return { calls: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [] };
+}
+
+test('Claude config changes made while the plugin is checked are kept and the same edits applied', t => {
+  const { base, home } = sandbox(t);
+  const legacy = path.join(home, '.gemini', 'config', 'plugins', 'compact-switch');
+  const configPath = path.join(home, '.claude.json');
+  const settingsPath = path.join(home, '.claude', 'settings.json');
+  writeJson(configPath, { numStartups: 7, mcpServers: {
+    'compact-switch': { type: 'stdio', command: process.execPath, args: [path.join(legacy, 'src', 'mcp-server.mjs'), '--host', 'claude'] },
+    other: { command: 'other' } } });
+  writeJson(settingsPath, { model: 'opus', hooks: { Stop: [{ hooks: [
+    { type: 'command', command: process.execPath, args: [path.join(legacy, 'hooks', 'claude-hook.mjs')], timeout: 5 }] }] } });
+  fakeClaude(t, base, { FAKE_CLAUDE_TOUCH: home });
+
+  const install = installClaudeCompactSwitch({ homeDir: home, claudeExe: process.execPath });
+  assert.equal(install.validation.status, 'passed');
+  const config = readJson(configPath);
+  assert.equal(config.numStartups, 8);
+  assert.deepEqual(config.mcpServers, { other: { command: 'other' }, addedDuringValidation: { command: 'added-by-claude' } });
+  const settings = readJson(settingsPath);
+  assert.equal(settings.model, 'changed-during-validation');
+  assert.equal(settings.hooks, undefined);
+  assert.equal(settings.enabledPlugins['compact-switch@work-workflow'], true);
+  // Each backup is the version the write replaced.
+  assert.equal(readJson(path.join(install.backupPath, 'files', '.claude.json')).numStartups, 8);
+  assert.equal(readJson(path.join(install.backupPath, 'files', '.claude', 'settings.json')).model, 'changed-during-validation');
+});
+
+test('a failed settings.json write puts .claude.json back and names the backup', t => {
+  const { home } = sandbox(t);
+  const legacy = path.join(home, '.gemini', 'config', 'plugins', 'compact-switch');
+  const configPath = path.join(home, '.claude.json');
+  const settingsPath = path.join(home, '.claude', 'settings.json');
+  writeJson(configPath, { mcpServers: {
+    'compact-switch': { type: 'stdio', command: process.execPath, args: [path.join(legacy, 'src', 'mcp-server.mjs'), '--host', 'claude'] } } });
+  writeJson(settingsPath, { hooks: { Stop: [{ hooks: [
+    { type: 'command', command: process.execPath, args: [path.join(legacy, 'hooks', 'claude-hook.mjs')], timeout: 5 }] }] } });
+  const configBytes = fs.readFileSync(configPath);
+  const settingsBytes = fs.readFileSync(settingsPath);
+  // A reader holds settings.json without delete sharing for longer than the installer retries.
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.resolve(String(to)) === settingsPath) throw Object.assign(new Error('settings.json is held open'), { code: 'EPERM' });
+    return rename(from, to);
+  });
+  let error;
+  try {
+    installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  } catch (err) {
+    error = err;
   }
-  assert.deepEqual(fs.readFileSync(hookPath), appHook);
-  assert.equal(fs.existsSync(standalone.mcpServerPath), false);
-  assert.deepEqual(fs.readFileSync(path.join(config.backupPath, 'files', path.relative(home, standalone.mcpServerPath))),
-    previousServer);
-  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
-  assert.deepEqual(fs.readFileSync(config.skillPath), fs.readFileSync(path.join(app.targetRoot, 'skills', 'compact-switch', 'SKILL.md')));
-  assert.equal(installClaudeCompactSwitch({ homeDir: home }).changed, false);
+  t.mock.restoreAll();
+  assert.equal(error?.code, 'EPERM');
+  assert.deepEqual(error.rolledBack, [configPath]);
+  assert.deepEqual(fs.readFileSync(configPath), configBytes);
+  assert.deepEqual(fs.readFileSync(settingsPath), settingsBytes);
+  assert.deepEqual(fs.readFileSync(path.join(error.backupPath, 'files', '.claude.json')), configBytes);
+  // Nothing was half migrated, so the next run completes it.
+  installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+  assert.equal(readJson(configPath).mcpServers['compact-switch'], undefined);
+  assert.equal(readJson(settingsPath).hooks, undefined);
+});
+
+test('Claude install recognises the skill of every release by its description or exact text', t => {
+  const released = [
+    // 9763d53 and e076f1c named no tool at all.
+    '---\nname: compact-switch\ndescription: 压缩上下文并原样恢复进展\n---\n\n旧上下文无助后续时，存目标与进展并压缩\n',
+    '---\nname: compact-switch\ndescription: 压缩上下文并原样恢复进展\n---\n\n旧记录无用时，只存目标与后续所需并压缩\n',
+    // An earlier wording, edited by hand.
+    '---\nname: compact-switch\ndescription: 长对话压缩续跑，原样恢复 keep 留言。\n---\n\n- 自己改过的一行\n',
+    // The current skill as a Windows checkout wrote it.
+    nodeSkill().toString().replace(/\r?\n/g, '\r\n'),
+  ];
+  for (const text of released) {
+    const { home } = sandbox(t);
+    const skillPath = path.join(home, '.claude', 'skills', 'compact-switch', 'SKILL.md');
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.writeFileSync(skillPath, text);
+    const install = installClaudeCompactSwitch({ homeDir: home, claudeExe: false });
+    assert.equal(install.removed.skill, true, text);
+    assert.equal(install.skillConflict, null);
+    assert.equal(fs.existsSync(path.dirname(skillPath)), false);
+    assert.equal(fs.readFileSync(path.join(install.backupPath, 'files', '.claude', 'skills', 'compact-switch', 'SKILL.md'), 'utf8'), text);
+  }
+});
+
+test('Claude install registers the plugin with Claude Code and reports the command when it cannot', t => {
+  const { base, home } = sandbox(t);
+  writeJson(path.join(home, '.claude', 'settings.json'), {});
+  const fake = fakeClaude(t, base);
+  const first = installClaudeCompactSwitch({ homeDir: home, claudeExe: process.execPath });
+  assert.deepEqual(first.registration, { status: 'ok', action: 'install' });
+  const [validate, install] = fake.calls();
+  assert.deepEqual(validate.call.slice(0, 2), ['plugin', 'validate']);
+  assert.notEqual(validate.config, null);
+  // A new install names the marketplace folder so a fresh Claude Code adds it first; it runs against this home's real
+  // Claude config, outside the caller's Claude session.
+  const market = path.join(home, '.claude', 'local-plugins');
+  assert.deepEqual(install, { call: ['plugin', 'install', 'compact-switch', '--marketplace', market, '--scope', 'user'], home,
+    config: null, session: null });
+  writeJson(path.join(home, '.claude', 'plugins', 'installed_plugins.json'),
+    { version: 2, plugins: { 'compact-switch@work-workflow': [{ scope: 'user' }] } });
+  assert.deepEqual(installClaudeCompactSwitch({ homeDir: home, claudeExe: process.execPath }).registration,
+    { status: 'ok', action: 'update' });
+  process.env.FAKE_CLAUDE_FAIL = 'update';
+  const failed = installClaudeCompactSwitch({ homeDir: home, claudeExe: process.execPath });
+  assert.equal(failed.ok, true);
+  assert.equal(failed.registration.status, 'failed');
+  assert.equal(failed.registration.command, 'claude plugin update compact-switch@work-workflow --scope user');
+  const missing = installClaudeCompactSwitch({ homeDir: home, claudeExe: path.join(base, 'missing', 'claude.exe') });
+  assert.deepEqual(missing.registration, { status: 'not_run', reason: 'claude_not_found',
+    command: `claude plugin install compact-switch --marketplace ${/\s/.test(market) ? `"${market}"` : market} --scope user` });
 });
 
 test('Claude MCP uses its own session and restores the exact goal and keep once, per native boundary', async t => {
@@ -346,7 +610,7 @@ test('installed Claude MCP replies to empty compact with saved progress and refu
   const box = sandbox(t);
   const a = session(box);
   const b = session(box);
-  const { mcpServerPath } = installClaudeCompactSwitch({ homeDir: box.home });
+  const { mcpServerPath } = registerNodeClaude(box.home);
   const child = spawn(process.execPath, [mcpServerPath, '--host', 'claude'], {
     cwd: box.cwd, env: { ...box.env, CLAUDE_CODE_SESSION_ID: a.id, COMPACT_SWITCH_TEST_NATIVE: '1',
       COMPACT_SWITCH_CLI_POLL_MS: '20', COMPACT_SWITCH_CLI_MAX_POLLS: '80' },
@@ -468,7 +732,7 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
   const box = sandbox(t, { trackWorkers: true });
   Object.assign(box.env, { COMPACT_SWITCH_TEST_NATIVE: '1', COMPACT_SWITCH_CLI_MAX_POLLS: '320',
     COMPACT_SWITCH_CLI_POLL_MS: '15' });
-  const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
+  const installed = registerNodeClaude(box.home);
   const entry = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
   const a = session(box);
   const invoke = (event, fields, env = box.env, source = a) => JSON.parse(execFileSync(process.execPath, [entry], {
@@ -584,7 +848,7 @@ test('installed Claude hooks launch one interactive waiter after an early Stop a
 
 test('Claude reentry keeps the Stop waiter when an earlier turn is interrupted', async t => {
   const box = sandbox(t, { trackWorkers: true });
-  const installed = installClaudeCompactSwitch({ homeDir: box.home, nodeExec: process.execPath });
+  const installed = registerNodeClaude(box.home);
   const hook = path.join(installed.targetRoot, 'hooks', 'claude-hook.mjs');
   for (const mode of ['duplicate Stop', 'explicit compact', 'current turn interruption']) await t.test(mode, async () => {
     const launchesBefore = box.workers().length;
@@ -799,3 +1063,94 @@ for (const native of [true, false]) {
     assert.equal(other.load().keep, undefined);
   });
 }
+
+test('Claude keeps counting its launch transcript and binding turns after a Bash cd', t => {
+  const box = sandbox(t);
+  const moved = path.join(box.cwd, 'moved');
+  fs.mkdirSync(moved);
+  const a = session(box, randomUUID(), { delayedInput: true });
+  const at = (cwd, fields) => {
+    const uuid = randomUUID();
+    a.append({ uuid, cwd, ...fields });
+    return uuid;
+  };
+  const reply = (parentUuid, stop_reason, input_tokens) => ({ type: 'assistant', parentUuid,
+    message: { stop_reason, usage: { input_tokens } } });
+  const toolResult = parentUuid => ({ type: 'user', parentUuid,
+    message: { content: [{ type: 'tool_result', tool_use_id: 'cd', content: '' }] } });
+  const hook = (event, fields) => runClaudeHook({ hook_event_name: event, session_id: a.id, cwd: moved,
+    transcript_path: a.args.transcriptPath, ...fields }, box.env);
+  // Claude persists a Bash `cd`: later rows and hook payloads carry it, the file stays under the launch project.
+  const seed = at(box.cwd, { type: 'user', message: { content: 'seed' } });
+  let tail = at(box.cwd, reply(seed, 'tool_use', 1000));
+  tail = at(moved, toolResult(tail));
+  tail = at(moved, reply(tail, 'tool_use', 2000));
+  tail = at(box.cwd, toolResult(tail));
+  tail = at(box.cwd, reply(tail, 'end_turn', 3000));
+  at(box.cwd, { type: 'system', subtype: 'turn_duration', parentUuid: tail });
+  const first = core.inspectHostTranscript(a.args);
+  assert.equal(first.latestContextTokens, 3000);
+  assert.equal(first.lastAssistant?.stepIndex, first.lastTokenStepIndex);
+  assert.ok(first.terminalStepIndex > first.lastTokenStepIndex);
+
+  assert.deepEqual(hook('UserPromptSubmit', { prompt: 'question after cd' }), {});
+  const question = at(moved, { type: 'user', parentUuid: tail, message: { content: 'question after cd' } });
+  tail = at(moved, reply(question, 'end_turn', 4000));
+  at(moved, { type: 'system', subtype: 'turn_duration', parentUuid: tail });
+  for (const cwd of [box.cwd, moved]) {
+    const view = core.inspectHostTranscript({ ...a.args, cwd });
+    assert.equal(view.path, a.args.transcriptPath);
+    assert.equal(view.latestContextTokens, 4000);
+    assert.equal(view.lastClaudeInput.id, question);
+    assert.equal(view.claudeTurn.id, a.load().claudeLaunch.turn.id);
+    assert.equal(core.bindClaudeTurnInput(view.claudeTurn, view)?.id, question);
+  }
+  hook('Stop');
+  assert.ok(a.load().claudeLaunch.turn.stoppedAt);
+});
+
+test('Claude Stop after a Bash cd claims the deferred ticket and resumes from the launch cwd', async t => {
+  const box = sandbox(t);
+  box.env.COMPACT_SWITCH_TEST_NATIVE = '1';
+  const moved = path.join(box.cwd, 'moved');
+  fs.mkdirSync(moved);
+  writeJson(path.join(box.home, '.claude', 'settings.json'), { hooks: { Stop: [{ hooks: [{ type: 'command',
+    command: process.execPath, args: [fileURLToPath(new URL('../hooks/claude-hook.mjs', import.meta.url))] }] }] } });
+  const a = session(box);
+  const state = a.load();
+  Object.assign(state, { goal, keep });
+  core.saveSessionState(a.id, state, box.env, 'claude');
+  const workers = [];
+  const hook = (event, fields) => runClaudeHook({ hook_event_name: event, session_id: a.id, cwd: moved,
+    transcript_path: a.args.transcriptPath, ...fields }, box.env, { onWorker: worker => workers.push(worker) });
+  const at = (cwd, fields) => a.append({ cwd, ...fields });
+  at(box.cwd, { type: 'assistant', message: { stop_reason: 'tool_use', usage: { input_tokens: 150000 } } });
+  at(moved, { type: 'assistant', message: { stop_reason: 'end_turn', usage: { input_tokens: 210000 } } });
+  at(moved, { type: 'system', subtype: 'turn_duration' });
+  const queued = hook('UserPromptSubmit', { prompt: 'continue after cd' });
+  assert.match(queued.hookSpecificOutput.additionalContext, /本轮结束自动压缩/);
+  const deferred = a.load().pendingCompact;
+  assert.equal(deferred.workerState, 'deferred');
+  assert.equal(deferred.armedTurnId, a.load().claudeLaunch.turn.id);
+  at(moved, { type: 'user', message: { content: 'continue after cd' } });
+  at(moved, { type: 'assistant', message: { stop_reason: 'end_turn', usage: { input_tokens: 215000 } } });
+  at(moved, { type: 'system', subtype: 'turn_duration' });
+  assert.deepEqual(hook('Stop'), {});
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].ticket, deferred.ticket);
+  assert.equal(workers[0].cwd, box.cwd);
+  assert.equal(workers[0].transcriptPath, a.args.transcriptPath);
+  assert.equal(a.load().pendingCompact.workerState, 'starting');
+  assert.equal(a.load().claudeLaunch.turn.workerClaimed, true);
+
+  // `claude --resume` resolves the session from its working directory, so the waiter keeps the launch cwd.
+  const result = await runCliAutoCompact({ host: 'claude', id: a.id, ticket: deferred.ticket,
+    cwd: workers[0].cwd, transcriptPath: workers[0].transcriptPath, env: box.env });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.stage, 'resume');
+  assert.equal(a.load().pendingCompact.reportStatus, 'cli_claude_resume_continued');
+  const calls = fs.readFileSync(box.env.COMPACT_SWITCH_TEST_CALLS, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map(call => [call.stage, call.cwd]), [['compact', box.cwd], ['resume', box.cwd]]);
+  assert.deepEqual(calls[0].argv.slice(0, 2), ['--resume', a.id]);
+  assert.ok(calls[1].injected.includes(goal) && calls[1].injected.includes(keep));
+});
