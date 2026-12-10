@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { installAntigravityAppPlugin } from '../install.mjs';
 import * as core from '../src/core.mjs';
+import { appRuntimeDigest } from '../src/mcp-runtime.mjs';
 
 const conversationId = 'source';
 const user = (step_index, content, fields = {}) =>
@@ -29,8 +30,14 @@ async function fixture(t, { wake = false, count = 1, legacy = true } = {}) {
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
   const env = { HOME: homeDir, USERPROFILE: homeDir };
-  const { targetRoot } = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
-  const { startAppAutoCompactWorker } = await import(pathToFileURL(path.join(targetRoot, 'bin/app-auto-compact.mjs')).href);
+  const installed = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
+  // Supply the registration and revision written by the matching installer.
+  const registration = path.join(installed.registrationRoot, 'plugin.json');
+  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: core.PLUGIN_VERSION });
+  const manifest = JSON.parse(fs.readFileSync(installed.manifestPath));
+  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(installed.targetRoot)}`;
+  core.writeJsonAtomically(installed.manifestPath, manifest);
+  const { startAppAutoCompactWorker } = await import(pathToFileURL(path.join(installed.targetRoot, 'bin/app-auto-compact.mjs')).href);
   const key = { conversationId, env };
   const state = core.loadSessionState(conversationId, env, 'antigravity');
   const createdAtMs = Date.now();
@@ -312,4 +319,51 @@ test('a gap before a pure receipt defers both an indexed Stop and a matching pla
   await assertWaiting(f, 'waiting_for_transcript');
   f.write(summary(5), summary(6), receipt, response);
   await assertFinished(f, 'completed', 'resumed_in_place');
+});
+
+test('a dispatched plain resume can cross the checkpoint-to-input gap only once', async t => {
+  const f = await fixture(t, { legacy: false });
+  const cp = 2456;
+  const receipt = 2459;
+  const c = user(cp - 1, '/compact');
+  const checkpoint = { step_index: cp, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE' };
+  const rows = [c, checkpoint, user(receipt, '继续'), planner(receipt + 1, { status: 'RUNNING' }), planner(2461)];
+  f.patch({ checkpointStepIndex: cp,
+    compactAttempt: { watermark: cp - 2, count: 1, outcome: 'submitted' },
+    resumeAttempt: { count: 1, plain: true, watermark: cp, through: 2461, outcome: 'submitted' } });
+  const evidence = () => core.appSourceDeliveryEvidence(f.read(), core.readAppCompactTranscript({ conversationId, env: f.env }));
+  f.write(...rows);
+  assert.deepEqual(evidence().turns.map(turn => turn.input.stepIndex), [receipt]);
+  const sent = f.read().resumeAttempt;
+  f.patch({ resumeAttempt: { ...sent, outcome: 'not_sent' } });
+  assert.equal(evidence().turns.length, 0);
+  f.patch({ resumeAttempt: sent, sourceWakeAttempt: { ...sent } });
+  assert.equal(evidence().turns.length, 0);
+  f.patch({ resumeAttempt: sent, sourceWakeAttempt: null });
+  f.write(c, checkpoint, user(cp + 1, 'different task'), ...rows.slice(2));
+  assert.equal(evidence().turns.length, 0);
+  f.write(...rows);
+  f.start();
+  await assertFinished(f, 'completed', 'resumed_in_place');
+});
+
+test('an original user anchor and its completed tool turn tolerate skipped native tool indexes', async t => {
+  const f = await fixture(t);
+  const anchor = user(0, 'original user task');
+  const rows = [anchor, planner(1, { status: 'RUNNING' }), planner(2, { tool_calls: [{ name: 'example' }] }),
+    { step_index: 6, type: 'TOOL_RESULT', source: 'SYSTEM', status: 'DONE' }, planner(8)];
+  const native = () => core.readAppCompactTranscript({ conversationId, env: f.env });
+  f.write(...rows);
+  let transcript = native();
+  assert.equal(core.automaticAgyTurnStep(transcript, transcript.lastExplicitInput, 8)?.stepIndex, 8);
+  assert.equal(core.appCompactNativeActive(transcript), false);
+  assert.equal(core.hasAppNativePrefixThrough(transcript, 8), false);
+  const restart = { step_index: 7, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE',
+    content: 'All your background tasks have been stopped due to server restart' };
+  f.write(...rows, restart);
+  transcript = native();
+  assert.equal(core.automaticAgyTurnStep(transcript, transcript.lastExplicitInput, 8), undefined);
+  f.write(...rows.slice(0, -1), user(7, 'new task'), planner(8));
+  transcript = native();
+  assert.equal(core.readAppCompactTurn(transcript, transcript.firstExplicitInput).steps.some(row => row.stepIndex === 8), false);
 });
