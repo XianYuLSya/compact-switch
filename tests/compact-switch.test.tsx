@@ -276,7 +276,7 @@ const FILES = {
     roleFilePattern: 'team/{role}/ROLE.md',
   }),
   [`${SKILL}/SKILL.md`]: '入口原文第一句',
-  [`${SKILL}/team/lead/ROLE.md`]: '领队卡原文',
+  [`${SKILL}/team/lead/ROLE.md`]: '角色卡原文',
   [`${SKILL}/team/reviewer/ROLE.md`]: '审查卡原文',
   '/tmp/repo/docs/STATUS.md': [
     '# 项目状态',
@@ -867,8 +867,8 @@ test('支持中英文角色、分批记录 docs 按路径去重更新与清空�
   expect(initial[1]?.text).not.toContain('不该自动灌入')
 
   // 第一批只存中文角色，空白的 docs / goal / keep 都不显示
-  expect(await status($, { role: '主控' })).toBe('已保存')
-  expect(await status($, { restore: true })).toBe(`${ROLE_MARK}\n主控`)
+  expect(await status($, { role: '蓝鹭' })).toBe('已保存')
+  expect(await status($, { restore: true })).toBe(`${ROLE_MARK}\n蓝鹭`)
 
   // 第二批补充 docs（带用途说明）和 goal
   expect(await status($, {
@@ -883,7 +883,7 @@ test('支持中英文角色、分批记录 docs 按路径去重更新与清空�
 
   const mid = await status($, { restore: true })
   expect(mid).toBe([
-    `${ROLE_MARK}\n主控`,
+    `${ROLE_MARK}\n蓝鹭`,
     `${DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n总控指挥台: .map/maps/期1/plan.json\n工单: D:\\Work\\task.md`,
     `${GOAL_MARK}\n完成极简指针改造`,
   ].join('\n\n'))
@@ -1208,10 +1208,10 @@ test('config.json 支持 UTF-8 BOM；拒绝 roleFilePattern 路径穿越与非�
     entryFile: 'SKILL.md',
     roleFilePattern: 'roles/{role}.md',
   })}`
-  world.files['/tmp/bom-skill/roles/lead.md'] = '\uFEFF带 BOM 的领队卡'
+  world.files['/tmp/bom-skill/roles/lead.md'] = '\uFEFF带 BOM 的角色卡'
   const validText = (await $.prompt.compose(compose)).sections[1]?.text ?? ''
   expect(validText).toContain(`${ROLE_MARK}\nlead（角色卡: /tmp/bom-skill/roles/lead.md）`)
-  expect(validText).not.toContain('带 BOM 的领队卡')
+  expect(validText).not.toContain('带 BOM 的角色卡')
 
   // 直接调用 buildResident 传非法 role 时内部复检拦截
   const directInvalid = await buildResident(
@@ -1292,7 +1292,7 @@ test('独立设置任意单字段即可生效，未设任何项时只放一行�
 test('通用角色指针寻址：支持环境变量覆盖、config.json 模板、四级探测及阶段单关指针，拦截符号链接', async ($, on) => {
   const genericFiles = {
     '/tmp/generic-skills/SKILL.md': '通用入口正文',
-    '/tmp/generic-skills/roles/lead.md': 'roles 目录下的领队卡',
+    '/tmp/generic-skills/roles/lead.md': 'roles 目录下的角色卡',
     '/tmp/generic-skills/team/reviewer/ROLE.md': 'team/ROLE.md 审查卡',
     '/tmp/generic-skills/team/reviewer/doing.md': '施工单关正文',
     '/tmp/generic-skills/team/builder/SKILL.md': 'team/SKILL.md 执行卡',
@@ -1320,9 +1320,13 @@ test('通用角色指针寻址：支持环境变量覆盖、config.json 模板�
   expect(await status($, { restore: true })).not.toContain('角色卡:')
   world.links.delete('/tmp/generic-skills/team/reviewer')
 
-  // 中文岗位自动映射到对应 slug 角色卡指针
-  await $.tool.call({ tool: STATUS, role: '执行师' })
-  expect(await status($, { restore: true })).toContain('执行师（角色卡: /tmp/generic-skills/team/builder/SKILL.md）')
+  world.files[CONFIG_PATH] = JSON.stringify({ roleAliases: { '蓝鹭': 'lead', '蓝鹭-A': 'builder', reviewer: 'lead' } })
+  await $.tool.call({ tool: STATUS, role: '蓝鹭-a2' })
+  expect(await status($, { restore: true })).toContain('蓝鹭-a2（角色卡: /tmp/generic-skills/team/builder/SKILL.md）')
+  await $.tool.call({ tool: STATUS, role: 'reviewer-3' })
+  expect(await status($, { restore: true })).toContain('角色卡: /tmp/generic-skills/roles/lead.md')
+  await $.tool.call({ tool: STATUS, role: '蓝鹭群' })
+  expect(await status($, { restore: true })).not.toContain('角色卡:')
 
   await $.tool.call({ tool: STATUS, role: 'scout' })
   expect(await status($, { restore: true })).toContain('角色卡: /tmp/generic-skills/team/scout/profile.md')

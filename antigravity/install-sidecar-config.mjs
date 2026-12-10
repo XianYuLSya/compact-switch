@@ -78,7 +78,7 @@ export function editCompactSwitchSidecar(text, name, entry) {
   return replace(text, found.keyStart, found.end, '');
 }
 
-function enable(text) {
+export function enabledSidecarConfig(text) {
   const root = parseDocument(text);
   if (!root.members) throw new Error('Config root must be an object');
   const sidecars = member(root, 'sidecars');
@@ -144,11 +144,15 @@ function restoreWindows(target, backupDir, { published, displaced }) {
 }
 
 /** Call during installation. beforeCommit is an optional synchronous conflict-test hook. */
-export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit } = {}) {
+export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit, plannedBytes } = {}) {
   const dir = path.join(homeDir, '.gemini', 'config');
   const target = path.join(dir, 'config.json');
   const backupDir = path.join(dir, '.compact-switch-backups');
   let expected = readOptional(target);
+  const checkPlan = bytes => {
+    if (plannedBytes !== undefined && !same(bytes, plannedBytes)) throw new Error('Sidecar config changed after backup');
+  };
+  checkPlan(expected);
   let source = expected;
   let changed = false;
   const backupPaths = [];
@@ -157,7 +161,7 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
   try {
     for (let attempt = 0; attempt < MAX_REPLACEMENT_ATTEMPTS; attempt++) {
       const text = decode(source);
-      const updated = enable(text);
+      const updated = enabledSidecarConfig(text);
       if (updated === text && source !== null && same(source, expected)) return { changed, backupPath: backupPaths[0] ?? null, backupPaths };
       const output = Buffer.from(updated);
       parseDocument(updated);
@@ -169,7 +173,7 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
         if (expected === null) {
           try { fs.linkSync(tmp, target); } catch (error) {
             if (error.code !== 'EEXIST') throw error;
-            expected = readOptional(target); source = expected;
+            expected = readOptional(target); checkPlan(expected); source = expected;
             continue;
           }
         } else {
@@ -179,6 +183,7 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
             const current = readOptional(target);
             if (!same(current, expected)) {
               if (recovery) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
+              checkPlan(current);
               source = current; expected = current;
               continue;
             }
@@ -189,6 +194,7 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
             if (!same(displaced, expected)) {
               // Keep the replaced bytes available for restoration if rebasing fails.
               recovery = { published: output, displaced };
+              checkPlan(displaced);
               if (!same(readOptional(target), output)) throw new Error('Config changed during reconciliation; displaced versions retained in backup directory');
               source = displaced; expected = output;
               continue;
@@ -202,6 +208,7 @@ export function enableAppCompactSidecar({ homeDir = os.homedir(), beforeCommit }
             backupPaths.push(backup);
             const current = readOptional(target);
             if (!same(current, expected) || !same(fs.readFileSync(backup), expected)) {
+              checkPlan(current);
               source = current; expected = current;
               continue;
             }

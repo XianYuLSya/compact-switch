@@ -26,12 +26,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  PLUGIN_VERSION, appCompactManifestPath, parseLoopbackLsAddress, resolveClaudeExecutable, writeJsonAtomically,
+  appCompactManifestPath, parseLoopbackLsAddress, resolveClaudeExecutable, writeJsonAtomically,
 } from './src/core.mjs';
 import { buildAppCompactManifest, compactSwitchRoots } from './src/mcp-runtime.mjs';
-import { enableAppCompactSidecar } from './install-sidecar-config.mjs';
+import { enableAppCompactSidecar, enabledSidecarConfig } from './install-sidecar-config.mjs';
 
 const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
+const DIGEST_FILES = ['bin/app-auto-compact.mjs', 'src/app-handover.mjs', 'src/core.mjs', 'src/mcp-runtime.mjs'];
+export function runtimeDigest(root) {
+  const digest = createHash('sha256');
+  for (const rel of DIGEST_FILES) {
+    const bytes = fs.readFileSync(path.join(root, rel));
+    digest.update(rel).update('\0').update(String(bytes.length), 'ascii').update('\0').update(bytes);
+  }
+  return digest.digest('hex');
+}
 // The in-process Claude Code plugin lives at the repository root and is served from a local marketplace.
 const CLAUDE_PLUGIN_SOURCE = path.resolve(SRC_ROOT, '..');
 const CLAUDE_MARKETPLACE = 'work-workflow';
@@ -225,23 +234,19 @@ export function repointLegacyMcpServers(existingToml, { homeDir }) {
   }).join('');
 }
 
+function repairedAgyBytes(bytes, localAppData) {
+  if (!bytes || !localAppData || !fs.statSync(path.join(localAppData, 'agy', 'bin', 'agy.exe'), { throwIfNoEntry: false })?.isFile()) return bytes;
+  const text = bytes.toString('utf8');
+  return text.includes('??') && /agy[\\/]bin[\\/]agy\.exe/i.test(text)
+    ? Buffer.from('@echo off\r\n"%LOCALAPPDATA%\\agy\\bin\\agy.exe" %*\r\n', 'ascii') : bytes;
+}
+
 export function repairBrokenAgyCmd({ binDir, localAppData }) {
   if (!binDir || !localAppData) return false;
-  const agyCmdPath = path.join(binDir, 'agy.cmd');
-  const realAgyExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-  try {
-    if (!fs.existsSync(realAgyExe) || !fs.statSync(realAgyExe).isFile()) return false;
-    if (!fs.existsSync(agyCmdPath) || !fs.statSync(agyCmdPath).isFile()) return false;
-    const content = fs.readFileSync(agyCmdPath, 'utf8');
-    if (content.includes('??') && /agy[\\/]bin[\\/]agy\.exe/i.test(content)) {
-      const fixed = '@echo off\r\n"%LOCALAPPDATA%\\agy\\bin\\agy.exe" %*\r\n';
-      fs.writeFileSync(agyCmdPath, fixed, 'ascii');
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
+  const file = path.join(binDir, 'agy.cmd');
+  const original = readOptional(file);
+  const next = repairedAgyBytes(original, localAppData);
+  return !sameBytes(original, next) && publishFile(file, next);
 }
 
 export function refreshAntigravityMcpServer(
@@ -335,27 +340,6 @@ function publishFile(file, contents, mode) {
   return true;
 }
 
-// Publish edit(current bytes) through a rename. The file is read again just before the write: when another writer
-// changed it meanwhile, the same edit is applied to their bytes instead, so their change is kept. `save` receives
-// the bytes being replaced first. `edit` returns undefined for no change.
-function rewriteFile(file, edit, save) {
-  let previous = readOptional(file);
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const next = edit(previous);
-    if (next === undefined || sameBytes(next, previous)) return { changed: false, previous };
-    const current = readOptional(file);
-    if (!sameBytes(current, previous)) {
-      previous = current;
-      continue;
-    }
-    if (previous !== undefined) save?.(file, previous);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    replaceBytes(file, next, previous === undefined ? 0o600 : fs.statSync(file).mode & 0o777);
-    return { changed: true, previous, written: next };
-  }
-  throw new Error(`${file} kept changing during installation and was left as it was`);
-}
-
 // A linked file (a symlink, or a hard link as dotfile managers make) is written in place, so the link and the
 // file it shares stay one. Anything else is published whole through a rename.
 function replaceBytes(file, bytes, mode) {
@@ -373,15 +357,164 @@ function replaceBytes(file, bytes, mode) {
   }
 }
 
-function deployRuntime(home) {
-  const root = compactSwitchRoots(home).runtimeRoot;
-  let changed = false;
+const jsonBytes = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
+const hashBytes = bytes => bytes === undefined ? null : createHash('sha256').update(bytes).digest('hex');
+const locked = err => ['EACCES', 'EPERM', 'EBUSY'].includes(err.code);
+
+function checkPhysical(home, file, allowHardlink = false) {
+  const relative = path.relative(home, file);
+  const anchor = relative.startsWith('..' + path.sep) || path.isAbsolute(relative) ? path.parse(file).root : home;
+  let current = anchor;
+  for (const part of path.relative(anchor, file).split(path.sep)) {
+    current = path.join(current, part);
+    const info = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!info) break;
+    if (current === file ? !info.isFile() || (!allowHardlink && info.nlink > 1) : !info.isDirectory()) {
+      throw Object.assign(new Error('Linked or non-regular installation path: ' + current), { code: 'ELINK' });
+    }
+  }
+}
+
+// Materialize the whole write set before publishing its first file. The journal also survives
+// an interrupted process. A conflicting user edit is preserved on both commit and restore.
+class InstallPlan {
+  constructor(home) {
+    this.home = home;
+    this.entries = new Map();
+    this.applied = new Set();
+    this.backupPath = null;
+  }
+
+  add(file, after, options = {}) {
+    file = path.resolve(file);
+    checkPhysical(this.home, file, options.hardlink);
+    const before = readOptional(file);
+    const edit = typeof after === 'function' ? after : undefined;
+    if (edit) after = edit(before);
+    if (sameBytes(before, after)) return false;
+    const mode = fs.statSync(file, { throwIfNoEntry: false })?.mode;
+    this.entries.set(file, { file, before, after, mode, edit, ...options });
+    return true;
+  }
+
+  prepare() {
+    if (!this.entries.size && !this.skillLink) return;
+    checkPhysical(this.home, path.join(this.home, '.agents', 'compact-switch-install-backups', 'placeholder'));
+    this.backupPath = installBackupDir(this.home, 'install-');
+    const entries = [];
+    for (const item of this.entries.values()) {
+      if (item.edit) {
+        checkPhysical(this.home, item.file, item.hardlink);
+        item.mode = fs.statSync(item.file, { throwIfNoEntry: false })?.mode;
+        item.before = readOptional(item.file);
+        item.after = item.edit(item.before);
+        if (sameBytes(item.before, item.after)) { this.entries.delete(item.file); continue; }
+      }
+      const { file, before, after, mode, hardlink } = item;
+      if (before !== undefined) backupFile(this.home, this.backupPath, file, before);
+      entries.push({ file, before: hashBytes(before), after: hashBytes(after), mode, hardlink });
+    }
+    // Verify the saved set together, including the manifest, before the first publish.
+    const manifest = { home: this.home, entries, skillLink: this.skillLink };
+    const file = path.join(this.backupPath, 'install.json');
+    fs.writeFileSync(file, jsonBytes(manifest), { flag: 'wx', mode: 0o600 });
+    if (!isDeepStrictEqual(readJsonFile(file), JSON.parse(JSON.stringify(manifest)))) throw new Error('Invalid install journal');
+    verifyInstallBackups(this.backupPath, manifest);
+  }
+
+  check(item) {
+    checkPhysical(this.home, item.file, item.hardlink);
+    if (!sameBytes(readOptional(item.file), item.before)) throw new Error('Install target changed: ' + item.file);
+  }
+
+  publish(file) {
+    const item = this.entries.get(file);
+    if (!item) return false;
+    this.check(item);
+    const changed = publishFile(file, item.after, item.mode ?? item.sourceMode);
+    if (changed) this.applied.add(file);
+    return changed;
+  }
+}
+
+function verifyInstallBackups(dir, { home, entries }) {
+  for (const { file, before } of entries) {
+    if (before === null) continue;
+    const copy = path.join(dir, 'files', backupName(home, file).name);
+    checkPhysical(dir, copy);
+    if (hashBytes(fs.readFileSync(copy)) !== before) throw new Error('Install backup verification failed: ' + file);
+  }
+}
+
+export function restoreInstall(dir, homeDir = os.homedir(), env = process.env, applied) {
+  const home = path.resolve(homeDir);
+  dir = path.resolve(dir);
+  const base = path.join(home, '.agents', 'compact-switch-install-backups');
+  if (!samePath(path.dirname(dir), base)) throw new Error('Expected an installation backup under ' + base);
+  checkPhysical(home, path.join(dir, 'install.json'));
+  const manifest = readJsonFile(path.join(dir, 'install.json'));
+  if (!manifest || !samePath(home, manifest.home) || !Array.isArray(manifest.entries)) throw new Error('Invalid install journal');
+  const outside = extraCodexConfigs(home, env).map(pathKey);
+  for (const { file } of manifest.entries) {
+    const relative = path.relative(home, file);
+    if ((!relative || relative.startsWith('..') || path.isAbsolute(relative)) && !outside.includes(pathKey(file))) {
+      throw new Error('Restore target outside installation: ' + file);
+    }
+  }
+  verifyInstallBackups(dir, manifest);
+  const restored = [], pending = [];
+  for (const { file, before, after, mode, hardlink } of [...manifest.entries].reverse()) {
+    if (applied && !applied.has(file)) continue;
+    try {
+      checkPhysical(home, file, hardlink);
+      const current = hashBytes(readOptional(file));
+      if (current === before) continue;
+      if (current !== after) throw new Error('File changed after installation');
+      if (before === null) fs.unlinkSync(file);
+      else {
+        const bytes = fs.readFileSync(path.join(dir, 'files', backupName(home, file).name));
+        if (hashBytes(bytes) !== before) throw new Error('Backup changed during restoration');
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        replaceBytes(file, bytes, mode & 0o777);
+      }
+      if (hashBytes(readOptional(file)) !== before) throw new Error('Restore verification failed');
+      restored.push(file);
+    } catch (err) {
+      pending.push({ file, reason: err.message });
+    }
+  }
+  if (manifest.skillLink && (!applied || applied.has(manifest.skillLink.file))) {
+    const { file, target } = manifest.skillLink;
+    if (file !== path.join(home, '.claude', 'skills', 'compact-switch')) throw new Error('Invalid Claude skill link');
+    try {
+      checkPhysical(home, path.join(path.dirname(file), 'placeholder'));
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+        fs.symlinkSync(target, file, process.platform === 'win32' ? 'junction' : 'dir');
+        restored.push(file);
+      }
+      if (fs.readlinkSync(file) !== target) throw new Error('Skill link changed');
+    } catch (err) { pending.push({ file, reason: err.message }); }
+  }
+  return { ok: !pending.length, backupPath: dir, restored, pending };
+}
+
+function planRuntime(plan) {
+  const root = compactSwitchRoots(plan.home).runtimeRoot;
+  const digest = runtimeDigest(SRC_ROOT);
   for (const rel of RUNTIME_FILES) {
     const source = fromRel(SRC_ROOT, rel);
-    changed = publishFile(fromRel(root, rel), fs.readFileSync(source), fs.statSync(source).mode) || changed;
+    plan.add(fromRel(root, rel), fs.readFileSync(source), { sourceMode: fs.statSync(source).mode });
   }
-  const meta = { name: 'compact-switch', version: PLUGIN_VERSION, sourceRoot: path.resolve(SRC_ROOT, '..') };
-  changed = publishFile(path.join(root, 'repo-meta.json'), Buffer.from(JSON.stringify(meta, null, 2) + '\n')) || changed;
+  const version = JSON.parse(fs.readFileSync(fromRel(SRC_ROOT, 'plugin.json'), 'utf8')).version;
+  const meta = { name: 'compact-switch', version, runtimeDigest: digest, sourceRoot: path.resolve(SRC_ROOT, '..') };
+  plan.add(path.join(root, 'repo-meta.json'), jsonBytes(meta));
+  return { root, digest, version };
+}
+
+function publishRuntime(plan, { root, digest }) {
+  let changed = false;
+  for (const rel of [...RUNTIME_FILES, 'repo-meta.json']) changed = plan.publish(fromRel(root, rel)) || changed;
+  if (runtimeDigest(root) !== digest) throw new Error('Deployed runtime digest differs from source');
   return { root, changed };
 }
 
@@ -390,12 +523,7 @@ function deployRuntime(home) {
 function antigravityHookScript(registrationRoot, runtimeRoot) {
   const script = path.join(runtimeRoot, 'hooks', 'hook-runner.mjs');
   const relative = path.relative(registrationRoot, script);
-  try {
-    const reached = fs.realpathSync(path.resolve(fs.realpathSync(registrationRoot), relative));
-    if (isPureAscii(relative) && samePath(reached, fs.realpathSync(script))) return relative.split(path.sep).join('/');
-  } catch {
-    // A linked ~/.gemini or ~/.agents resolves elsewhere; fall back to the absolute path.
-  }
+  if (isPureAscii(relative)) return relative.split(path.sep).join('/');
   return /\s/.test(script) ? `"${script}"` : script;
 }
 
@@ -414,7 +542,7 @@ function pruneEmptyDirs(root, files, { includeRoot = false } = {}) {
 
 function installBackupDir(home, prefix) {
   const backups = path.join(home, '.agents', 'compact-switch-install-backups');
-  fs.mkdirSync(backups, { recursive: true });
+  fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
   return fs.mkdtempSync(path.join(backups, prefix));
 }
 
@@ -429,7 +557,7 @@ function backupFile(home, backupPath, file, previous) {
   const backup = path.join(backupPath, 'files', backupName(home, file).name);
   fs.mkdirSync(path.dirname(backup), { recursive: true });
   fs.writeFileSync(backup, previous, { mode: 0o600 });
-  if (!fs.readFileSync(backup).equals(previous)) throw new Error(`Install backup verification failed: ${file}`);
+  if (hashBytes(fs.readFileSync(backup)) !== hashBytes(previous)) throw new Error(`Install backup verification failed: ${file}`);
 }
 
 // One backup folder per install step, made on first use, with restore.json listing what it holds.
@@ -459,57 +587,75 @@ function backupRecorder(home, prefix, prepare) {
   };
 }
 
+function planAntigravityApp(plan, nodeExec) {
+  if (!path.isAbsolute(nodeExec)) throw new TypeError('App installation requires an absolute Node executable path');
+  nodeExec = safeRealpath(nodeExec);
+  const home = plan.home;
+  const runtime = planRuntime(plan);
+  const targetRoot = runtime.root;
+  const registrationRoot = compactSwitchRoots(home).antigravityRoot;
+  const registration = (rel, bytes) => plan.add(fromRel(registrationRoot, rel), bytes);
+  for (const rel of REGISTRATION_FILES) registration(rel, fs.readFileSync(fromRel(SRC_ROOT, rel)));
+  const hookCmd = `"${nodeExec}" ${antigravityHookScript(registrationRoot, targetRoot)}`;
+  registration('hooks.json', jsonBytes({
+    'compact-switch-guard': Object.fromEntries(['SessionStart', 'PreInvocation', 'Stop'].map(event =>
+      [event, [{ type: 'command', command: `${hookCmd} --event ${event}`, timeout: 5 }]])),
+  }));
+  const mcpServerPath = path.join(targetRoot, 'src', 'mcp-server.mjs');
+  registration('mcp_config.json', jsonBytes({ mcpServers: { 'compact-switch': { command: nodeExec, args: [mcpServerPath] } } }));
+  const manifestPath = appCompactManifestPath(registrationRoot);
+  const previous = readJsonFile(manifestPath);
+  const installed = runtime.version + '-' + runtime.digest;
+  const marker = previous?.env?.COMPACT_SWITCH_SIDECAR_REV;
+  // A matching cold-start revision belongs to the already installed bytes. Repairing drift
+  // returns to the deterministic installation revision even if the old manifest claims otherwise.
+  const cold = typeof marker === 'string' && new RegExp('^\\d+-' + escapeRegExp(installed) + '-[A-Za-z0-9_-]+$').test(marker);
+  const sameDeployment = DIGEST_FILES.every(rel => !plan.entries.has(fromRel(targetRoot, rel)));
+  const revision = sameDeployment && cold ? marker : installed;
+  const manifest = buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec, revision });
+  if (!isDeepStrictEqual(previous, manifest)) plan.add(manifestPath, jsonBytes(manifest));
+  const config = path.join(home, '.gemini', 'config', 'config.json');
+  checkPhysical(home, config);
+  const original = readOptional(config);
+  const text = original === undefined ? '{}' : original.toString('utf8');
+  plan.add(config, Buffer.from(enabledSidecarConfig(text)));
+
+  return () => {
+    publishRuntime(plan, runtime);
+    for (const rel of [...REGISTRATION_FILES, 'hooks.json', 'mcp_config.json']) plan.publish(fromRel(registrationRoot, rel));
+    const item = plan.entries.get(config);
+    if (item) plan.check(item);
+    const sidecarConfig = enableAppCompactSidecar({ homeDir: home, plannedBytes: original ?? null });
+    if (sidecarConfig.changed) plan.applied.add(config);
+    plan.publish(manifestPath);
+    return { ok: true, version: runtime.version, runtimeDigest: runtime.digest, revision,
+      targetRoot, registrationRoot, nodeExec, mcpServerPath, manifestPath, sidecarConfig };
+  };
+}
+
+function executePlan(plan, apply, env) {
+  try { plan.prepare(); } catch (error) {
+    error.backupPath = plan.backupPath;
+    throw error;
+  }
+  try {
+    return { ...apply(), backupPath: plan.backupPath };
+  } catch (error) {
+    error.backupPath = plan.backupPath;
+    if (plan.backupPath) {
+      try { error.recovery = restoreInstall(plan.backupPath, plan.home, env, plan.applied); }
+      catch (restoreError) { error.recovery = { ok: false, error: restoreError.message }; }
+    }
+    throw error;
+  }
+}
+
 export function installAntigravityAppPlugin({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
   nodeExec = process.execPath,
 } = {}) {
-  if (!path.isAbsolute(nodeExec)) throw new TypeError('App installation requires an absolute Node executable path');
-  nodeExec = safeRealpath(nodeExec);
-  const home = path.resolve(homeDir);
-  const { root: targetRoot } = deployRuntime(home);
-  const registrationRoot = compactSwitchRoots(home).antigravityRoot;
-  for (const rel of REGISTRATION_FILES) publishFile(fromRel(registrationRoot, rel), fs.readFileSync(fromRel(SRC_ROOT, rel)));
-  const json = value => Buffer.from(JSON.stringify(value, null, 2) + '\n');
-
-  // Write hooks.json using explicit nodeExec so Windows cmd /c works regardless of GUI PATH
-  const hookCmd = `"${nodeExec}" ${antigravityHookScript(registrationRoot, targetRoot)}`;
-  publishFile(path.join(registrationRoot, 'hooks.json'), json({
-    'compact-switch-guard': {
-      SessionStart: [{ type: 'command', command: `${hookCmd} --event SessionStart`, timeout: 5 }],
-      PreInvocation: [{ type: 'command', command: `${hookCmd} --event PreInvocation`, timeout: 5 }],
-      Stop: [{ type: 'command', command: `${hookCmd} --event Stop`, timeout: 5 }],
-    },
-  }));
-
-  // Write mcp_config.json with absolute paths into the neutral runtime
-  const mcpServerPath = path.join(targetRoot, 'src', 'mcp-server.mjs');
-  publishFile(path.join(registrationRoot, 'mcp_config.json'), json({
-    mcpServers: {
-      'compact-switch': {
-        command: nodeExec,
-        args: [mcpServerPath],
-      },
-    },
-  }));
-
-  const manifestPath = appCompactManifestPath(registrationRoot);
-  const manifest = buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec });
-  let previous;
-  try {
-    previous = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  } catch (err) {
-    if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
-  }
-  const revision = previous?.env?.COMPACT_SWITCH_SIDECAR_REV;
-  if (typeof revision === 'string') manifest.env.COMPACT_SWITCH_SIDECAR_REV = revision;
-  const sidecarConfig = enableAppCompactSidecar({ homeDir });
-  if (JSON.stringify(previous) !== JSON.stringify(manifest)) {
-    fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
-    writeJsonAtomically(manifestPath, manifest);
-  }
-  return {
-    ok: true, version: PLUGIN_VERSION, targetRoot, registrationRoot, nodeExec, mcpServerPath, manifestPath, sidecarConfig,
-  };
+  const plan = new InstallPlan(path.resolve(homeDir));
+  return executePlan(plan, planAntigravityApp(plan, nodeExec));
 }
 
 // Regular files under a folder, without following links or junctions into other trees.
@@ -605,24 +751,31 @@ function validateClaudePlugin(files, claudeExe, home) {
 }
 
 // Mirror the plugin into the local marketplace: replace changed files and drop what earlier publications left.
-function publishClaudePlugin(pluginRoot, files) {
-  let changed = false;
-  for (const { rel, contents } of files) changed = publishFile(fromRel(pluginRoot, rel), contents) || changed;
+function planClaudePlugin(plan, pluginRoot, files) {
   const shipped = new Set(files.map(({ rel }) => pathKey(fromRel(pluginRoot, rel))));
-  const { files: present, dirs } = listTree(pluginRoot);
-  for (const file of present) {
-    if (shipped.has(pathKey(file))) continue;
-    fs.rmSync(file);
-    changed = true;
+  const changes = [];
+  for (const { rel, contents } of files) {
+    const file = fromRel(pluginRoot, rel);
+    if (plan.add(file, contents)) changes.push(file);
   }
-  for (const dir of dirs.sort((a, b) => b.length - a.length)) {
-    try {
-      fs.rmdirSync(dir);
-    } catch (err) {
-      if (!['ENOTEMPTY', 'EEXIST', 'ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(err.code)) throw err;
+  if (fs.existsSync(pluginRoot)) {
+    for (const file of listTree(pluginRoot).files) {
+      if (!shipped.has(pathKey(file)) && plan.add(file, undefined)) changes.push(file);
     }
   }
-  return changed;
+  return () => {
+    for (const file of changes) {
+      const item = plan.entries.get(file);
+      if (item.after !== undefined) plan.publish(file);
+      else {
+        plan.check(item);
+        fs.unlinkSync(file);
+        plan.applied.add(file);
+      }
+    }
+    pruneEmptyDirs(pluginRoot, changes.map(file => path.relative(pluginRoot, file).split(path.sep).join('/')));
+    return changes.length > 0;
+  };
 }
 
 // Settings name the marketplace and enable the plugin, but the `claude plugin` commands of a fresh Claude Code know
@@ -671,12 +824,8 @@ function isOwnSkill(bytes) {
  * The plugin is checked before any Claude config is read. Each config is read again right before it is written, so
  * a change Claude Code makes meanwhile is kept, and a failed second write puts the first file back.
  */
-export function installClaudeCompactSwitch({
-  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
-  claudeExe,
-  allowDowngrade = false,
-} = {}) {
-  const home = path.resolve(homeDir);
+function planClaudeInstall(plan, { claudeExe, allowDowngrade = false }) {
+  const home = plan.home;
   const claude = path.join(home, '.claude');
   const { runtimeRoot, antigravityRoot } = compactSwitchRoots(home);
   const standaloneRoot = path.join(claude, 'compact-switch');
@@ -727,152 +876,173 @@ export function installClaudeCompactSwitch({
     replaceBytes(file, previous, 0o600);
   }
 
-  function install() {
-    for (const file of [configPath, settingsPath, marketplacePath]) checkParents(file);
+  for (const file of [configPath, settingsPath, marketplacePath]) checkParents(file);
 
-    // The plugin itself: keep a copy that is linked in place or newer than this one, otherwise validate it now,
-    // before any config is read, so a Claude Code writing them during the check loses nothing.
-    const files = claudePluginFiles();
-    const manifest = readJsonFile(fromRel(CLAUDE_PLUGIN_SOURCE, '.claude-plugin/plugin.json'));
-    const publishedVersion = readJsonFile(path.join(pluginRoot, '.claude-plugin', 'plugin.json'))?.version;
-    const kept = fs.lstatSync(pluginRoot, { throwIfNoEntry: false })?.isSymbolicLink() ? 'linked'
-      : !allowDowngrade && publishedVersion && isNewerVersion(publishedVersion, manifest?.version) ? 'newer_published'
-        : undefined;
-    const validation = kept ? { status: 'skipped', reason: kept } : validateClaudePlugin(files, claudeExe, home);
+  // The plugin itself: keep a copy that is linked in place or newer than this one, otherwise validate it now,
+  // before any config is read, so a Claude Code writing them during the check loses nothing.
+  const files = claudePluginFiles();
+  const manifest = readJsonFile(fromRel(CLAUDE_PLUGIN_SOURCE, '.claude-plugin/plugin.json'));
+  const publishedVersion = readJsonFile(path.join(pluginRoot, '.claude-plugin', 'plugin.json'))?.version;
+  const kept = fs.lstatSync(pluginRoot, { throwIfNoEntry: false })?.isSymbolicLink() ? 'linked'
+    : !allowDowngrade && publishedVersion && isNewerVersion(publishedVersion, manifest?.version) ? 'newer_published'
+      : undefined;
+  const validation = kept ? { status: 'skipped', reason: kept } : validateClaudePlugin(files, claudeExe, home);
 
-    // Where earlier releases ran the Node hook and MCP server for Claude: this runtime, the standalone copy and
-    // the copy beside the Antigravity manifests.
-    const nodeRoots = [runtimeRoot, standaloneRoot, antigravityRoot];
-    const nodeHooks = nodeRoots.map(root => pathKey(fromRel(root, CLAUDE_HOOK)));
-    const nodeServers = nodeRoots.map(root => pathKey(path.join(root, 'src', 'mcp-server.mjs')));
-    const removed = { hooks: 0, mcpServer: false, skill: false, standalone: 0 };
-    const configEdit = jsonEdit(configPath, config => {
-      removed.mcpServer = isObject(config.mcpServers) &&
-        nodeServers.includes(pathKey(config.mcpServers['compact-switch']?.args?.[0]));
-      if (removed.mcpServer) delete config.mcpServers['compact-switch'];
-    });
-    const settingsEdit = jsonEdit(settingsPath, settings => {
-      removed.hooks = 0;
-      if (isObject(settings.hooks)) {
-        for (const [event, groups] of Object.entries(settings.hooks)) {
-          if (!Array.isArray(groups)) continue;
-          let dropped = 0;
-          const remaining = groups.flatMap(group => {
-            if (!Array.isArray(group?.hooks)) return [group];
-            const hooks = group.hooks.filter(hook => hook?.type !== 'command' || !nodeHooks.includes(pathKey(hook.args?.[0])));
-            dropped += group.hooks.length - hooks.length;
-            return hooks.length === group.hooks.length ? [group] : hooks.length > 0 ? [{ ...group, hooks }] : [];
-          });
-          if (dropped === 0) continue;
-          removed.hooks += dropped;
-          if (remaining.length > 0) settings.hooks[event] = remaining;
-          else delete settings.hooks[event];
-        }
-        if (removed.hooks > 0 && Object.keys(settings.hooks).length === 0) delete settings.hooks;
+  // Where earlier releases ran the Node hook and MCP server for Claude: this runtime, the standalone copy and
+  // the copy beside the Antigravity manifests.
+  const nodeRoots = [runtimeRoot, standaloneRoot, antigravityRoot];
+  const nodeHooks = nodeRoots.map(root => pathKey(fromRel(root, CLAUDE_HOOK)));
+  const nodeServers = nodeRoots.map(root => pathKey(path.join(root, 'src', 'mcp-server.mjs')));
+  const removed = { hooks: 0, mcpServer: false, skill: false, standalone: 0 };
+  const configEdit = jsonEdit(configPath, config => {
+    removed.mcpServer = isObject(config.mcpServers) &&
+      nodeServers.includes(pathKey(config.mcpServers['compact-switch']?.args?.[0]));
+    if (removed.mcpServer) delete config.mcpServers['compact-switch'];
+  });
+  const settingsEdit = jsonEdit(settingsPath, settings => {
+    removed.hooks = 0;
+    if (isObject(settings.hooks)) {
+      for (const [event, groups] of Object.entries(settings.hooks)) {
+        if (!Array.isArray(groups)) continue;
+        let dropped = 0;
+        const remaining = groups.flatMap(group => {
+          if (!Array.isArray(group?.hooks)) return [group];
+          const hooks = group.hooks.filter(hook => hook?.type !== 'command' || !nodeHooks.includes(pathKey(hook.args?.[0])));
+          dropped += group.hooks.length - hooks.length;
+          return hooks.length === group.hooks.length ? [group] : hooks.length > 0 ? [{ ...group, hooks }] : [];
+        });
+        if (dropped === 0) continue;
+        removed.hooks += dropped;
+        if (remaining.length > 0) settings.hooks[event] = remaining;
+        else delete settings.hooks[event];
       }
-      if (!isObject(settings.extraKnownMarketplaces)) settings.extraKnownMarketplaces = {};
-      const known = settings.extraKnownMarketplaces[CLAUDE_MARKETPLACE];
-      settings.extraKnownMarketplaces[CLAUDE_MARKETPLACE] = {
-        ...(isObject(known) && known), source: { source: 'directory', path: marketRoot },
-      };
-      if (!isObject(settings.enabledPlugins)) settings.enabledPlugins = {};
-      settings.enabledPlugins[CLAUDE_PLUGIN] = true;
-    });
-    // Refuse a config that is not a JSON object before anything changes.
-    configEdit(readExisting(configPath));
-    settingsEdit(readExisting(settingsPath));
-
-    // Files earlier releases installed for Claude, retired once the configs no longer name them.
-    const retire = [];
-    const standalone = fs.lstatSync(standaloneRoot, { throwIfNoEntry: false })?.isDirectory();
-    if (standalone) {
-      for (const rel of LEGACY_CLAUDE_FILES) {
-        const file = fromRel(standaloneRoot, rel);
-        const previous = readExisting(file);
-        if (previous !== undefined) retire.push({ file, previous });
-      }
-      removed.standalone = retire.length;
+      if (removed.hooks > 0 && Object.keys(settings.hooks).length === 0) delete settings.hooks;
     }
-    // A user skill named compact-switch takes the plugin's /compact-switch command, and the plugin then fails to
-    // register it at session start. Remove the skill a release of this project wrote and report any other skill of
-    // that name. A linked skill folder is unlinked without touching its target; nothing goes through a linked
-    // skills folder.
-    let skillLink;
-    let skillConflict = null;
-    const skillBytes = readOptional(skillPath);
-    if (skillBytes !== undefined) {
-      if (!isOwnSkill(skillBytes) || !fs.lstatSync(path.dirname(skillDir)).isDirectory()) {
-        skillConflict = skillPath;
-      } else if (fs.lstatSync(skillDir).isSymbolicLink()) {
-        skillLink = fs.readlinkSync(skillDir);
-        removed.skill = true;
-      } else if (fs.lstatSync(skillPath).isFile()) {
-        retire.push({ file: skillPath, previous: skillBytes });
-        removed.skill = true;
-      } else {
-        skillConflict = skillPath;
-      }
-    }
-
-    // Publish the plugin and its marketplace before settings enable it.
-    const pluginChanged = kept ? false : publishClaudePlugin(pluginRoot, files);
-    const market = readJsonFile(marketplacePath);
-    const entries = Array.isArray(market?.plugins) ? market.plugins : [];
-    const index = entries.findIndex(item => item?.name === 'compact-switch');
-    const others = entries.filter(item => item?.name !== 'compact-switch');
-    const ours = { ...entries[index], name: 'compact-switch', source: './compact-switch' };
-    const nextMarket = {
-      ...(isObject(market) && market),
-      name: CLAUDE_MARKETPLACE,
-      owner: market?.owner ?? { name: manifest?.author?.name },
-      plugins: index < 0 ? [...others, ours] : [...others.slice(0, index), ours, ...others.slice(index)],
+    if (!isObject(settings.extraKnownMarketplaces)) settings.extraKnownMarketplaces = {};
+    const known = settings.extraKnownMarketplaces[CLAUDE_MARKETPLACE];
+    settings.extraKnownMarketplaces[CLAUDE_MARKETPLACE] = {
+      ...(isObject(known) && known), source: { source: 'directory', path: marketRoot },
     };
-    const marketChanged = !isDeepStrictEqual(market, nextMarket) &&
-      publishFile(marketplacePath, Buffer.from(JSON.stringify(nextMarket, null, 2) + '\n'));
+    if (!isObject(settings.enabledPlugins)) settings.enabledPlugins = {};
+    settings.enabledPlugins[CLAUDE_PLUGIN] = true;
+  });
+  // Refuse a config that is not a JSON object before anything changes.
+  for (const [file, edit] of [[configPath, configEdit], [settingsPath, settingsEdit]]) {
+    plan.add(file, bytes => edit(bytes) ?? bytes);
+  }
 
-    // The configs, each read again just before its write. When the second write fails, the first is put back
-    // unless something else has written it since.
-    const written = [];
+  // Files earlier releases installed for Claude, retired once the configs no longer name them.
+  const retire = [];
+  const standalone = fs.lstatSync(standaloneRoot, { throwIfNoEntry: false })?.isDirectory();
+  if (standalone) {
+    for (const rel of LEGACY_CLAUDE_FILES) {
+      const file = fromRel(standaloneRoot, rel);
+      const previous = readExisting(file);
+      if (previous !== undefined) retire.push({ file, previous });
+    }
+    removed.standalone = retire.length;
+  }
+  // A user skill named compact-switch takes the plugin's /compact-switch command, and the plugin then fails to
+  // register it at session start. Remove the skill a release of this project wrote and report any other skill of
+  // that name. A linked skill folder is unlinked without touching its target; nothing goes through a linked
+  // skills folder.
+  let skillLink;
+  let skillConflict = null;
+  const skillBytes = readOptional(skillPath);
+  if (skillBytes !== undefined) {
+    if (!isOwnSkill(skillBytes) || !fs.lstatSync(path.dirname(skillDir)).isDirectory()) {
+      skillConflict = skillPath;
+    } else if (fs.lstatSync(skillDir).isSymbolicLink()) {
+      skillLink = fs.readlinkSync(skillDir);
+      removed.skill = true;
+    } else if (fs.lstatSync(skillPath).isFile()) {
+      retire.push({ file: skillPath, previous: skillBytes });
+      removed.skill = true;
+    } else {
+      skillConflict = skillPath;
+    }
+  }
+
+  // Publish the plugin and its marketplace before settings enable it.
+  const publishPlugin = kept ? () => false : planClaudePlugin(plan, pluginRoot, files);
+  for (const { file } of retire) plan.add(file, undefined);
+  if (skillLink !== undefined) plan.skillLink = { file: skillDir, target: skillLink };
+  const market = readJsonFile(marketplacePath);
+  const entries = Array.isArray(market?.plugins) ? market.plugins : [];
+  const index = entries.findIndex(item => item?.name === 'compact-switch');
+  const others = entries.filter(item => item?.name !== 'compact-switch');
+  const ours = { ...entries[index], name: 'compact-switch', source: './compact-switch' };
+  const nextMarket = {
+    ...(isObject(market) && market),
+    name: CLAUDE_MARKETPLACE,
+    owner: market?.owner ?? { name: manifest?.author?.name },
+    plugins: index < 0 ? [...others, ours] : [...others.slice(0, index), ours, ...others.slice(index)],
+  };
+  const marketChanged = !isDeepStrictEqual(market, nextMarket) &&
+    plan.add(marketplacePath, jsonBytes(nextMarket));
+
+  return () => {
     try {
-      for (const [file, edit] of [[configPath, configEdit], [settingsPath, settingsEdit]]) {
-        const result = rewriteFile(file, edit, (target, previous) => backup.save(target, previous));
-        if (result.changed) written.push({ file, previous: result.previous, ours: result.written });
+      const pluginChanged = publishPlugin();
+      plan.publish(marketplacePath);
+
+      // The configs, each read again just before its write. When the second write fails, the first is put back
+      // unless something else has written it since.
+      const written = [];
+      try {
+        for (const file of [configPath, settingsPath]) {
+          const item = plan.entries.get(file);
+          if (!item) continue;
+          plan.check(item);
+          if (item.before !== undefined) backup.save(file, item.before);
+          plan.publish(file);
+          written.push({ file, previous: item.before, ours: item.after });
+        }
+      } catch (error) {
+        for (const { file, previous, ours } of written.reverse()) {
+          if (!sameBytes(readOptional(file), ours)) continue;
+          restore(file, previous);
+          rolledBack.push(file);
+        }
+        throw error;
       }
+
+      for (const { file, previous } of retire) {
+        plan.check(plan.entries.get(file));
+        backup.save(file, previous);
+        fs.unlinkSync(file);
+        plan.applied.add(file);
+      }
+      if (skillLink !== undefined) {
+        if (fs.readlinkSync(skillDir) !== skillLink) throw new Error('Claude skill link changed during installation');
+        backup.note('skillLink', { path: path.relative(home, skillDir), target: skillLink });
+        fs.unlinkSync(skillDir);
+        plan.applied.add(skillDir);
+      }
+      if (standalone) pruneEmptyDirs(standaloneRoot, LEGACY_CLAUDE_FILES, { includeRoot: true });
+      if (removed.skill && skillLink === undefined) pruneEmptyDirs(skillDir, [], { includeRoot: true });
+
+      return {
+        ok: true, plugin: CLAUDE_PLUGIN, version: manifest?.version, pluginRoot,
+        publishedVersion: kept ? publishedVersion : manifest?.version, kept: kept ?? null, validation,
+        registration: registerClaudePlugin(claudeExe, home, marketRoot), marketplacePath, configPath, settingsPath,
+        backupPath: backup.path, removed, skillConflict,
+        changed: written.length > 0 || retire.length > 0 || skillLink !== undefined || pluginChanged || marketChanged,
+      };
     } catch (error) {
-      for (const { file, previous, ours } of written.reverse()) {
-        if (!sameBytes(readOptional(file), ours)) continue;
-        restore(file, previous);
-        rolledBack.push(file);
-      }
+      Object.assign(error, { backupPath: backup.path, rolledBack });
       throw error;
     }
+  };
+}
 
-    for (const { file, previous } of retire) {
-      backup.save(file, previous);
-      fs.unlinkSync(file);
-    }
-    if (skillLink !== undefined) {
-      backup.note('skillLink', { path: path.relative(home, skillDir), target: skillLink });
-      fs.unlinkSync(skillDir);
-    }
-    if (standalone) pruneEmptyDirs(standaloneRoot, LEGACY_CLAUDE_FILES, { includeRoot: true });
-    if (removed.skill && skillLink === undefined) pruneEmptyDirs(skillDir, [], { includeRoot: true });
-
-    return {
-      ok: true, plugin: CLAUDE_PLUGIN, version: manifest?.version, pluginRoot,
-      publishedVersion: kept ? publishedVersion : manifest?.version, kept: kept ?? null, validation,
-      registration: registerClaudePlugin(claudeExe, home, marketRoot), marketplacePath, configPath, settingsPath,
-      backupPath: backup.path, removed, skillConflict,
-      changed: written.length > 0 || retire.length > 0 || skillLink !== undefined || pluginChanged || marketChanged,
-    };
-  }
-
-  try {
-    return install();
-  } catch (error) {
-    if (error !== null && typeof error === 'object') Object.assign(error, { backupPath: backup.path, rolledBack });
-    throw error;
-  }
+export function installClaudeCompactSwitch({
+  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(), ...options
+} = {}) {
+  const plan = new InstallPlan(path.resolve(homeDir));
+  const apply = planClaudeInstall(plan, options);
+  const result = executePlan(plan, () => ({ claude: apply() }));
+  return { ...result.claude, installBackupPath: result.backupPath };
 }
 
 // Codex homes beside ~/.codex that may run compact-switch: $CODEX_HOME and FutureAide's ~/.agents/codex-homes/*.
@@ -891,76 +1061,62 @@ function extraCodexConfigs(home, env) {
   return homes.filter(dir => !seen.has(pathKey(dir)) && seen.add(pathKey(dir))).map(dir => path.join(dir, 'config.toml'));
 }
 
-export function installAntigravityCompactSwitch({
-  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
-  localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local'),
-  nodeExec = process.execPath,
-  env = process.env,
-} = {}) {
-  const app = installAntigravityAppPlugin({ homeDir, nodeExec });
-  const { mcpServerPath, targetRoot } = app;
-  nodeExec = app.nodeExec;
-  const home = path.resolve(homeDir);
-  const binDir = path.join(homeDir, '.local', 'bin');
-
-  // Write pure-ASCII CLI shims in ~/.local/bin/
+function planHostInstall(plan, { localAppData, nodeExec = process.execPath, env = process.env }) {
+  const home = plan.home;
+  const applyApp = planAntigravityApp(plan, nodeExec);
+  nodeExec = safeRealpath(nodeExec);
+  const { runtimeRoot } = compactSwitchRoots(home);
+  const mcpServerPath = fromRel(runtimeRoot, 'src/mcp-server.mjs');
+  const binDir = path.join(home, '.local', 'bin');
   const { cmdContent, ps1Content } = buildCliShims({ nodeExec });
   const cmdShimPath = path.join(binDir, 'compact-switch.cmd');
   const ps1ShimPath = path.join(binDir, 'compact-switch.ps1');
-  publishFile(cmdShimPath, Buffer.from(cmdContent, 'ascii'));
-  publishFile(ps1ShimPath, Buffer.from(ps1Content, 'ascii'));
+  plan.add(cmdShimPath, Buffer.from(cmdContent, 'ascii'));
+  plan.add(ps1ShimPath, Buffer.from(ps1Content, 'ascii'));
+  const agy = path.join(binDir, 'agy.cmd');
+  plan.add(agy, bytes => repairedAgyBytes(bytes, localAppData ?? path.join(home, 'AppData', 'Local')));
 
-  // Repair garbled ~/.local/bin/agy.cmd (`C:\Users\??\AppData\Local\agy\bin\agy.exe`) if present
-  const agyCmdRepaired = repairBrokenAgyCmd({ binDir, localAppData });
-
-  // Mount in ~/.codex/config.toml + sync ~/.codex/skills/compact-switch ONLY when ~/.codex exists
-  // (NEVER touch ~/.agents/mcp.json to avoid duplicate mounting in Antigravity / Claude!)
-  // Other Codex homes only get their entries that still run the old copy pointed at the neutral runtime.
-  // Every replaced config is kept in one backup first, and each is read again just before it is written.
-  const codexBackup = backupRecorder(home, 'codex-');
-  const save = (file, previous) => codexBackup.save(file, previous);
-  const toml = transform => bytes => {
-    const text = bytes?.toString('utf8') ?? '';
-    const next = transform(text);
-    return next === text ? undefined : Buffer.from(next, 'utf8');
-  };
-  const codexDir = path.join(homeDir, '.codex');
-  let codexMounted = false;
-  let codexConfigPath = null;
-  let codexSkillPath = null;
-  try {
-    if (fs.existsSync(codexDir) && fs.statSync(codexDir).isDirectory()) {
-      codexConfigPath = path.join(codexDir, 'config.toml');
-      rewriteFile(codexConfigPath, toml(text => repointLegacyMcpServers(
-        upsertCodexConfigToml(text, { nodeExec, mcpServerPath }), { homeDir: home })), save);
-      codexSkillPath = path.join(codexDir, 'skills', 'compact-switch', 'SKILL.md');
-      publishFile(codexSkillPath, fs.readFileSync(fromRel(targetRoot, SKILL_FILE)));
-      codexMounted = true;
-    }
-  } catch {
-    codexMounted = false;
+  const codexDir = path.join(home, '.codex');
+  const codexMounted = fs.statSync(codexDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const codexConfigPath = codexMounted ? path.join(codexDir, 'config.toml') : null;
+  const codexSkillPath = codexMounted ? fromRel(codexDir, SKILL_FILE) : null;
+  const extra = extraCodexConfigs(home, env).filter(file => fs.existsSync(file));
+  const configs = [...(codexMounted ? [codexConfigPath] : []), ...extra];
+  for (const file of configs) {
+    plan.add(file, bytes => {
+      let text = bytes?.toString('utf8') ?? '';
+      if (file === codexConfigPath) text = upsertCodexConfigToml(text, { nodeExec, mcpServerPath });
+      return Buffer.from(repointLegacyMcpServers(text, { homeDir: home }));
+    }, { hardlink: true });
   }
-  const codexHomes = extraCodexConfigs(home, env).filter(file => fs.existsSync(file)).map(file => {
-    try {
-      return { file, changed: rewriteFile(file, toml(text => repointLegacyMcpServers(text, { homeDir: home })), save).changed };
-    } catch (err) {
-      return { file, changed: false, error: err.message };
-    }
-  });
+  if (codexSkillPath) plan.add(codexSkillPath, fs.readFileSync(fromRel(SRC_ROOT, SKILL_FILE)));
 
-  return {
-    ...app,
-    binDir,
-    cmdShimPath,
-    ps1ShimPath,
-    agyCmdRepaired,
-    codexMounted,
-    codexConfigPath,
-    codexSkillPath,
-    codexHomes,
-    codexBackupPath: codexBackup.path,
-    nodeExec,
+  return () => {
+    const app = applyApp();
+    plan.publish(cmdShimPath);
+    plan.publish(ps1ShimPath);
+    const agyCmdRepaired = plan.publish(agy);
+    const codexBackup = backupRecorder(home, 'codex-');
+    for (const file of configs) {
+      const item = plan.entries.get(file);
+      if (!item) continue;
+      plan.check(item);
+      if (item.before !== undefined) codexBackup.save(file, item.before);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      replaceBytes(file, item.after, item.mode ?? 0o600);
+      plan.applied.add(file);
+    }
+    if (codexSkillPath) plan.publish(codexSkillPath);
+    return { ...app, binDir, cmdShimPath, ps1ShimPath, agyCmdRepaired, codexMounted, codexConfigPath, codexSkillPath,
+      codexHomes: extra.map(file => ({ file, changed: plan.entries.has(file) })), codexBackupPath: codexBackup.path };
   };
+}
+
+export function installAntigravityCompactSwitch({
+  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(), ...options
+} = {}) {
+  const plan = new InstallPlan(path.resolve(homeDir));
+  return executePlan(plan, planHostInstall(plan, options), options.env);
 }
 
 // The running processes as { pid, name, command }, or undefined when they cannot be listed.
@@ -998,63 +1154,109 @@ export function listProcessCommandLines() {
  * while a running process was started from it (an MCP server or sidecar loads more of it later), or when the
  * running processes cannot be listed; `deferred` gives the reasons, and a later run retires it.
  */
-export function retireLegacyAppRuntime({
-  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
-  env = process.env,
-  listProcesses = listProcessCommandLines,
-} = {}) {
-  const home = path.resolve(homeDir);
+function planRetirement(plan, env, listProcesses) {
+  const home = plan.home;
   const legacyRoot = compactSwitchRoots(home).antigravityRoot;
-  const files = LEGACY_APP_FILES.filter(rel =>
-    fs.lstatSync(fromRel(legacyRoot, rel), { throwIfNoEntry: false })?.isFile());
-  const result = { retired: [], pending: [], references: [], processes: [], deferred: [], backupPath: null };
-  if (files.length === 0) {
-    pruneEmptyDirs(legacyRoot, LEGACY_APP_FILES);
-    return result;
-  }
-  const code = legacyCodePattern(home);
-  const shims = [path.join(home, '.local', 'bin', 'compact-switch.cmd'), path.join(home, '.local', 'bin', 'compact-switch.ps1')];
-  const hooks = path.join(legacyRoot, 'hooks.json');
-  result.references = [
-    path.join(home, '.claude', 'settings.json'), path.join(home, '.claude.json'), path.join(home, '.codex', 'config.toml'),
-    ...extraCodexConfigs(home, env), ...shims, path.join(legacyRoot, 'mcp_config.json'), appCompactManifestPath(legacyRoot), hooks,
-  ].filter(file => {
-    let text;
-    try { text = fs.readFileSync(file, 'utf8'); } catch { return false; }
-    return code.test(text) || (shims.includes(file) && LEGACY_SHIM_REFERENCE.test(text)) ||
-      (file === hooks && LEGACY_HOOK_REFERENCE.test(text));
-  });
-  if (result.references.length > 0) result.deferred.push('references');
-  const running = listProcesses();
-  if (!Array.isArray(running)) {
-    result.deferred.push('process_check_failed');
-  } else {
-    const root = legacyRootPattern(home);
-    result.processes = running.filter(row => row?.pid !== process.pid && typeof row?.command === 'string' &&
-      root.test(row.command)).map(({ pid, name, command }) => ({ pid, name, command: command.slice(0, 300) }));
-    if (result.processes.length > 0) result.deferred.push('processes');
-  }
-  if (result.deferred.length > 0) return result;
-
-  result.backupPath = installBackupDir(home, 'antigravity-');
-  const copies = files.map(rel => {
+  const result = { retired: [], pending: [], references: [], processes: [], deferred: [], backupPath: null, skipped: [] };
+  const files = [];
+  const skip = (rel, reason) => {
+    result.pending.push(rel);
+    result.skipped.push({ file: rel, reason });
+  };
+  for (const rel of LEGACY_APP_FILES) {
     const file = fromRel(legacyRoot, rel);
-    backupFile(home, result.backupPath, file, fs.readFileSync(file));
-    return { rel, file };
-  });
-  writeJsonAtomically(path.join(result.backupPath, 'restore.json'), { files: copies.map(({ file }) => path.relative(home, file)) });
-  for (const { rel, file } of copies) {
     try {
-      fs.unlinkSync(file);
-      result.retired.push(rel);
+      if (plan.add(file, undefined)) files.push({ file, rel });
     } catch (err) {
-      // A file in use stays until the next run; its copy is already in the backup.
-      if (!['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
-      result.pending.push(rel);
+      if (!locked(err) && err.code !== 'ELINK') throw err;
+      skip(rel, err.code);
     }
   }
-  pruneEmptyDirs(legacyRoot, LEGACY_APP_FILES);
-  return result;
+
+  return () => {
+    if (!files.length) return result;
+    const code = legacyCodePattern(home);
+    const shims = ['compact-switch.cmd', 'compact-switch.ps1'].map(name => path.join(home, '.local', 'bin', name));
+    const hooks = path.join(legacyRoot, 'hooks.json');
+    const mcp = path.join(legacyRoot, 'mcp_config.json');
+    const sidecar = appCompactManifestPath(legacyRoot);
+    const referencesLegacy = file => {
+      let text;
+      try { text = fs.readFileSync(file, 'utf8'); }
+      catch (err) { return err.code !== 'ENOENT' || [mcp, sidecar, hooks].includes(file); }
+      if (code.test(text) || (shims.includes(file) && LEGACY_SHIM_REFERENCE.test(text))) return true;
+      if (![mcp, sidecar, hooks].includes(file)) return false;
+      try {
+        const doc = JSON.parse(text);
+        const runtime = compactSwitchRoots(home).runtimeRoot;
+        const pointsTo = (entry, rel) => {
+          if (typeof entry !== 'string') return false;
+          const target = path.resolve(legacyRoot, entry);
+          const expected = fromRel(runtime, rel);
+          checkPhysical(home, expected);
+          return samePath(target, expected) && fs.statSync(expected).isFile();
+        };
+        if (file === hooks) {
+          const group = doc['compact-switch-guard'];
+          for (const event of ['SessionStart', 'PreInvocation', 'Stop']) {
+            const match = /^"[^"]+"\s+(?:"([^"]+)"|(\S+))\s+--event (\w+)$/.exec(group?.[event]?.[0]?.command);
+            if (!match || match[3] !== event || !pointsTo(match[1] ?? match[2], 'hooks/hook-runner.mjs')) return true;
+          }
+          return Object.values(doc).some(group => Object.values(group).some(entries =>
+            entries.some(entry => LEGACY_HOOK_REFERENCE.test(entry.command) || code.test(entry.command))));
+        }
+        if (file === sidecar && !pointsTo(doc.args?.[0], 'bin/app-auto-compact.mjs')) return true;
+        if (file === mcp) {
+          const server = doc.mcpServers?.['compact-switch'];
+          if (!pointsTo(server?.args?.[0], 'src/mcp-server.mjs')) return true;
+          const card = server.env?.COMPACT_SWITCH_CARD_HTML ?? path.resolve(path.dirname(server.args[0]), '../ui/compact-card.html');
+          if (!pointsTo(card, 'ui/compact-card.html')) return true;
+        }
+        const servers = file === sidecar ? [doc] : Object.values(doc.mcpServers);
+        return servers.some(server => [server.command, ...server.args ?? [], server.env?.COMPACT_SWITCH_CARD_HTML]
+          .filter(arg => typeof arg === 'string').some(arg => code.test(path.resolve(legacyRoot, arg))));
+      } catch { return true; }
+    };
+    result.references = [
+      path.join(home, '.claude', 'settings.json'), path.join(home, '.claude.json'), path.join(home, '.codex', 'config.toml'),
+      ...extraCodexConfigs(home, env), ...shims, mcp, sidecar, hooks,
+    ].filter(referencesLegacy);
+    if (result.references.length) {
+      result.deferred.push('references');
+      return result;
+    }
+    const running = listProcesses();
+    if (!Array.isArray(running)) result.deferred.push('process_check_failed');
+    else {
+      const root = legacyRootPattern(home);
+      result.processes = running.filter(row => row?.pid !== process.pid && typeof row?.command === 'string' &&
+        root.test(row.command)).map(({ pid, name, command }) => ({ pid, name, command: command.slice(0, 300) }));
+      if (result.processes.length) result.deferred.push('processes');
+    }
+    if (result.deferred.length) return result;
+    result.backupPath = plan.backupPath;
+    for (const { rel, file } of files) {
+      try {
+        plan.check(plan.entries.get(file));
+        fs.unlinkSync(file);
+        plan.applied.add(file);
+        result.retired.push(rel);
+      } catch (err) {
+        skip(rel, err.code || err.message);
+      }
+    }
+    pruneEmptyDirs(legacyRoot, result.retired);
+    return result;
+  };
+}
+
+export function retireLegacyAppRuntime({
+  homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(), env = process.env, listProcesses = listProcessCommandLines,
+} = {}) {
+  const plan = new InstallPlan(path.resolve(homeDir));
+  const apply = planRetirement(plan, env, listProcesses);
+  plan.prepare();
+  return apply();
 }
 
 /**
@@ -1071,27 +1273,40 @@ export function installCompactSwitch({
   env = process.env,
   listProcesses,
 } = {}) {
-  const res = installAntigravityCompactSwitch({ homeDir, localAppData, nodeExec, env });
+  const home = path.resolve(homeDir);
+  let plan = new InstallPlan(home);
+  let applyClaude;
   let claude;
-  if (skipClaude) {
-    claude = { skipped: true };
-  } else if (fs.existsSync(path.join(homeDir, '.claude')) || fs.existsSync(path.join(homeDir, '.claude.json'))) {
-    try {
-      claude = installClaudeCompactSwitch({ homeDir, claudeExe, allowDowngrade });
-    } catch (error) {
-      claude = { ok: false, error: error?.message ?? String(error), backupPath: error?.backupPath ?? null,
-        rolledBack: error?.rolledBack ?? [] };
+  if (skipClaude) claude = { skipped: true };
+  else if (fs.existsSync(path.join(home, '.claude')) || fs.existsSync(path.join(home, '.claude.json'))) {
+    try { applyClaude = planClaudeInstall(plan, { claudeExe, allowDowngrade }); }
+    catch (error) {
+      plan = new InstallPlan(home);
+      claude = { ok: false, error: error.message, backupPath: null, rolledBack: [] };
     }
   }
-  return { ...res, claude, legacyRuntime: retireLegacyAppRuntime({ homeDir, env, listProcesses }) };
+  const applyHosts = planHostInstall(plan, { localAppData, nodeExec, env });
+  const retire = planRetirement(plan, env, listProcesses ?? listProcessCommandLines);
+  return executePlan(plan, () => {
+    const res = applyHosts();
+    if (applyClaude) claude = applyClaude();
+    const legacyRuntime = retire();
+    const retry = legacyRuntime.pending.length || legacyRuntime.deferred.length || claude?.ok === false
+      ? 'Resolve the listed failures or old references, reload affected hosts, then rerun node antigravity/install.mjs.' : null;
+    return { ...res, claude, legacyRuntime, retry };
+  }, env);
 }
 
 /** Publish only the host-neutral runtime, e.g. to run its Node entry points directly. */
 export function installCompactSwitchRuntime({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
 } = {}) {
-  const { root, changed } = deployRuntime(path.resolve(homeDir));
-  return { targetRoot: root, changed };
+  const plan = new InstallPlan(path.resolve(homeDir));
+  const runtime = planRuntime(plan);
+  return executePlan(plan, () => {
+    const { root, changed } = publishRuntime(plan, runtime);
+    return { targetRoot: root, changed };
+  });
 }
 
 function safeRealpath(p) {
@@ -1112,19 +1327,21 @@ const invokedDirectly =
 
 if (invokedDirectly) {
   const allowDowngrade = process.argv.includes('--allow-downgrade');
-  if (process.argv.includes('--claude-only')) {
-    let res;
-    try {
-      res = installClaudeCompactSwitch({ allowDowngrade });
-    } catch (error) {
-      res = { ok: false, error: error?.message ?? String(error), backupPath: error?.backupPath ?? null,
-        rolledBack: error?.rolledBack ?? [] };
-      process.exitCode = 1;
+  let result;
+  try {
+    if (process.argv[2] === '--restore') {
+      result = restoreInstall(process.argv[3], process.env.USERPROFILE || process.env.HOME || os.homedir());
+      if (!result.ok) process.exitCode = 1;
+    } else if (process.argv.includes('--claude-only')) result = installClaudeCompactSwitch({ allowDowngrade });
+    else {
+      result = installCompactSwitch({ allowDowngrade, skipClaude: process.argv.includes('--skip-claude') });
+      result.mcpRefresh = await refreshAntigravityMcpServer(process.env);
+      if (!result.mcpRefresh.refreshed) result.hostAction = 'Reload Antigravity and verify the running sidecar version and digest.';
     }
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-  } else {
-    const res = installCompactSwitch({ allowDowngrade, skipClaude: process.argv.includes('--skip-claude') });
-    const refresh = await refreshAntigravityMcpServer(process.env);
-    process.stdout.write(`${JSON.stringify({ ...res, mcpRefresh: refresh }, null, 2)}\n`);
+  } catch (error) {
+    result = { ok: false, error: error.message, backupPath: error.backupPath ?? null, recovery: error.recovery,
+      rolledBack: error.rolledBack, retry: 'Resolve the reported error and rerun the installer.' };
+    process.exitCode = 1;
   }
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
 }

@@ -52,11 +52,13 @@ node compact-switch/antigravity/install.mjs
 
 Claude Code 只用进程内插件：Node 运行时不再给它注册钩子或 MCP，也不装 `~/.claude/skills/compact-switch`（同名技能会占住插件的 `/compact-switch` 命令）。发布前先用 `claude plugin validate` 在一次性配置目录里校验，不通过就不改 Claude Code；找不到 Claude Code 时跳过校验并在输出的 `validation` 里注明。发布后再用 `claude plugin install compact-switch --marketplace ~/.claude/local-plugins --scope user` 登记（全新的 Claude Code 要先这样加上本地市场；已装过则 `claude plugin update compact-switch@work-workflow`），失败只记在 `registration` 里；找不到 Claude Code 时那里给出这条命令。已发布的版本更高时保留不动，确需降级加 `--allow-downgrade`。Claude Code 这一步出错不影响其余宿主，结果记为 `claude.ok: false`；`--skip-claude` 跳过这一步。
 
-从旧版升级直接重跑安装命令：各宿主配置改指中立目录（改前备份）；旧版给 Claude Code 装的 Node 钩子、`compact-switch` MCP 与技能会被移除；旧版放在 `~/.gemini/config/plugins/compact-switch/` 与 `~/.claude/compact-switch/` 的代码副本移到 `~/.agents/compact-switch-install-backups/`。只要还有安装器认得的配置指向旧副本、有在跑的进程从旧副本启动，或列不出在跑的进程，旧副本就先留着，原因写在输出的 `legacyRuntime.deferred`；重启 Antigravity、Codex 与 Claude Code 会话后再跑一次即可清走。
+从旧版升级直接重跑安装命令：各宿主配置改指中立目录（改前备份）；旧版给 Claude Code 装的 Node 钩子、`compact-switch` MCP 与技能会被移除；旧版放在 `~/.gemini/config/plugins/compact-switch/` 与 `~/.claude/compact-switch/` 的代码副本移到 `~/.agents/compact-switch-install-backups/`。只要还有安装器认得的配置指向旧副本、有在跑的进程从旧副本启动，或列不出在跑的进程，旧副本就先留着，原因写在输出的 `legacyRuntime.deferred`；关闭仍使用旧副本的进程，刷新受影响的宿主后重跑安装命令。外部终端的 `mcpRefresh.reason = "missing_ls_env"` 表示仍需在宿主中重载，并核对新 Sidecar。
+
+1.6.1 安装器在输出的 `backupPath` 下保存本次文件清单 `install.json` 和原始字节。需要撤回或上次安装中断时，运行 `node antigravity/install.mjs --restore "<备份目录>"`。恢复命令校验 SHA-256，恢复已替换或退役的文件，撤回本轮新增文件，保留随后被其他程序修改的文件并列入 `pending`。中立目录的 `repo-meta.json` 记录版本与运行时摘要，同内容复装保留 Sidecar revision。
 
 ## 可选进阶与测试
 
-- **角色目录与可选绑定** 通过 `~/.agents/compact-switch/config.json` 或环境变量（`COMPACT_SWITCH_SKILL_DIR`、`COMPACT_SWITCH_ROLE`、`COMPACT_SWITCH_BOARD`）可为角色自动附带 1 行角色卡/当前关路径指针，不灌入正文。Node 插件支持 `roleAliases` 自定义岗位前缀。
+- **角色目录与可选绑定** 通过 `~/.agents/compact-switch/config.json` 或环境变量（`COMPACT_SWITCH_SKILL_DIR`、`COMPACT_SWITCH_ROLE`、`COMPACT_SWITCH_BOARD`）可为角色自动附带 1 行角色卡/当前关路径指针，不灌入正文。Node 与 Claude 0.3.4 均读取 `roleAliases`。例如配置 `{"roleAliases":{"蓝鹭":"builder"}}` 后，`蓝鹭-2` 会绑定 `builder` 角色卡。显式别名按最长前缀优先匹配。
 - **运行测试**：Node 用 `node --test "antigravity/tests/*.test.mjs"`。独立 Claude SDK 用 `claude plugin test .`。
 
 ## 交流

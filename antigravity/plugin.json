@@ -1,7 +1,7 @@
 {
   "name": "compact-switch",
   "displayName": "压缩开关 (Compact Switch)",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "自主压缩与极简指针防失忆插件：首次使用提示保存极简三要素（角色、带用途标注的文档/地图路径、一句话目标），可分批补充或跳过、空白项不显示，支持高水位提醒与自动原地压缩或同模型换新续跑。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
