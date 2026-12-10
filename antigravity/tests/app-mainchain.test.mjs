@@ -169,7 +169,9 @@ test('App-only installation and static card preserve the exact gate and legacy c
   assert.match(read(path.join(f.installed.registrationRoot, 'hooks.json'))['compact-switch-guard'].Stop[0].command, /--event Stop$/);
   assert.equal(read(f.config).sidecars['compact-switch/app-auto-compact'].enabled, true);
   for (const item of ['.local', '.codex']) assert.equal(fs.existsSync(path.join(f.homeDir, item)), false);
-  assert.deepEqual(fs.readdirSync(path.join(f.homeDir, '.agents')), ['compact-switch']);
+  assert.deepEqual(fs.readdirSync(path.join(f.homeDir, '.agents')).sort(), ['compact-switch', 'compact-switch-install-backups']);
+  const journal = read(path.join(f.installed.backupPath, 'install.json'));
+  assert.ok(journal.entries.some(entry => entry.file === f.installed.manifestPath && entry.before === null));
   assert.equal(f.startAppAutoCompactWorker({ env: f.env }).reason, 'missing_host_environment');
   assert.equal(fs.existsSync(f.hostFile), false);
   const initialStatus = await f.status(owned);
