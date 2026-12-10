@@ -240,7 +240,7 @@ test('ticket issuance preserves a prior target fence until passive settlement an
   assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'source' }).status, 'ok');
   assert.equal(core.selectAppCompactExecution({ ...next, executionConversationId: 'empty-target' }).status, 'execution_conflict');
   assert.equal(core.updateAppCompactJob({ ...next, update: () => ({ executionConversationId: 'empty-target',
-    resumeAttempt: { count: 1, outcome: 'submitted' }, phase: 'cancelled', finishedAtMs: 101,
+    resumeAttempt: { count: 1, outcome: 'submitted' }, phase: 'cancelled', finishedAtMs: Date.now(),
   }) }).job.executionConversationId, 'source');
   const after = issue(env);
   assert.notEqual(after.ticket, current.ticket);
@@ -850,4 +850,51 @@ test('fixed loopback RPC writes require the current owner and use the verified R
   assert.equal((await core.sendAppHandoverPrompt({ ...delivery, targetId })).status, 'attempt_already_dispatched');
   assert.equal(requests.length, 7);
   assert.deepEqual(requests[6].body, { cascadeId: targetId, items: [{ text: core.buildAppHandoverPrompt({ job: narrow }) }] });
+});
+
+test('missing legacy source references keep a fixed observation window across replacement tickets', t => {
+  const env = fixture(t);
+  const initial = issue(env);
+  const ref = { conversationId: 'source', ticket: 'a'.repeat(32), opRef: 'b'.repeat(32) };
+  const file = job => path.join(core.appCompactDirectory(env), `source.${job.ticket}.json`);
+  const start = Date.now();
+  const finish = job => core.writeJsonAtomically(file(job), { ...job, finishedAtMs: start, phase: 'failed' });
+  finish({ ...initial, routingDependencies: [ref] });
+  const first = issue(env, { nowMs: start });
+  assert.equal(first.executionConversationId, 'source');
+  assert.equal(first.observedDeliveries[0].firstMissingAtMs, start);
+  finish(first);
+  const second = issue(env, { nowMs: start + 119999 });
+  assert.equal(second.observedDeliveries[0].firstMissingAtMs, start);
+  finish(second);
+  const released = issue(env, { nowMs: start + 120000 });
+  assert.equal(released.executionConversationId, undefined);
+  assert.equal(released.observedDeliveries[0].firstMissingAtMs, start);
+  assert.equal(released.routingDependencies, undefined);
+});
+
+test('eight failed successors retain old evidence without extending the delivery lease', t => {
+  const env = fixture(t);
+  const at = Date.now();
+  const original = issue(env, { nowMs: at });
+  const file = job => path.join(core.appCompactDirectory(env), `source.${job.ticket}.json`);
+  const first = { ...original, phase: 'failed', finishedAtMs: at + 100, reason: 'waiting_for_transcript',
+    checkpointStepIndex: 6, compactAttempt: { count: 1, watermark: 4, outcome: 'submitted' },
+    deliveryIssued: { resume: 1 }, resumeAttempt: { count: 1, watermark: 6, plain: true, outcome: 'unknown' } };
+  core.writeJsonAtomically(file(original), first);
+  const archived = fs.readFileSync(file(original));
+  const trace = [explicit(5, '/compact'), { step_index: 6, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE' }];
+  writeTranscript(env, 'source', trace);
+  for (let n = 1; n <= 8; n++) {
+    const next = issue(env, { nowMs: at + n * 1000 });
+    assert.equal(next.executionConversationId, 'source');
+    assert.deepEqual(next.routingDependencies.map(ref => ref.ticket), [first.ticket]);
+    core.writeJsonAtomically(file(next), { ...next, phase: 'failed', reason: 'waiting_for_resume_input', finishedAtMs: at + n * 1000 });
+  }
+  writeTranscript(env, 'source', [...trace, explicit(10, 'new task'), terminal(11)]);
+  const fresh = issue(env, { nowMs: at + 9000 });
+  assert.equal(fresh.executionConversationId, undefined);
+  assert.equal(fresh.routingDependencies, undefined);
+  assert.equal(fresh.observedDeliveries[0].ticket, first.ticket);
+  assert.deepEqual(fs.readFileSync(file(first)), archived);
 });

@@ -32,7 +32,7 @@ import {
   saveSessionState,
 } from '../src/core.mjs';
 import * as core from '../src/core.mjs';
-import { appCompactAccess, buildAppCompactManifest, COMPACT_CARD_RESULT_META, createMcpRuntime } from '../src/mcp-runtime.mjs';
+import { appRuntimeDigest, appCompactAccess, buildAppCompactManifest, COMPACT_CARD_RESULT_META, createMcpRuntime } from '../src/mcp-runtime.mjs';
 import {
   installAntigravityAppPlugin,
   installAntigravityCompactSwitch,
@@ -122,8 +122,8 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
   const call = (name, args) => runtime.handleToolCall(name, args);
 
   // Batch 1: save only Chinese role -> blank docs/goal/keep omitted
-  assertWireReply(await call('compact_switch_status', { role: '主控' }), '已保存');
-  assertWireReply(await call('compact_switch_status', { restore: true }), `${core.ROLE_MARK}\n主控`);
+  assertWireReply(await call('compact_switch_status', { role: '示例角色' }), '已保存');
+  assertWireReply(await call('compact_switch_status', { restore: true }), `${core.ROLE_MARK}\n示例角色`);
 
   // Batch 2: append labeled docs & goal
   assertWireReply(await call('compact_switch_status', {
@@ -133,12 +133,12 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
 
   // Batch 3: append new doc and update label for existing path (deduped by path)
   assertWireReply(await call('compact_switch_status', {
-    docs: ['总控指挥台: .map/maps/期1/plan.json', '任务单: D:\\Work\\task.md'],
+    docs: ['计划图: .map/maps/期1/plan.json', '任务单: X:\\ExampleWorkspace\\task.md'],
   }), '已保存');
 
   const expected = [
-    `${core.ROLE_MARK}\n主控`,
-    `${core.DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n总控指挥台: .map/maps/期1/plan.json\n任务单: D:\\Work\\task.md`,
+    `${core.ROLE_MARK}\n示例角色`,
+    `${core.DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n计划图: .map/maps/期1/plan.json\n任务单: X:\\ExampleWorkspace\\task.md`,
     `${core.GOAL_MARK}\n完成极简指针改造`,
   ].join('\n\n');
   assertWireReply(await call('compact_switch_status', { restore: true }), expected);
@@ -237,7 +237,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
     return notification ? undefined : waitFor(msg => msg.id === requestId);
   }
   const initial = await send('initialize');
-  assert.equal(initial.result.serverInfo.version, '1.6.0');
+  assert.equal(initial.result.serverInfo.version, '1.6.1');
   send('notifications/initialized', undefined, true);
   const published = (await send('tools/list')).result.tools;
   const roleSchema = { type: 'string', description: '角色名，中英文均可，可选；省略保留已存，空串清除' };
@@ -316,11 +316,11 @@ test('running stdio server reloads core, runtime, and card changes without a res
   };
 
   let start = messages.length;
-  patchFile('src/core.mjs', "'1.6.0'", "'1.6.0-test-reload'");
+  patchFile('src/core.mjs', "'1.6.1'", "'1.6.1-test-reload'");
   await new Promise(resolve => setTimeout(resolve, 750)); // Cross the former 500 ms poll interval.
   assert.deepEqual(messages.slice(start), [], 'An idle server must not emit reload notifications');
   const status = await send('tools/call', { name: 'compact_switch_status', arguments: { diagnose: true } });
-  assert.match(status.result.content[0].text, /1\.6\.0-test-reload/);
+  assert.match(status.result.content[0].text, /1\.6\.1-test-reload/);
   expectChange(start, []);
 
   const baseUri = 'ui://compact-switch/compact-card.html';
@@ -1032,8 +1032,8 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
   const cli = (...args) => execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), ...args],
     { env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const original = path.join(home, 'verbatim-user-text.txt');
-  const saved = JSON.parse(cli('save', '--role', '主控', '--doc', `参考单: ${original}`, '--board', board, '--goal', original, '--keep', original));
-  assert.equal(saved.role, '主控');
+  const saved = JSON.parse(cli('save', '--role', '示例角色', '--doc', `参考单: ${original}`, '--board', board, '--goal', original, '--keep', original));
+  assert.equal(saved.role, '示例角色');
   assert.deepEqual(saved.docs, [`参考单: ${original}`]);
   assert.equal(saved.goal, original);
   assert.equal(saved.hasBoard, true);
@@ -1062,14 +1062,23 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
   const manifest = buildAppCompactManifest({ pluginRoot: runtimeRoot, revision: `${Date.now()}-fixture` });
   write(core.appCompactManifestPath(plugin), JSON.stringify(manifest));
   write(manifest.args[0], '');
-  write(path.join(plugin, 'plugin.json'), '{}');
+  write(path.join(plugin, 'plugin.json'), JSON.stringify({ version: PLUGIN_VERSION }));
+  write(path.join(runtimeRoot, 'repo-meta.json'), JSON.stringify({ version: PLUGIN_VERSION }));
   write(path.join(config, 'config.json'), JSON.stringify({
     sidecars: { 'compact-switch/app-auto-compact': { enabled: true } },
   }));
-  for (const file of ['core.mjs', 'mcp-runtime.mjs']) {
+  for (const file of ['core.mjs', 'mcp-runtime.mjs', 'app-handover.mjs']) {
     write(path.join(runtimeRoot, 'src', file), fs.readFileSync(path.join(ROOT, 'src', file)));
   }
   const installed = await import(pathToFileURL(path.join(runtimeRoot, 'src', 'mcp-runtime.mjs')).href);
+  const digest = installed.appRuntimeDigest(runtimeRoot);
+  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${PLUGIN_VERSION}-${digest}`;
+  write(core.appCompactManifestPath(plugin), JSON.stringify(manifest));
+  const owner = core.createAppCompactOwner();
+  write(path.join(core.appCompactDirectory(env), 'host.json'), JSON.stringify({
+    version: 1, support: 'observed', basis: 'host_handshake', observedAt: new Date().toISOString(),
+    ...owner, pluginVersion: PLUGIN_VERSION, runtimeDigest: digest,
+  }));
   const runtime = installed.createMcpRuntime(core, { env, argv: [], appTiming: { warmMs: 500, coldMs: 1500, readMs: 5 } });
   const conversationId = 'native-no-card';
   const params = { _meta: { 'antigravity.google/conversation_id': conversationId } };
@@ -1077,7 +1086,6 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
   const keep = 'keep the original ticket';
   const first = compact({ keep, goal: 'clear this goal' });
   const job = core.readAppCompactJob({ conversationId, env });
-  const owner = core.createAppCompactOwner();
   const key = { conversationId, env, ticket: job.ticket, owner };
   assert.equal(core.claimAppCompactJob(key).status, 'ok');
   assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
@@ -1261,28 +1269,29 @@ test('maps managed role prefixes and aliases with role boundaries and configured
   fs.mkdirSync(path.join(skillDir, 'roles'), { recursive: true });
   fs.writeFileSync(path.join(skillDir, 'roles', 'Custom_Role-2.md'), 'custom');
   fs.writeFileSync(config, JSON.stringify({ skillDir, roleAliases: {
-    '后端执行': 'scout', '后端执行主岗': 'reviewer', '新岗位': '../invalid', '内部角色': 'Custom_Role-2',
+    'sample': 'scout', 'sample-role': 'reviewer', '新岗位': '../invalid', '示例角色': 'Custom_Role-2',
+    'builder-extra': 'reviewer',
   } }));
   const env = { HOME: home, USERPROFILE: home };
   const names = {
     boss: ['boss', 'Boss', 'BOSS'],
-    'planner-lead': ['主控-交付', '重型主控2', 'planner-lead-2', '领队', '领队1', '领队 / 主策', '分域领队1', '总装领队 / 主策-交付2', '主策'],
-    reviewer: ['代码审查2', '高危审查-', '跨端审查/Node', '审查员', '审查官', '督察1', '后端执行主岗-Node'],
-    builder: ['前端-卡片', '后端', '执行师', '后端执行师7', '后端执行师-销单1', '前端执行师', '前端主创'],
-    scout: ['调查-样本', '调查员', '调查员1', '调查员-摸底', '后端执行-Node'],
-    'Custom_Role-2': ['Custom_Role-2', '内部角色1'],
+    'planner-lead': ['planner-lead-2'],
+    reviewer: ['reviewer', 'sample-role-Node', 'builder-extra1'],
+    builder: ['builder-2'],
+    scout: ['scout', 'sample-Node'],
+    'Custom_Role-2': ['Custom_Role-2', '示例角色1'],
   };
   for (const [expected, callers] of Object.entries(names)) {
     for (const caller of callers) {
       assert.equal(resolveDefaultCallerRole({ ...env, FUTUREAIDE_CALLER_ROLE: caller }), expected, caller);
     }
   }
-  assert.equal(resolveDefaultCallerRole({ ...env, COMPACT_SWITCH_ROLE: 'boss', FUTUREAIDE_CALLER_ROLE: '后端执行-Node' }), 'boss');
-  for (const caller of ['新岗位', 'missing-ascii-role', '主控台', '后端执行队']) {
+  assert.equal(resolveDefaultCallerRole({ ...env, COMPACT_SWITCH_ROLE: 'boss', FUTUREAIDE_CALLER_ROLE: 'sample-Node' }), 'boss');
+  for (const caller of ['新岗位', 'missing-ascii-role', '未知别名', 'samplex']) {
     assert.equal(resolveDefaultCallerRole({ ...env, FUTUREAIDE_CALLER_ROLE: caller }), undefined, caller);
   }
-  assert.equal(resolveDefaultCallerRole({ ...env, FUTUREAIDE_CALLER_ROLE: '后端执行-Node',
-    USERPROFILE: path.join(home, 'no-config'), HOME: path.join(home, 'no-config') }), 'builder');
+  assert.equal(resolveDefaultCallerRole({ ...env, FUTUREAIDE_CALLER_ROLE: 'sample-Node',
+    USERPROFILE: path.join(home, 'no-config'), HOME: path.join(home, 'no-config') }), undefined);
 });
 
 test('resident and managed recovery output minimal role path pointer without dumping entry or card bodies', async t => {
@@ -1303,7 +1312,7 @@ test('resident and managed recovery output minimal role path pointer without dum
     fs.writeFileSync(config, JSON.stringify({ skillDir, entryFile, roleFilePattern: 'team/{role}/角色.md' }));
     const env = {
       HOME: home, USERPROFILE: home, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
-      FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-builder', FUTUREAIDE_CALLER_ROLE: '后端执行师-销单1',
+      FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-builder', FUTUREAIDE_CALLER_ROLE: 'builder-1',
     };
     const resident = buildResidentPayload({}, env);
     assert.equal(resident.text, expected, entryFile);
@@ -1337,7 +1346,7 @@ test('managed recovery retains explicit constraints and outputs minimal role, st
   const turn = path.join(home, 'turn');
   fs.mkdirSync(turn);
   const env = { HOME: home, USERPROFILE: home, COMPACT_SWITCH_SKILL_DIR: skill, FUTUREAIDE_MANAGED_CLI: '1',
-    FUTUREAIDE_MANAGED_TARGET: 'codex-cli', FUTUREAIDE_CALLER_ROLE: '后端执行-Node',
+    FUTUREAIDE_MANAGED_TARGET: 'codex-cli', FUTUREAIDE_CALLER_ROLE: 'builder-Node',
     FUTUREAIDE_TURN_DIR: turn, FUTUREAIDE_PARENT_AGENT_ID: 'builder' };
   const request = bound => createMcpRuntime(core, { env: { ...env, ...bound }, cwd: home, argv: [] });
   await request().handleToolCall('compact_switch_status', { goal, constraints });
@@ -1488,9 +1497,13 @@ test('flat role cards point only to team stage and reject a junction beyond the 
 
 test('app installation records its source repository and remains accessible', t => {
   const home = testDirectory(t, 'cs-app-repo-meta-');
-  const { targetRoot, manifestPath, nodeExec } = installAntigravityAppPlugin({ homeDir: home });
+  const { targetRoot, manifestPath, nodeExec, registrationRoot } = installAntigravityAppPlugin({ homeDir: home });
   const meta = JSON.parse(fs.readFileSync(path.join(targetRoot, 'repo-meta.json'), 'utf8'));
   assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, sourceRoot: path.resolve(ROOT, '..') });
+  const registration = path.join(registrationRoot, 'plugin.json');
+  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: PLUGIN_VERSION });
+  core.writeJsonAtomically(manifestPath, buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec,
+    revision: `${PLUGIN_VERSION}-${appRuntimeDigest(targetRoot)}` }));
   const access = appCompactAccess(core, { HOME: home, USERPROFILE: home }, targetRoot, nodeExec);
   assert.equal(access.manifestPath, manifestPath);
 });
@@ -1523,13 +1536,13 @@ test('FutureAide resolves only its own turn and writes a compact request without
     FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_MANAGED_TARGET: 'codex-cli',
     FUTUREAIDE_TURN_DIR: codexTurn, FUTUREAIDE_PARENT_AGENT_ID: 'agent-alpha',
     FUTUREAIDE_SESSION_ID: 'logical-codex-session',
-    FUTUREAIDE_CALLER_ROLE: '后端执行师1', FUTUREAIDE_PARENT_TASK_ID: 'task-1', FUTUREAIDE_RUN_ID: 'run-1',
+    FUTUREAIDE_CALLER_ROLE: 'builder1', FUTUREAIDE_PARENT_TASK_ID: 'task-1', FUTUREAIDE_RUN_ID: 'run-1',
   };
   assert.equal(detectHost({ env: codexEnv }), 'codex');
   assert.equal(resolveDefaultCallerRole(codexEnv), 'builder');
   assert.equal(resolveDefaultCallerRole({ ...codexEnv, COMPACT_SWITCH_ROLE: 'custom' }), 'custom');
-  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: '领队 / 主策' }), 'planner-lead');
-  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: '审查官' }), 'reviewer');
+  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: 'planner-lead-1' }), 'planner-lead');
+  assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: 'reviewer' }), 'reviewer');
   assert.equal(resolveDefaultCallerRole({ FUTUREAIDE_CALLER_ROLE: 'Boss' }), 'boss');
   assert.equal(inspectCodexTranscript({ cwd: workspace, env: codexEnv }).exists, false);
   assert.equal(inspectCodexTranscript({ threadId: 'missing', cwd: workspace, env: codexEnv }).exists, false);
@@ -1578,7 +1591,7 @@ test('FutureAide resolves only its own turn and writes a compact request without
   const agyEnv = {
     ...codexEnv, FUTUREAIDE_MANAGED_TARGET: 'agy-cli', FUTUREAIDE_TURN_DIR: agyTurn,
     FUTUREAIDE_SESSION_ID: undefined,
-    FUTUREAIDE_PARENT_AGENT_ID: 'agent-beta', FUTUREAIDE_CALLER_ROLE: '调查员',
+    FUTUREAIDE_PARENT_AGENT_ID: 'agent-beta', FUTUREAIDE_CALLER_ROLE: 'scout',
     COMPACT_SWITCH_AGY_DIR: path.join(dir, 'state-agy'), ANTIGRAVITY_CONVERSATION_ID: 'foreign',
   };
   assert.equal(detectHost({ env: agyEnv }), 'antigravity');
@@ -2030,7 +2043,7 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
     const customSkillDir = path.join(tmp, '.agents', 'skills', 'custom-team');
     fs.mkdirSync(path.join(customSkillDir, 'team', 'lead'), { recursive: true });
     fs.writeFileSync(path.join(customSkillDir, 'SKILL.md'), '\uFEFF自定义入口文档', 'utf8');
-    fs.writeFileSync(path.join(customSkillDir, 'team', 'lead', 'CARD.md'), '按 config.json 读到的领队卡', 'utf8');
+    fs.writeFileSync(path.join(customSkillDir, 'team', 'lead', 'CARD.md'), '按 config.json 读到的示例角色卡', 'utf8');
 
     const cfgDir = path.join(tmp, '.agents', 'compact-switch');
     fs.mkdirSync(cfgDir, { recursive: true });
@@ -2047,7 +2060,7 @@ test('supports ~/.agents/compact-switch/config.json (with UTF-8 BOM), env overri
 
     const baseEnv = { USERPROFILE: tmp, HOME: tmp };
     const fromConfig = buildResidentPayload({ role: 'lead', goal: '目标A' }, baseEnv);
-    assert.doesNotMatch(fromConfig.text, /自定义入口文档|按 config\.json 读到的领队卡/);
+    assert.doesNotMatch(fromConfig.text, /自定义入口文档|按 config\.json 读到的示例角色卡/);
     assert.match(fromConfig.text, /角色卡: .*team\/lead\/CARD\.md/);
 
     const genericDir = path.join(tmp, 'generic-skills');
@@ -2462,9 +2475,9 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(ticketTool._meta.ui, { visibility: ['app'] });
 
     const compactCallRes = responses[4].result;
-    assertWireReply(compactCallRes, unavailableReply);
+    assertWireReply(compactCallRes, `${unavailableReply}（宿主未授权执行器）`);
     assert.equal(compactCallRes._meta?.ui, undefined);
-    assert.deepEqual(compactCallRes._meta[COMPACT_CARD_RESULT_META], { cardAction: 'app_auto_compact', appStatus: 'unavailable' });
+    assert.deepEqual(compactCallRes._meta[COMPACT_CARD_RESULT_META], { cardAction: 'app_auto_compact', appStatus: 'unavailable', reasonCode: 'opt_in_required', reasonText: '宿主未授权执行器' });
     const stateEnv = { COMPACT_SWITCH_AGY_DIR: path.join(tmp, 'state') };
     const armed = loadSessionState(convId, stateEnv);
     assert.equal(armed.pendingContinuePrompt, '下一轮第一件事');
@@ -2730,7 +2743,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
   try {
     const inst = installAntigravityCompactSwitch({ homeDir: cjkHome });
     assert.equal(inst.ok, true);
-    assert.equal(inst.version, '1.6.0');
+    assert.equal(inst.version, '1.6.1');
     assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'plugin.json')), true);
     assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'hooks.json')), true);
     assert.equal(fs.existsSync(path.join(inst.registrationRoot, 'mcp_config.json')), true);
@@ -2796,7 +2809,7 @@ test('install.mjs generates strictly pure-ASCII .cmd/.ps1 shims safe for CJK use
     const assertStatus = stdout => {
       const status = JSON.parse(stdout);
       assert.equal(status.ok, true);
-      assert.equal(status.version, '1.6.0');
+      assert.equal(status.version, '1.6.1');
       assert.equal(status.model, 'gemini-4-carbon-high');
       assert.equal(status.contextTokens, 160500);
       assert.equal(status.hasKeep, true);
@@ -3123,7 +3136,7 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
         append(checkpoint);
       }
       if (appPolls === 4) await cancellation;
-      return appRuntime.handleToolCall(name, args, undefined, { clientSupportsMcpUi: true });
+      return appRuntime.handleToolCall(name, args, { params: { _meta: { 'antigravity.google/conversation_id': appId } } }, { clientSupportsMcpUi: true });
     },
   });
   const waitForCard = async condition => {
@@ -3147,7 +3160,7 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
   }) }).status, 'ok');
   cancelAppJob();
   await waitForCard(() => app.cardRoot.className.includes('tone-warning'));
-  assert.match(app.cardRoot.textContent, /压缩未生效（未落盘 CHECKPOINT）.*本轮结束前收到新消息打断/);
+  assert.match(app.cardRoot.textContent, /压缩未生效（未落盘 CHECKPOINT）.*本轮结束前已由你接手/);
   await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal(appPolls, 4);
 
@@ -3415,12 +3428,12 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     const skillDir = path.join(tmp, '.agents', 'skills', 'team-kit');
     fs.mkdirSync(path.join(skillDir, 'roles'), { recursive: true });
     fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '团队总入口规范', 'utf8');
-    fs.writeFileSync(path.join(skillDir, 'roles', 'reviewer.md'), '审查员角色卡：严查边界漏测', 'utf8');
+    fs.writeFileSync(path.join(skillDir, 'roles', 'reviewer.md'), '示例角色卡：严查边界漏测', 'utf8');
     const boardPath = path.join(projectCwd, 'STATUS.md');
     fs.writeFileSync(boardPath, '# 进度看板\n后端模块已提测\n# 历史归档\n略', 'utf8');
 
     // 1) Prepare realistic Codex rollout `.jsonl` under ~/.codex/sessions/2026/11/30/
-    const threadId = '01a22afe-e289-76d3-8e53-8bc867eb4725';
+    const threadId = '10000000-0000-7000-8000-000000000001';
     const codexSessDir = path.join(tmp, '.codex', 'sessions', '2026', '11', '30');
     fs.mkdirSync(codexSessDir, { recursive: true });
     const rolloutPath = path.join(codexSessDir, `rollout-2026-11-30T00-47-56-${threadId}.jsonl`);
@@ -3619,7 +3632,7 @@ test('Codex CLI & Antigravity CLI headless auto-compact daemons, rollout token r
     assert.match(restoredText, /审查已完成第 1 轮，下一步复核 TOML 幂等更新。/);
     assert.match(restoredText, /角色卡: .*roles\/reviewer\.md/);
     assert.match(restoredText, /进度看板: .*STATUS\.md/);
-    assert.doesNotMatch(restoredText, /审查员角色卡：严查边界漏测|后端模块已提测|历史归档/);
+    assert.doesNotMatch(restoredText, /示例角色卡：严查边界漏测|后端模块已提测|历史归档/);
 
     const codexExited = new Promise((r) => codexMcp.once('exit', r));
     codexMcp.stdin.end();
@@ -3784,7 +3797,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
       'model = "gpt-6.2-sol"',
       'notify = [ "codex-computer-use.exe", "turn-ended" ]',
       '',
-      '[projects.\'D:\\Work\\example-project\']',
+      '[projects.\'X:\\ExampleWorkspace\\example-project\']',
       'trust_level = "trusted"',
       '',
       '[mcp_servers."compact-switch"]',
@@ -3792,8 +3805,8 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
       'args = ["old-path.mjs"]',
       '',
       '[mcp_servers.other-tool]',
-      'command = "D:\\\\BC\\\\node.exe"',
-      'args = ["D:\\\\Work\\\\other-tool.mjs"]',
+      'command = "X:\\\\ExampleNode\\\\node.exe"',
+      'args = ["X:\\\\ExampleWorkspace\\\\other-tool.mjs"]',
       '',
     ].join('\r\n');
     fs.writeFileSync(path.join(codexDir, 'config.toml'), initialToml, 'utf8');
@@ -3806,7 +3819,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     const inst1 = installAntigravityCompactSwitch({
       homeDir,
       localAppData,
-      nodeExec: 'D:\\BC\\node.exe',
+      nodeExec: 'X:\\ExampleNode\\node.exe',
     });
     assert.equal(inst1.agyCmdRepaired, true);
     assert.equal(inst1.codexMounted, true);
@@ -3825,7 +3838,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     const inst2 = installAntigravityCompactSwitch({
       homeDir,
       localAppData,
-      nodeExec: 'D:\\BC\\node.exe',
+      nodeExec: 'X:\\ExampleNode\\node.exe',
     });
     assert.equal(inst2.agyCmdRepaired, false, 'Already-repaired agy.cmd should need no second rewrite');
     assert.equal(inst2.codexMounted, true);
@@ -3833,7 +3846,7 @@ test('install.mjs repairs broken agy.cmd (C:\\Users\\??\\...), idempotently moun
     const finalToml = fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8');
     // Preserves unrelated config intact
     assert.match(finalToml, /model = "gpt-6\.2-sol"/);
-    assert.match(finalToml, /\[projects\.'D:\\Work\\example-project'\]/);
+    assert.match(finalToml, /\[projects\.'X:\\ExampleWorkspace\\example-project'\]/);
     assert.match(finalToml, /\[mcp_servers\.other-tool\]/);
     // Contains exactly ONE compact-switch section with `--host`, `codex`
     const headerMatches = finalToml.match(/\[mcp_servers\.(?:compact-switch|"compact-switch")\]/g) || [];
@@ -4513,7 +4526,7 @@ test('SessionStart never steals one-shot post-CHECKPOINT recovery or pendingCont
 });
 
 test('handover owner IDs use the local conversation namespace, titles increment and prompts delegate cleanup', () => {
-  const sampleId = '9B540E17-2CD7-4210-B5FE-FA769041CFD2';
+  const sampleId = 'AAAAAAAA-0000-4000-A000-000000000002';
   const expectedOwner =
     'owner-' +
     createHash('sha256').update(`antigravity:local:${sampleId.toLowerCase()}`).digest('hex').slice(0, 32);

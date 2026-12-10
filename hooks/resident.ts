@@ -23,25 +23,21 @@ export function isValidRole(value: unknown): value is string {
   return true
 }
 
-const ROLE_PREFIXES: Record<string, readonly string[]> = {
-  boss: ['boss'],
-  'planner-lead': ['planner-lead', '主控', '重型主控', '领队', '分域领队', '总装领队', '主策'],
-  reviewer: ['reviewer', '跨端审查', '代码审查', '高危审查', '审查', '审查员', '审查官', '督察'],
-  builder: ['builder', '前端', '后端', '前端执行', '后端执行', '执行师', '主创', '设计师',
-    '前端执行师', '后端执行师', '前端主创', '后端主创', '前端设计师', '后端设计师'],
-  scout: ['scout', '调查', '调查员'],
-}
+const DEFAULT_ROLES = ['boss', 'planner-lead', 'reviewer', 'builder', 'scout']
 
 function matchesRolePrefix(caller: string, prefix: string): boolean {
   return caller.startsWith(prefix) && /^(?:$|[\s_\-/:：·－—\d])/.test(caller.slice(prefix.length))
 }
 
-export function resolveRoleSlug(role: string): string | undefined {
+export function resolveRoleSlug(role: string, aliases: Record<string, string> = {}): string | undefined {
   const trimmed = role.trim()
   if (!trimmed) return undefined
   const lower = trimmed.toLowerCase()
-  for (const [slug, prefixes] of Object.entries(ROLE_PREFIXES)) {
-    if (prefixes.some(prefix => matchesRolePrefix(lower, prefix))) return slug
+  const alias = Object.entries(aliases).sort(([a], [b]) => b.length - a.length)
+    .find(([prefix]) => matchesRolePrefix(lower, prefix.toLowerCase()))
+  if (alias) return alias[1]
+  for (const slug of DEFAULT_ROLES) {
+    if (matchesRolePrefix(lower, slug)) return slug
   }
   return isRoleName(trimmed) ? trimmed : undefined
 }
@@ -145,6 +141,7 @@ export type ResidentConfig = {
 }
 
 type UserConfig = {
+  roleAliases?: Record<string, string>
   skillDir?: string
   entryFile?: string
   roleFilePattern?: string
@@ -300,9 +297,15 @@ export async function loadUserConfig($: EngineInterface, home: string | undefine
   try {
     const parsed = JSON.parse(got.text.replace(/^\uFEFF/, '')) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object') return {}
+    const aliases = parsed.roleAliases
+    const roleAliases = aliases && typeof aliases === 'object' && !Array.isArray(aliases)
+      ? Object.fromEntries(Object.entries(aliases).filter(([prefix, slug]) =>
+        prefix.trim() && typeof slug === 'string' && isRoleName(slug)).map(([prefix, slug]) => [prefix.trim(), slug]))
+      : undefined
     const contextWindowTokens = claudeTokens(parsed.contextWindowTokens)
     const hardContextTokens = claudeTokens(parsed.hardContextTokens)
     return {
+      ...(roleAliases && { roleAliases }),
       ...(typeof parsed.skillDir === 'string' ? { skillDir: parsed.skillDir } : {}),
       ...(typeof parsed.entryFile === 'string' ? { entryFile: parsed.entryFile } : {}),
       ...(typeof parsed.roleFilePattern === 'string' ? { roleFilePattern: parsed.roleFilePattern } : {}),
@@ -384,12 +387,12 @@ async function resolveOptionalRolePointers(
   role: string,
   boardPath: string | undefined,
 ): Promise<string[]> {
-  const slug = resolveRoleSlug(role)
-  if (!slug) return []
   const envSkillRaw = await $.env.get('COMPACT_SWITCH_SKILL_DIR').catch(() => undefined)
   const envPatternRaw = await $.env.get('COMPACT_SWITCH_ROLE_PATTERN').catch(() => undefined)
   const home = await homeDir($)
   const fileCfg = await loadUserConfig($, home)
+  const slug = resolveRoleSlug(role, fileCfg.roleAliases)
+  if (!slug) return []
   const envSkill = envSkillRaw?.trim() || undefined
   const envPattern = envPatternRaw?.trim() || undefined
   const cfgSkill = fileCfg.skillDir?.trim() || undefined

@@ -66,7 +66,7 @@ try {
     let accepted;
     try { accepted = await settleHardWater(candidate, payload, process.env); } catch { accepted = false; }
     const missed = candidate.endpoint === 'antigravity' && accepted !== true && core.claimAppCompactMiss({
-      conversationId: candidate.conversationId, env: process.env,
+      conversationId: candidate.conversationId, inputStepIndex: candidate.transcript.lastExplicitInput?.stepIndex, env: process.env,
     });
     if (accepted !== undefined || missed) {
       const warning = accepted === undefined ? '' :

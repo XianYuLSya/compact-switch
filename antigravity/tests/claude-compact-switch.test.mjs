@@ -508,7 +508,7 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   const stagePath = path.join(roleDir, 'end.md');
   const board = path.join(box.base, '索引.md');
   fs.mkdirSync(roleDir, { recursive: true });
-  fs.writeFileSync(rolePath, '领队卡');
+  fs.writeFileSync(rolePath, '示例角色卡');
   fs.writeFileSync(stagePath, '收尾原话');
   fs.writeFileSync(board, '# 当前处于交付-end阶段');
   box.env.COMPACT_SWITCH_SKILL_DIR = path.join(box.base, 'work-workflow');
@@ -533,7 +533,7 @@ test('Claude MCP uses its own session and restores the exact goal and keep once,
   assert.ok(first.additionalContext.includes(keep));
   assert.ok(first.additionalContext.includes(`${core.ROLE_MARK}\nplanner-lead（角色卡: ${rolePath.replaceAll('\\', '/')}；当前关: ${stagePath.replaceAll('\\', '/')}）`));
   assert.ok(first.additionalContext.includes(`${core.DOCS_MARK}\n进度看板: ${board.replaceAll('\\', '/')}`));
-  for (const body of ['领队卡', '收尾原话', '# 当前处于交付-end阶段']) assert.ok(!first.additionalContext.includes(body));
+  for (const body of ['示例角色卡', '收尾原话', '# 当前处于交付-end阶段']) assert.ok(!first.additionalContext.includes(body));
   assert.equal(a.hook('SessionStart', { source: 'compact' }).hookSpecificOutput, undefined);
   assert.equal(a.hook('UserPromptSubmit', { prompt: 'next' }).hookSpecificOutput, undefined);
 

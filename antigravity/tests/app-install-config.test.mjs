@@ -1,16 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   installAntigravityAppPlugin, installAntigravityCompactSwitch, installCompactSwitch, repointLegacyMcpServers,
-  retireLegacyAppRuntime,
+  retireLegacyAppRuntime, runtimeDigest, restoreInstall,
 } from '../install.mjs';
+import { resolveRoleSlug } from '../src/core.mjs';
 import { editCompactSwitchSidecar, enableAppCompactSidecar } from '../install-sidecar-config.mjs';
 
 const name = 'compact-switch/app-auto-compact';
@@ -30,6 +32,19 @@ function fixture(t, text) {
   if (text !== undefined) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
   return { homeDir, file };
 }
+
+test('runtimeDigest hashes four ordered binary frames', t => {
+  const { homeDir } = fixture(t);
+  const paths = ['bin/app-auto-compact.mjs', 'src/app-handover.mjs', 'src/core.mjs', 'src/mcp-runtime.mjs'];
+  for (const [i, rel] of paths.entries()) {
+    const file = path.join(homeDir, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, Buffer.from(['00', 'c3a9', '0d0a', 'ff0041'][i], 'hex'));
+  }
+  assert.equal(runtimeDigest(homeDir), 'a9198547303b7748b130ae21b973a22ae82fe15b2192c28447b70f3b3021d399');
+  fs.unlinkSync(path.join(homeDir, paths[2]));
+  assert.throws(() => runtimeDigest(homeDir), { code: 'ENOENT' });
+});
 
 test('creates a missing config and is idempotent', t => {
   const { homeDir, file } = fixture(t);
@@ -102,6 +117,10 @@ const quiet = { env: {}, listProcesses: () => [] };
 
 test('full installation moves a Gemini-hosted install to the neutral runtime and is idempotent', t => {
   const homeDir = path.join(fixture(t).homeDir, '中文用户');
+  const privateConfig = path.join(homeDir, '.agents', 'compact-switch', 'config.json');
+  fs.mkdirSync(path.dirname(privateConfig), { recursive: true });
+  const aliases = '{\r\n  "roleAliases": {"蓝鹭":"builder", "reviewer":"scout"}\r\n}\r\n';
+  fs.writeFileSync(privateConfig, aliases);
   const localAppData = path.join(homeDir, 'AppData', 'Local');
   const legacy = seedLegacyInstall(homeDir);
   const oldCodex = fs.readFileSync(path.join(homeDir, '.codex', 'config.toml'));
@@ -122,7 +141,10 @@ test('full installation moves a Gemini-hosted install to the neutral runtime and
   assert.deepEqual(readJson(path.join(legacy, 'mcp_config.json')).mcpServers['compact-switch'], { command: node, args: [server] });
   const sidecar = readJson(result.manifestPath);
   assert.deepEqual(sidecar.args, [path.join(runtime, 'bin', 'app-auto-compact.mjs')]);
-  assert.equal(sidecar.env.COMPACT_SWITCH_SIDECAR_REV, '1.4.0-legacy');
+  assert.equal(sidecar.env.COMPACT_SWITCH_SIDECAR_REV, '1.6.1-' + runtimeDigest(runtime));
+  assert.equal(runtimeDigest(runtime), runtimeDigest(SOURCE));
+  assert.equal(readJson(path.join(runtime, 'repo-meta.json')).runtimeDigest, runtimeDigest(runtime));
+  assert.equal(readJson(path.join(runtime, 'repo-meta.json')).version, '1.6.1');
   assert.deepEqual(readJson(path.join(homeDir, '.gemini', 'config', 'config.json')).sidecars[name],
     { enabled: true, projectId: 'fixture-project', schemaVersion: 1 });
   // Codex, the FutureAide Codex home and the CLI shims use the neutral runtime; replaced configs are backed up.
@@ -135,6 +157,7 @@ test('full installation moves a Gemini-hosted install to the neutral runtime and
   assert.deepEqual(result.codexHomes, [{ file: pooledPath, changed: true }]);
   assert.deepEqual(fs.readFileSync(path.join(result.codexBackupPath, 'files', '.codex', 'config.toml')), oldCodex);
   assert.equal(fs.readFileSync(path.join(result.codexBackupPath, 'files', path.relative(homeDir, pooledPath)), 'utf8'), oldPooled);
+  assert.match(fs.readFileSync(result.ps1ShimPath, 'utf8'), /Join-Path \$env:USERPROFILE '\.agents\\compact-switch\\plugin\\bin\\compact-cli\.mjs'/);
   assert.match(fs.readFileSync(result.cmdShimPath, 'utf8'), /"%USERPROFILE%\\\.agents\\compact-switch\\plugin\\bin\\compact-cli\.mjs"/);
   // Claude runs the in-process plugin; the Node hook and server registered from the old copy are gone.
   const settings = readJson(path.join(homeDir, '.claude', 'settings.json'));
@@ -173,6 +196,16 @@ test('full installation moves a Gemini-hosted install to the neutral runtime and
   assert.equal(again.claude.changed, false);
   assert.equal(again.codexBackupPath, null);
   assert.deepEqual(snapshot(homeDir), before);
+  assert.equal(fs.readFileSync(privateConfig, 'utf8'), aliases);
+  const roleEnv = { USERPROFILE: homeDir, HOME: homeDir };
+  assert.equal(resolveRoleSlug('蓝鹭-2', roleEnv), 'builder');
+  assert.equal(resolveRoleSlug('reviewer-3', roleEnv), 'scout');
+  assert.equal(resolveRoleSlug('蓝鹭群', roleEnv), undefined);
+  assert.equal(readJson(path.join(legacy, 'plugin.json')).version, '1.6.1');
+  assert.equal(readJson(path.join(SOURCE, '..', '.claude-plugin', 'plugin.json')).version, '0.3.4');
+  assert.equal(readJson(path.join(SOURCE, '..', '.claude-plugin', 'marketplace.json')).plugins[0].version, '0.3.4');
+  const card = path.resolve(path.dirname(server), '../ui/compact-card.html');
+  assert.deepEqual(fs.readFileSync(card), fs.readFileSync(path.join(SOURCE, 'ui', 'compact-card.html')));
 });
 
 test('the old copy stays while a managed host config still names it', t => {
@@ -508,4 +541,160 @@ test('preserves the newest writer when it races the Windows restoration', { skip
   const backups = readBackups(file);
   assert.ok(backups.some(bytes => bytes.equals(concurrent)));
   assert.ok(backups.some(bytes => bytes.equals(latest)));
+});
+
+test('each changed digest input rotates the installed revision once and a matching cold revision survives reinstall', async t => {
+  const { homeDir: base } = fixture(t);
+  const src = path.join(base, 'checkout', 'antigravity');
+  for (const rel of [...CODE, 'install.mjs', 'install-sidecar-config.mjs', 'assets/logo.svg', 'plugin.json', 'skills/compact-switch/SKILL.md']) {
+    const file = path.join(src, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.copyFileSync(path.join(SOURCE, rel), file);
+  }
+  const { installAntigravityAppPlugin: install } = await import(pathToFileURL(path.join(src, 'install.mjs')));
+  const homeDir = path.join(base, 'home');
+  let current = install({ homeDir });
+  for (const rel of ['bin/app-auto-compact.mjs', 'src/app-handover.mjs', 'src/core.mjs', 'src/mcp-runtime.mjs']) {
+    fs.appendFileSync(path.join(src, rel), '\r\n// é\r\n');
+    const next = install({ homeDir });
+    assert.notEqual(next.revision, current.revision);
+    assert.equal(readJson(next.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, '1.6.1-' + runtimeDigest(src));
+    assert.equal(next.revision, '1.6.1-' + runtimeDigest(next.targetRoot));
+    current = install({ homeDir });
+    assert.equal(current.revision, next.revision);
+    assert.equal(current.backupPath, null);
+  }
+  const manifest = readJson(current.manifestPath);
+  const cold = '1720000000000-' + current.revision + '-synthetic';
+  manifest.env.COMPACT_SWITCH_SIDECAR_REV = cold;
+  fs.writeFileSync(current.manifestPath, JSON.stringify(manifest));
+  assert.equal(install({ homeDir }).revision, cold);
+  fs.appendFileSync(path.join(current.targetRoot, 'src/core.mjs'), '\n// deployed drift');
+  assert.equal(install({ homeDir }).revision, current.revision);
+});
+
+test('a corrupt backup stops the installation before any live file changes', t => {
+  const { homeDir } = fixture(t);
+  const legacy = seedLegacyInstall(homeDir);
+  const old = snapshot(legacy);
+  const write = fs.writeFileSync;
+  let damaged = false;
+  const mock = t.mock.method(fs, 'writeFileSync', (file, bytes, ...args) => {
+    if (!damaged && String(file).includes(path.sep + 'files' + path.sep)) {
+      damaged = true;
+      return write(file, Buffer.from('damaged'), ...args);
+    }
+    return write(file, bytes, ...args);
+  });
+  assert.throws(() => installCompactSwitch({ homeDir, claudeExe: false, ...quiet }), /backup verification failed/);
+  mock.mock.restore();
+  assert.ok(damaged);
+  assert.deepEqual(snapshot(legacy), old);
+  assert.equal(fs.existsSync(path.join(homeDir, '.agents', 'compact-switch', 'plugin')), false);
+  assert.equal(fs.existsSync(path.join(homeDir, '.claude', 'local-plugins')), false);
+  assert.equal(installCompactSwitch({ homeDir, claudeExe: false, ...quiet }).legacyRuntime.retired.length, CODE.length + 1);
+});
+
+test('retirement leaves linked directories and locked files in place and retries only owned files', t => {
+  const base = fixture(t).homeDir;
+  const homeDir = path.join(base, 'home');
+  const { registrationRoot } = installAntigravityAppPlugin({ homeDir });
+  const outside = path.join(base, 'outside');
+  fs.mkdirSync(outside);
+  const foreign = path.join(outside, 'core.mjs');
+  fs.writeFileSync(foreign, 'outside');
+  fs.symlinkSync(outside, path.join(registrationRoot, 'src'), process.platform === 'win32' ? 'junction' : 'dir');
+  const file = path.join(registrationRoot, 'repo-meta.json');
+  fs.writeFileSync(file, 'old metadata');
+  const unlink = fs.unlinkSync;
+  const hold = t.mock.method(fs, 'unlinkSync', target => {
+    if (target === file) throw Object.assign(new Error('held'), { code: 'EBUSY' });
+    return unlink(target);
+  });
+  const held = retireLegacyAppRuntime({ homeDir, ...quiet });
+  hold.mock.restore();
+  assert.ok(held.skipped.some(row => row.file === 'repo-meta.json' && row.reason === 'EBUSY'));
+  assert.ok(held.skipped.some(row => row.file === 'src/core.mjs' && row.reason === 'ELINK'));
+  assert.equal(fs.readFileSync(file, 'utf8'), 'old metadata');
+  assert.deepEqual(retireLegacyAppRuntime({ homeDir, ...quiet }).retired, ['repo-meta.json']);
+  assert.equal(fs.readFileSync(foreign, 'utf8'), 'outside');
+});
+
+test('an interrupted CLI install restores original hashes, withdraws additions and converges on two real runs', t => {
+  const base = fixture(t).homeDir;
+  const homeDir = path.join(base, 'home');
+  const legacy = seedLegacyInstall(homeDir);
+  // This home uses Antigravity and Codex. Preserve its unrelated private config outside both runtime roots.
+  fs.unlinkSync(path.join(homeDir, '.claude.json'));
+  fs.unlinkSync(path.join(homeDir, '.claude', 'settings.json'));
+  fs.rmdirSync(path.join(homeDir, '.claude'));
+  fs.renameSync(path.join(legacy, 'src', 'notes.txt'), path.join(homeDir, 'notes.txt'));
+  const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const hashes = () => Object.fromEntries(tree(homeDir).filter(rel => !rel.startsWith('.agents/compact-switch-install-backups/'))
+    .map(rel => [rel, hash(path.join(homeDir, rel))]));
+  const before = hashes();
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/^(?:FUTUREAIDE_|COMPACT_SWITCH_|ANTIGRAVITY_|CODEX_HOME$|CLAUDE)/i.test(key))),
+    HOME: homeDir, USERPROFILE: homeDir, LOCALAPPDATA: path.join(homeDir, 'AppData', 'Local') };
+  const cli = (nodeArgs = [], args = []) => childProcess.spawnSync(process.execPath, [...nodeArgs, path.join(SOURCE, 'install.mjs'), ...args],
+    { cwd: homeDir, env, encoding: 'utf8', timeout: 55000, windowsHide: true });
+  // Interrupt after the first old file is actually retired, encompassing all preceding writes.
+  const injection = path.join(base, 'stop.cjs');
+  const stopAt = path.join(legacy, 'src', 'core.mjs');
+  fs.writeFileSync(injection, "const fs = require('node:fs'); const unlink = fs.unlinkSync; fs.unlinkSync = file => { unlink(file); if (file === " +
+    JSON.stringify(stopAt) + ") process.exit(73); };");
+  const interrupted = cli(['--require', injection]);
+  assert.equal(interrupted.status, 73, interrupted.stderr || interrupted.stdout);
+  const backups = path.join(homeDir, '.agents', 'compact-switch-install-backups');
+  const dir = path.join(backups, fs.readdirSync(backups).find(name => name.startsWith('install-')));
+  const restored = cli([], ['--restore', dir]);
+  assert.equal(restored.status, 0, restored.stderr || restored.stdout);
+  assert.equal(JSON.parse(restored.stdout).ok, true);
+  assert.deepEqual(hashes(), before);
+  const first = cli();
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const res = JSON.parse(first.stdout);
+  assert.deepEqual(res.legacyRuntime.deferred, []);
+  assert.equal(res.legacyRuntime.retired.length, CODE.length + 1);
+  assert.deepEqual(tree(legacy), ['assets/logo.svg', 'hooks.json', 'mcp_config.json', 'plugin.json',
+    'sidecars/app-auto-compact/sidecar.json', 'skills/compact-switch/SKILL.md']);
+  for (const rel of [...CODE, 'skills/compact-switch/SKILL.md']) assert.equal(hash(path.join(res.targetRoot, rel)), hash(path.join(SOURCE, rel)));
+  assert.equal(hash(path.join(homeDir, 'notes.txt')), before['notes.txt']);
+  assert.equal(res.mcpRefresh.refreshed, false);
+  assert.ok(res.hostAction);
+  const second = cli();
+  assert.equal(second.status, 0, second.stderr);
+  const again = JSON.parse(second.stdout);
+  assert.equal(again.revision, res.revision);
+  assert.equal(again.backupPath, null);
+  fs.writeFileSync(res.cmdShimPath, 'later user edit');
+  const undone = restoreInstall(res.backupPath, homeDir, {});
+  assert.deepEqual(undone.pending.map(row => row.file), [res.cmdShimPath]);
+  assert.equal(fs.readFileSync(res.cmdShimPath, 'utf8'), 'later user edit');
+});
+
+test('an install failure restores its changed files and leaves a concurrent file intact', t => {
+  const { homeDir } = fixture(t);
+  const { targetRoot, registrationRoot } = installAntigravityAppPlugin({ homeDir });
+  const core = path.join(targetRoot, 'src', 'core.mjs');
+  const plugin = path.join(registrationRoot, 'plugin.json');
+  const logo = path.join(registrationRoot, 'assets', 'logo.svg');
+  fs.writeFileSync(core, Buffer.from([0xff, 0, 13, 10]));
+  fs.unlinkSync(logo);
+  fs.writeFileSync(plugin, 'old registration');
+  const rename = fs.renameSync;
+  const fail = t.mock.method(fs, 'renameSync', (source, dest) => {
+    if (dest === plugin) {
+      fs.writeFileSync(logo, 'later writer');
+      throw new Error('simulated write failure');
+    }
+    return rename(source, dest);
+  });
+  assert.throws(() => installAntigravityAppPlugin({ homeDir }), error =>
+    error.message === 'simulated write failure' && error.recovery?.ok === true);
+  fail.mock.restore();
+  assert.deepEqual(fs.readFileSync(core), Buffer.from([0xff, 0, 13, 10]));
+  assert.equal(fs.readFileSync(logo, 'utf8'), 'later writer');
+  assert.equal(fs.readFileSync(plugin, 'utf8'), 'old registration');
+  assert.equal(installAntigravityAppPlugin({ homeDir }).runtimeDigest, runtimeDigest(SOURCE));
 });

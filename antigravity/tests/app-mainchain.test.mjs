@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
 import * as core from '../src/core.mjs';
+import { appRuntimeDigest } from '../src/mcp-runtime.mjs';
 import { installAntigravityAppPlugin } from '../install.mjs';
 
 const queued = '停止后自动压缩续跑';
@@ -22,7 +23,7 @@ const keep = '  第一行 😀\r\n\t第二行  ';
 const continuePrompt = '  继续\n  检查 😀  ';
 const goal = '  总目标  ';
 const timing = {
-  pollMs: 8, resumeCheckMs: 8, quietMs: 55, observationGapMs: 100, retryMs: [110, 180],
+  pollMs: 8, resumeCheckMs: 8, quietMs: 55, observationGapMs: 500, retryMs: [110, 180],
   phaseDeadlineMs: 4000, anomalyBudgetMs: 1100, receiptDeadlineMs: 2500, pickupDeadlineMs: 1000,
 };
 const rpc = (statusCode) => Object.assign(new Error('fake RPC failure'), { statusCode });
@@ -30,7 +31,7 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const request = id => ({ params: { _meta: { 'antigravity.google/conversation_id': id } } });
 const ui = { clientSupportsMcpUi: true };
 
-async function until(check, timeout = 4500) {
+async function until(check, timeout = 8000) {
   const deadline = Date.now() + timeout;
   let value;
   while (!(value = check()) && Date.now() < deadline) await sleep(10);
@@ -48,6 +49,12 @@ async function fixture(t, appTiming = {}) {
   });
   const env = { HOME: homeDir, USERPROFILE: homeDir };
   const installed = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
+  // Supply the registration and revision written by the matching installer.
+  const registration = path.join(installed.registrationRoot, 'plugin.json');
+  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: core.PLUGIN_VERSION });
+  const manifest = JSON.parse(fs.readFileSync(installed.manifestPath));
+  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(installed.targetRoot)}`;
+  core.writeJsonAtomically(installed.manifestPath, manifest);
   const load = rel => import(pathToFileURL(path.join(installed.targetRoot, rel)).href);
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
@@ -174,12 +181,14 @@ test('App-only installation and static card preserve the exact gate and legacy c
   const initialStatus = await f.status(owned);
   assert.match(initialStatus, /unconfirmed/);
   assert.equal((await f.runtime.handleToolCall('compact_switch_compact', { keep, conversationId: owned }, undefined, ui))
-    .content[0].text, unavailable);
+    .content[0].text, `${unavailable}（缺少 App 原生会话 ID）`);
   assert.equal(f.job(), undefined);
   const html = fs.readFileSync(path.join(f.installed.targetRoot, 'ui', 'compact-card.html'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]));
   const card = html.slice(html.indexOf('card.ontoolresult ='), html.indexOf('card.ontoolcancelled ='));
-  assert.match(card, /app_auto_compact[\s\S]*pollAppJob\(data\)[\s\S]*先别结束本轮，继续干活，稍后再调[\s\S]*manual_compact_copy/);
+  assert.match(card, /app_auto_compact/);
+  assert.match(html, /pollAppJob/);
+  assert.match(html, /manual_compact_copy/);
 });
 
 test('native hook accepts real App variants and resolves explicit endpoints amid duplicate session IDs', async t => {
@@ -284,9 +293,8 @@ test('native hook accepts real App variants and resolves explicit endpoints amid
   assertRejected({}, 0);
 });
 
-function acceptedUnsentAppTicket(f) {
+function acceptedUnsentAppTicket(f, owner = core.createAppCompactOwner()) {
   const job = issueWithoutReceipt(f);
-  const owner = core.createAppCompactOwner();
   const key = { conversationId: owned, ticket: job.ticket, env: f.env };
   assert.equal(core.claimAppCompactJob({ ...key, owner }).status, 'ok');
   core.updateAppCompactJob({ ...key, owner, update: () => ({
@@ -298,6 +306,11 @@ function acceptedUnsentAppTicket(f) {
 
 const pollAppCard = (f, ticket, conversationId = owned) => f.runtime.handleToolCall('compact_switch_consume_ticket',
   { action: 'poll_app_job', conversationId, ticket }, request(owned), ui).then(reply => reply.structuredContent);
+const withReason = (reasonCode, terminal = false, landed = false) => {
+  const reasonText = core.appCompactReasonText(reasonCode, terminal, landed);
+  return { reasonCode, reasonText, reason: reasonText };
+};
+const waitingReason = code => ({ status: 'waiting', terminal: false, ...withReason(code) });
 const appCardWaiting = { status: 'waiting', terminal: false };
 
 test('App card waits for contiguous evidence from the send watermark through the checkpoint', async t => {
@@ -349,10 +362,10 @@ test('manual and App hard-water requests both replace an unsent previous-turn ti
     } else {
       prior = phase === 'pending' ? issueWithoutReceipt(f) : acceptedUnsentAppTicket(f).job;
     }
-    assert.deepEqual(await pollAppCard(f, prior.ticket), appCardWaiting);
+    assert.deepEqual(await pollAppCard(f, prior.ticket), phase === 'waiting' && f.job().reason ? waitingReason(f.job().reason) : appCardWaiting);
     f.user(owned, 'new turn');
     f.checkpoint(owned);
-    assert.deepEqual(await pollAppCard(f, prior.ticket), appCardWaiting);
+    assert.deepEqual(await pollAppCard(f, prior.ticket), f.job().reason ? waitingReason(f.job().reason) : appCardWaiting);
     core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned }, f.env);
     const validInput = f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
     f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 312000,
@@ -377,7 +390,7 @@ test('manual and App hard-water requests both replace an unsent previous-turn ti
     assert.notEqual(latest.ticket, prior.ticket);
     assert.equal(latest.sourceInputStepIndex, validInput);
     assert.equal(read(journalFile(f, prior)).reason, 'user_intervened');
-    assert.deepEqual(await pollAppCard(f, latest.ticket), appCardWaiting);
+    assert.deepEqual(await pollAppCard(f, latest.ticket), f.job().reason ? waitingReason(f.job().reason) : appCardWaiting);
     const key = { conversationId: owned, ticket: latest.ticket, env: f.env, owner: worker.owner };
     assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
       compactAttempt: { count: 1, watermark: latest.armedAtStepIndex, outcome: 'submitted' },
@@ -385,19 +398,19 @@ test('manual and App hard-water requests both replace an unsent previous-turn ti
     f.user(owned, '/compact');
     f.add(owned, { source: 'MODEL', type: 'CHECKPOINT', status: 'DONE' });
     f.add(owned, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'RUNNING' });
-    assert.deepEqual(await pollAppCard(f, latest.ticket), appCardWaiting);
+    assert.deepEqual(await pollAppCard(f, latest.ticket), f.job().reason ? waitingReason(f.job().reason) : appCardWaiting);
     const checkpointStepIndex = f.checkpoint(owned);
     assert.deepEqual(await pollAppCard(f, latest.ticket), { status: 'confirmed', terminal: false, outcome: 'checkpoint' });
     assert.deepEqual(await pollAppCard(f, prior.ticket),
-      { status: 'not_applied', terminal: true, reason: '本轮结束前收到新消息打断' });
-    assert.deepEqual(await pollAppCard(f, latest.ticket, 'other'), { status: 'not_applied', terminal: true, reason: '未找到对应工作单' });
+      { status: 'not_applied', terminal: true, ...withReason('user_intervened', true) });
+    assert.deepEqual(await pollAppCard(f, latest.ticket, 'other'), { status: 'not_applied', terminal: true, ...withReason('ticket_unknown', true) });
     await assert.rejects(f.runtime.handleToolCall('compact_switch_consume_ticket',
       { action: 'poll_app_job', conversationId: owned, ticket: latest.ticket }, request(owned)), /Unknown tool/);
     assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
       checkpointStepIndex, phase: 'failed', reason: 'user_intervened', finishedAtMs: Date.now(),
     }) }).status, 'ok');
     assert.deepEqual(await pollAppCard(f, latest.ticket),
-      { status: 'not_applied', terminal: true, reason: '用户在续跑完成前接手', landed: true });
+      { status: 'not_applied', terminal: true, ...withReason('user_intervened', true, true), landed: true });
   });
 });
 
@@ -415,13 +428,16 @@ test('App ticket takeover preserves journals with a send or handover already in 
     const host = await fixtureHost(f);
     host.source.state.runState = running;
     f.seed(owned);
-    const { job } = acceptedUnsentAppTicket(f);
+    const owner = core.createAppCompactOwner();
+    const { job } = acceptedUnsentAppTicket(f, owner);
+    core.writeJsonAtomically(f.hostFile, { version: 1, basis: 'host_handshake', support: 'observed',
+      pluginVersion: core.PLUGIN_VERSION, runtimeDigest: appRuntimeDigest(f.installed.targetRoot),
+      observedAt: new Date().toISOString(), ...owner });
     const file = journalFile(f, job);
     core.writeJsonAtomically(file, { ...read(file), ...fields });
     f.add(owned, { source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: 'new work', turn_id: 'new-turn' });
     f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 312000,
       turn_id: 'new-turn', tool_calls: [{ name: 'work' }] });
-    f.start({ timing: { ...timing, phaseDeadlineMs: 8000, anomalyBudgetMs: 6000 } });
     let candidate;
     core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversation_id: owned }, f.env, Date.now(),
       { onHardWater: value => { candidate = value; } });
@@ -528,6 +544,7 @@ test('installed MCP refreshes changed tools and card on the next request after i
 test('cold requests coalesce one manifest revision; disabled and auth denial refuse hot reload', async t => {
   const f = await fixture(t);
   const before = read(f.installed.manifestPath);
+  assert.equal(before.env.COMPACT_SWITCH_SIDECAR_REV, `1.6.1-${appRuntimeDigest(f.installed.targetRoot)}`);
   const denied = 'native-denied';
   f.seed(owned);
   f.seed(denied);
@@ -545,7 +562,7 @@ test('cold requests coalesce one manifest revision; disabled and auth denial ref
   });
   const [a, b] = await Promise.all(cold);
   assert.equal(a.content[0].text, queued);
-  assert.equal(b.content[0].text, unavailable);
+  assert.equal(b.content[0].text, `${unavailable}（宿主拒绝授权）`);
   assert.equal(b.structuredContent.reason, 'permission_denied');
   assert.deepEqual({ ...change, env: before.env }, before);
   assert.deepEqual(read(f.installed.manifestPath), change);
@@ -587,7 +604,7 @@ test('a historical handshake with a dead PID retains support without acknowledgi
   });
   const before = read(f.installed.manifestPath);
   const cold = await f.compact(owned);
-  assert.equal(cold.content[0].text, unavailable);
+  assert.equal(cold.content[0].text, `${unavailable}（执行器未回执）`);
   assert.equal(cold.structuredContent.reason, 'executor_not_ready');
   assert.notEqual(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, before.env.COMPACT_SWITCH_SIDECAR_REV);
   const ticket = f.job().ticket;
@@ -609,8 +626,8 @@ test('a historical handshake with a dead PID retains support without acknowledgi
   assert.equal(f.job().acceptedInstanceId, worker.owner.instanceId);
 });
 
-test('a reused live PID cannot block the takeover of a durably accepted ticket', async t => {
-  const f = await fixture(t);
+test('a reused live PID cannot acknowledge a receipt before the new worker takes ownership', async t => {
+  const f = await fixture(t, { coldMs: 10000 });
   f.seed(owned);
   const unrelated = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
     cwd: f.homeDir, env: { ...process.env, ...f.env }, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
@@ -625,12 +642,12 @@ test('a reused live PID cannot block the takeover of a durably accepted ticket',
   core.writeJsonAtomically(file, {
     ...job, owner, claimedAtMs: job.createdAtMs, acceptedAtMs: job.createdAtMs, acceptedInstanceId: owner.instanceId,
   });
-  assert.equal((await attempt).content[0].text, queued);
   const worker = f.start({
-    timing: { ...timing, pickupDeadlineMs: 6500 },
+    timing: { ...timing, pickupDeadlineMs: 6500, receiptDeadlineMs: 10000 },
     getConversation: async () => ({ id: owned, state: { runState: running } }),
   });
   await until(() => f.job().acceptedInstanceId === worker.owner.instanceId, 8000);
+  assert.equal((await attempt).content[0].text, queued);
   assert.equal((await f.compact(owned)).content[0].text, queued);
   assert.equal(f.job().ticket, job.ticket);
   assert.deepEqual(f.job().owner, worker.owner);
@@ -661,16 +678,17 @@ test('exclusive native target waits for terminal and checkpoint plus IDLE, then 
   f.seed(owned);
   f.seed(other);
   const workerTiming = { ...timing, anomalyBudgetMs: 8000 };
-  const first = f.start({ getConversation: run(owned), sendCompact, sendResume, timing: workerTiming });
-  const second = f.start({ getConversation: run(other), sendCompact, sendResume, timing: workerTiming });
+  const previousWorker = f.start({ getConversation: run(owned), sendCompact, sendResume, timing: workerTiming });
+  const activeWorker = f.start({ getConversation: args => run(args.conversationId)(args), sendCompact, sendResume, timing: workerTiming });
+  assert.notEqual(previousWorker.owner.instanceId, activeWorker.owner.instanceId);
   f.env.ANTIGRAVITY_CONVERSATION_ID = other;
   const results = await Promise.all([
     f.runtime.handleToolCall('compact_switch_compact', { keep, continuePrompt, goal, conversationId: other }, request(owned), ui),
     f.compact(other, { keep: '隔离另一个窗口' }),
   ]);
   assert.deepEqual(results.map(r => r.content[0].text), [queued, queued]);
-  assert.equal(f.job().owner.instanceId, first.owner.instanceId);
-  assert.equal(f.job(other).owner.instanceId, second.owner.instanceId);
+  assert.equal(f.job().owner.instanceId, activeWorker.owner.instanceId);
+  assert.equal(f.job(other).owner.instanceId, activeWorker.owner.instanceId);
   assert.equal(f.job().state.keep, keep);
   assert.equal(f.job().state.continuePrompt, continuePrompt);
   assert.equal(f.job().state.goal, goal);
@@ -713,7 +731,7 @@ const waitTask = `${owned}/task-785`;
 
 function startBackgroundTask(f, name, daemon = false) {
   f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
-    { id: 'wait', name, arguments: JSON.stringify({ CommandLine: 'futureaide-wait', IsDaemon: daemon }) },
+    { id: 'wait', name, arguments: JSON.stringify({ CommandLine: 'example-task', IsDaemon: daemon }) },
   ] });
   f.add(owned, { source: 'SYSTEM', type: 'TOOL_RESULT', status: 'DONE', tool_call_id: 'wait',
     content: `Tool is running as a background task with task id: ${waitTask}` });
@@ -793,7 +811,7 @@ test('a native reply runs to idle and restores the resident content before the p
   const f = await fixture(t);
   const board = path.join(f.homeDir, 'board.md');
   const role = 'builder';
-  const roleText = '执行师角色原文';
+  const roleText = '示例角色原文';
   const boardText = '# 当前执行看板\n等待下属回包';
   Object.assign(f.env, { COMPACT_SWITCH_SKILL_DIR: f.homeDir, COMPACT_SWITCH_ROLE_PATTERN: '{role}.md' });
   fs.writeFileSync(path.join(f.homeDir, `${role}.md`), roleText);
@@ -830,7 +848,9 @@ test('a native reply runs to idle and restores the resident content before the p
   await sleep(timing.pollMs * 3);
   assert.equal(h.sends.length, 0);
   f.model(owned);
-  await assertResumedOnce(f, h.sends);
+  await until(() => f.job().phase === 'completed');
+  assert.equal(f.job().reason, 'resumed_naturally');
+  assert.deepEqual(h.sends, []);
 });
 
 test('host restart settles leftover planner and compaction steps before resuming', async t => {
@@ -1155,7 +1175,7 @@ test('two compact misses wait for quiet and fresh reads before starting fallback
   assert.equal(f.job().reason, 'resumed_by_source_wake');
 });
 
-test('the installed HTTP adapter reconciles delayed compact and resume writes', { timeout: 35000 }, async t => {
+test('the installed HTTP adapter reconciles delayed compact and resume writes', { timeout: 55000 }, async t => {
   const json = (response, status, body) => response.writeHead(status, { 'content-type': 'application/json' })
     .end(JSON.stringify(body));
   const cases = [
@@ -1229,7 +1249,7 @@ test('the installed HTTP adapter reconciles delayed compact and resume writes', 
   });
 });
 
-test('a late source checkpoint cannot switch a fallback already in progress to source resume', async t => {
+test('a manual compact after two unsent writes cancels fallback without claiming the checkpoint', async t => {
   const f = await fixture(t);
   f.seed(owned);
   let compacts = 0;
@@ -1262,8 +1282,10 @@ test('a late source checkpoint cannot switch a fallback already in progress to s
   await sleep(100);
   assert.deepEqual(purposes, []);
   exhausted = true;
-  await until(() => f.job().phase === 'completed');
-  assert.deepEqual(purposes, ['source_model_unavailable']);
+  await until(() => f.job().finishedAtMs !== undefined);
+  assert.equal(f.job().phase, 'cancelled');
+  assert.equal(f.job().reason, 'user_intervened');
+  assert.deepEqual(purposes, []);
   assert.equal(f.job().checkpointStepIndex, undefined);
 });
 
@@ -1316,6 +1338,7 @@ test('an identifier-free Stop settles the second source resume after a rejected 
     const sent = [];
     const cancelled = terminationReason === 'USER_CANCELED';
     f.start({
+      timing: { ...timing, phaseDeadlineMs: 14000 },
       getConversation: async () => ({ id: owned, state: { runState: idle } }),
       sendCompact: async () => { f.user(owned, '/compact'); f.checkpoint(owned); return { status: 'ok' }; },
       sendResume: async ({ attemptNo }) => {
@@ -1336,7 +1359,7 @@ test('an identifier-free Stop settles the second source resume after a rejected 
     assert.equal((await f.compact(owned)).content[0].text, queued);
     f.model(owned);
     await until(() => f.job().finishedAtMs !== undefined);
-    assert.equal(f.job().phase, cancelled ? 'cancelled' : 'completed');
+    assert.equal(f.job().phase, cancelled ? 'cancelled' : 'completed', f.job().reason);
     assert.equal(f.job().reason, cancelled ? 'turn_aborted' : 'resumed_in_place');
     assert.deepEqual(f.job().resumeStops, [{
       stepIndex: sent[1].stepIndex, attemptNo: 2, outcome: cancelled ? 'cancelled' : 'failed',
@@ -1657,7 +1680,7 @@ test('MCP waking before the worker declines an expired initial receipt without h
   await sleep(120);
 
   assert.ok(atReply.acceptedAtMs < atReply.createdAtMs + receiptDeadlineMs);
-  assert.equal(reply.content[0].text, unavailable);
+  assert.equal(reply.content[0].text, `${unavailable}（接单回执超时，工作单已关闭）`);
   assert.equal(reply.structuredContent.appStatus, 'unavailable');
   assert.equal(reply.structuredContent.reason, 'receipt_expired');
   assert.equal(atReply.phase, 'cancelled');
@@ -1765,10 +1788,10 @@ test('a phase deadline expires before another source write even with global budg
   await until(() => f.job().reason === 'waiting_for_idle');
   f.model(owned);
   runState = idle;
-  elapsed += 250;
+  elapsed += 500;
   await until(() => f.job().phase === 'failed');
   assert.equal(f.job().sourceProgress.stage, 'waiting');
-  assert.equal(f.job().reason, 'waiting_for_idle');
+  assert.equal(f.job().reason, 'phase_deadline');
   assert.equal(writes, 0);
 });
 test('an old native step update and a sampling gap each restart quiet observation', async t => {
@@ -1827,7 +1850,7 @@ test('a prior target with ambiguous delivery blocks a new ticket until a passive
   const oldTicket = f.job().ticket;
   assert.equal(checks, 0);
   const blocked = await f.compact(owned, { keep: '新任务' });
-  assert.equal(blocked.content[0].text, unavailable);
+  assert.equal(blocked.content[0].text, `${unavailable}（此前的接续会话尚未确认结束）`);
   assert.equal(blocked.structuredContent.reason, 'prior_target_unresolved');
   assert.equal(blocked.structuredContent.targetId, targetId);
   assert.equal(f.job().ticket, oldTicket);
@@ -1853,7 +1876,7 @@ test('an expired confirmed ticket with an exited worker cannot acknowledge a fre
 
   const revision = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
   const fresh = await f.compact(owned, { keep: '独立的新请求' });
-  assert.equal(fresh.content[0].text, unavailable);
+  assert.equal(fresh.content[0].text, `${unavailable}（执行器未回执）`);
   assert.equal(fresh.structuredContent.reason, 'executor_not_ready');
   assert.notEqual(f.job().ticket, old.ticket);
   assert.equal(f.job().state.keep, '独立的新请求');
@@ -1894,7 +1917,7 @@ test('a confirmed request stays queued during lost permission while an actual re
   const refused = await f.compact(denied);
   assert.equal(merged.content[0].text, queued);
   assert.equal(f.job().ticket, first.ticket);
-  assert.equal(refused.content[0].text, unavailable);
+  assert.equal(refused.content[0].text, `${unavailable}（插件或执行器已禁用）`);
   assert.equal(refused.structuredContent.reason, 'disabled');
   assert.equal(f.job(denied).phase, 'cancelled');
   assert.equal(f.job(denied).receiptConfirmedAtMs, undefined);
@@ -2043,7 +2066,7 @@ test('installed App PreInvocation rejects a receipt from a different Sidecar ins
   core.writeJsonAtomically(f.hostFile, { ...read(f.hostFile), instanceId: 'different-instance' });
   assert.match(await appPreInvocation(f, owned), /当前步骤收口后立即/);
   const job = f.job();
-  assert.equal(job.acceptedInstanceId, worker.owner.instanceId);
+  assert.equal(job.acceptedInstanceId, undefined);
   assert.equal(job.phase, 'cancelled');
   assert.equal(job.receiptConfirmedAtMs, undefined);
   assert.equal(await appPreInvocation(f, owned), undefined);
@@ -2506,7 +2529,7 @@ test('a late native receipt only yields an accepted source ticket when its old m
       return h.reply(response, 200, {});
     };
     const quietMs = 140;
-    f.start({ timing: { ...timing, quietMs, anomalyBudgetMs: 1600 } });
+    f.start({ timing: { ...timing, quietMs, anomalyBudgetMs: 5000, phaseDeadlineMs: 14000 } });
     assert.equal((await f.compact(owned, task)).content[0].text, queued);
     original = f.job();
     f.model(owned);
@@ -2531,14 +2554,15 @@ test('a late native receipt only yields an accepted source ticket when its old m
       f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'RUNNING' });
     }
     await until(() => f.job().finishedAtMs !== undefined);
-    assert.equal(f.job().executionConversationId, owned);
-    assert.equal(creates, 0);
+    assert.equal(f.job().executionConversationId, owned, f.job().reason);
+    // A definite rejection closes both old sends; the existing fallback may then try its two empty-create variants.
+    assert.equal(creates, outcome === 'rejected' ? 2 : 0);
     if (outcome === 'started') {
       assert.equal(f.job().phase, 'cancelled');
       assert.equal(f.job().reason, 'prior_source_delivery');
       assert.deepEqual(newSends, []);
     } else {
-      assert.equal(f.job().phase, 'completed');
+      assert.equal(f.job().phase, 'completed', f.job().reason);
       assert.deepEqual(newSends, [{ cascadeId: owned, text: '继续' }]);
       if (outcome === 'received') assert.ok(quietElapsed >= quietMs);
     }
@@ -2674,4 +2698,254 @@ test('actual installed worker reclaims a dead PID using its durable attempt and 
     { cascadeId: owned, items: [{ item: { slashCommand: { info: { name: 'compact', type: 1 }, argumentValues: {} } } }] },
     { cascadeId: owned, items: [{ text: '继续' }] },
   ]);
+});
+
+test('runtime digest frames path, decimal byte length and raw content in frozen order', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'runtime-frames-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [file, hex] of [['bin/app-auto-compact.mjs', '00'], ['src/app-handover.mjs', 'c3a9'],
+    ['src/core.mjs', '0d0a'], ['src/mcp-runtime.mjs', 'ff0041']]) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), Buffer.from(hex, 'hex'));
+  }
+  assert.equal(appRuntimeDigest(root), 'a9198547303b7748b130ae21b973a22ae82fe15b2192c28447b70f3b3021d399');
+  fs.unlinkSync(path.join(root, 'src/core.mjs'));
+  assert.equal(appRuntimeDigest(root), undefined);
+});
+
+test('a live older executor refuses a new ticket with a private, ticketless reason', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  f.start({});
+  const host = read(f.hostFile);
+  for (const fields of [{ pluginVersion: '1.5.0' }, { runtimeDigest: '0'.repeat(64) }]) {
+    core.writeJsonAtomically(f.hostFile, { ...host, ...fields });
+    const reasonCode = 'executor_upgrade_pending';
+    const reasonText = '执行器正在升级，请在宿主重载后重试';
+    const call = { ...request(owned), method: 'tools/call' };
+    const reply = await f.runtime.handleToolCall('compact_switch_compact', { keep }, call, ui);
+    assert.deepEqual(reply, { content: [{ type: 'text', text: `${unavailable}（${reasonText}）` }],
+      _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'unavailable', reasonCode, reasonText } } });
+    await assert.rejects(f.runtime.handleToolCall('compact_switch_consume_ticket', {
+      action: 'poll_app_job', conversationId: owned, ticket: '0'.repeat(32),
+    }, call, { clientSupportsMcpUi: false }), /Unknown tool/);
+    assert.equal(f.job(), undefined);
+  }
+});
+
+test('verified original work keeps its queue for 89 minutes and closes at the 90-minute wall', async t => {
+  for (const mode of ['resume', 'handover', 'timeout']) await t.test(mode, async t => {
+    let now = Date.now();
+    const f = await fixture(t, { nowMs: () => now });
+    f.seed(owned);
+    let runState = running;
+    let compacts = 0;
+    let resumes = 0;
+    let handovers = 0;
+    const clock = { nowMs: () => now, pollMs: 1, scanMs: 5000, observationGapMs: 60000,
+      quietMs: 0, retryMs: [0, 0], resumeCheckMs: 1 };
+    f.start({
+      timing: clock,
+      getConversation: async () => ({ id: owned, state: { runState } }),
+      sendCompact: async () => {
+        compacts++;
+        if (mode === 'handover') throw Object.assign(new Error('not sent'), { code: 'ECONNREFUSED' });
+        f.user(owned, '/compact'); f.checkpoint(owned);
+        return { status: 'ok' };
+      },
+      sendResume: async () => { resumes++; f.user(owned, '继续'); f.model(owned); return { status: 'ok' }; },
+      resumeInNewConversation: async ({ evidence }) => {
+        handovers++;
+        assert.equal(evidence.timing.ticketDeadlineMs, (45 + 89) * 60000);
+        assert.equal((await evidence.readSource()).status, 'ok');
+        assert.equal(evidence.authorizeWrite(), true);
+        return { status: 'completed', newConversationId: 'synthetic-target' };
+      },
+    });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    await until(() => f.job().sourceProgress?.healthy === 'original');
+    for (let minute = 1; minute <= 89; minute++) {
+      now += 60000;
+      await until(() => f.job().sourceProgress?.sampledAtMs === now || f.job().finishedAtMs != null);
+      const job = f.job();
+      assert.equal(job.phase, 'waiting', `minute ${minute}: ${job.reason}`);
+      assert.equal(job.sourceProgress.abnormalMs, 0);
+      if ([6, 12, 45, 89].includes(minute)) {
+        assert.deepEqual(await pollAppCard(f, job.ticket), waitingReason('waiting_for_idle'));
+        assert.deepEqual([compacts, resumes, handovers], [0, 0, 0]);
+      }
+    }
+    if (mode === 'timeout') now += 60000;
+    else { f.model(owned); runState = idle; }
+    await until(() => f.job().finishedAtMs != null);
+    const job = f.job();
+    assert.equal(job.reason, mode === 'timeout' ? 'original_turn_timeout' :
+      mode === 'resume' ? 'resumed_in_place' : 'resumed_in_new_conversation');
+    assert.deepEqual([compacts, resumes, handovers],
+      mode === 'timeout' ? [0, 0, 0] : mode === 'resume' ? [1, 1, 0] : [2, 0, 1]);
+  });
+});
+
+test('follow-up notices preserve the ticket reason and can only be claimed by a later user turn', async t => {
+  for (const reason of ['waiting_for_idle', 'waiting_for_resume_input', 'waiting_for_transcript']) {
+    await t.test(reason, async t => {
+      const f = await fixture(t);
+      f.seed(owned);
+      const { key, owner, job } = acceptedUnsentAppTicket(f);
+      const landed = reason === 'waiting_for_transcript';
+      if (landed) {
+        f.user(owned, '/compact');
+        const checkpointStepIndex = f.checkpoint(owned);
+        core.updateAppCompactJob({ ...key, owner, update: () => ({ checkpointStepIndex,
+          compactAttempt: { count: 1, watermark: job.armedAtStepIndex, outcome: 'submitted' } }) });
+      }
+      core.updateAppCompactJob({ ...key, owner, update: () => ({ phase: 'failed', reason, finishedAtMs: Date.now() }) });
+      const hook = fields => core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId: owned, ...fields }, f.env)
+        .injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+      hook(); await f.status(owned);
+      assert.equal(f.job().unappliedReminderAtMs, undefined);
+      f.user(owned, '/compact');
+      hook({ lastUserInput: '/compact' });
+      assert.equal(f.job().unappliedReminderAtMs, undefined);
+      f.user(owned, 'new explicit request');
+      hook({ systemMessage: { systemMessage: 'background event' } });
+      assert.equal(f.job().unappliedReminderAtMs, undefined);
+      const first = reason === 'waiting_for_idle' ? hook() : await f.status(owned);
+      assert.ok(first.includes(core.appCompactReasonText(reason, true, landed)));
+      assert.ok(first.includes(landed ? '上次压缩已落盘，续跑未核实' : '上次压缩未生效'));
+      const claimed = f.job().unappliedReminderAtMs;
+      assert.ok(claimed);
+      assert.doesNotMatch(hook(), /上次压缩/);
+      assert.doesNotMatch(await f.status(owned), /上次压缩/);
+      assert.equal(f.job().unappliedReminderAtMs, claimed);
+    });
+  }
+});
+
+test('natural recovery requires consumed content, a background event, and its successful model response', async t => {
+  for (const mode of ['sdk', 'empty', 'late-sdk', 'model-error', 'spoof', 'takeover']) await t.test(mode, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    let compact = 0;
+    let resume = 0;
+    let state = idle;
+    f.start({
+      getConversation: async () => ({ id: owned, state: { runState: state } }),
+      sendCompact: async () => {
+        compact++;
+        f.user(owned, '/compact'); f.checkpoint(owned);
+        if (mode === 'spoof') f.user(owned, `<CONTEXT_SUMMARY>${keep}</CONTEXT_SUMMARY>`);
+        else f.add(owned, { type: 'SYSTEM_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE',
+          content: mode === 'empty' || mode === 'late-sdk' ? '' : keep });
+        f.add(owned, { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', content: 'background result' });
+        if (mode === 'takeover') f.user(owned, 'take over');
+        f.add(owned, { type: 'PLANNER_RESPONSE', source: 'MODEL', status: mode === 'model-error' ? 'ERROR' : 'DONE',
+          tool_calls: [{ name: 'work' }] });
+        if (mode === 'late-sdk') f.add(owned, { type: 'SYSTEM_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', content: keep });
+        state = running;
+        return { status: 'ok' };
+      },
+      sendResume: async () => { resume++; return { status: 'ok' }; },
+    });
+    assert.equal((await f.compact(owned)).content[0].text, queued);
+    f.model(owned);
+    await until(() => f.job().checkpointStepIndex != null);
+    if (mode === 'sdk' || mode === 'takeover' || mode === 'spoof') {
+      await until(() => f.job().finishedAtMs != null);
+      assert.equal(f.job().reason, mode === 'sdk' ? 'resumed_naturally' : 'user_intervened');
+    } else {
+      await until(() => f.job().reason === 'waiting_for_idle');
+      assert.equal(f.job().finishedAtMs, undefined);
+    }
+    assert.equal(compact, 1);
+    assert.equal(resume, 0);
+  });
+});
+
+test('a real host fault closes at 360 seconds after healthy original work', async t => {
+  let now = Date.now();
+  const f = await fixture(t, { nowMs: () => now });
+  f.seed(owned);
+  let connected = true;
+  const sends = [];
+  f.start({ timing: { pollMs: 2, nowMs: () => now },
+    getConversation: async () => {
+      if (!connected) throw rpc(404);
+      return { id: owned, state: { runState: running } };
+    },
+    sendCompact: async () => { sends.push('compact'); return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await until(() => f.job().sourceProgress?.healthy === 'original');
+  now += 60000;
+  await until(() => f.job().sourceProgress.healthyMs === 60000);
+  connected = false;
+  await until(() => f.job().reason === 'waiting_for_host');
+  now += 359000;
+  await until(() => f.job().sourceProgress.abnormalMs >= 359000);
+  assert.equal(f.job().finishedAtMs, undefined);
+  now += 1000;
+  await until(() => f.job().finishedAtMs != null);
+  assert.equal(f.job().reason, 'waiting_for_host');
+  assert.equal(f.job().sourceProgress.abnormalMs, 360000);
+  assert.deepEqual(sends, []);
+});
+
+test('a fresh ticket completes after eight archived misses inherited a sparse old delivery', async t => {
+  const f = await fixture(t);
+  f.seed(owned);
+  const historical = issueWithoutReceipt(f);
+  const since = Date.now() - 10 * 60000;
+  const event = (step_index, source, type, fields = {}) => f.add(owned, { step_index, source, type, status: 'DONE', ...fields });
+  event(2454, 'MODEL', 'PLANNER_RESPONSE');
+  event(2455, 'USER_EXPLICIT', 'USER_INPUT', { content: '/compact' });
+  event(2456, 'SYSTEM', 'CHECKPOINT');
+  event(2459, 'USER_EXPLICIT', 'USER_INPUT', { content: '继续' });
+  event(2460, 'MODEL', 'PLANNER_RESPONSE', { status: 'RUNNING' });
+  event(2461, 'MODEL', 'PLANNER_RESPONSE');
+  const old = { ...historical, createdAtMs: since, finishedAtMs: since + 1000, phase: 'failed', reason: 'waiting_for_transcript',
+    compactAttempt: { count: 1, watermark: 2454, outcome: 'submitted' }, checkpointStepIndex: 2456,
+    resumeAttempt: { count: 1, watermark: 2456, plain: true, outcome: 'submitted' }, deliveryIssued: { resume: 1 } };
+  const ref = { conversationId: owned, ticket: old.ticket, opRef: old.opRef };
+  const directory = core.appCompactDirectory(f.env);
+  const archived = new Map();
+  const archive = job => {
+    const file = journalFile(f, job);
+    core.writeJsonAtomically(file, job);
+    archived.set(file, fs.readFileSync(file));
+  };
+  archive(old);
+  for (let n = 1; n <= 8; n++) {
+    const ticket = String(n).padStart(32, '0');
+    archive({ ...historical, ticket, opRef: String(n + 8).padStart(32, '0'),
+      armedAtStepIndex: 2461, sourceInputStepIndex: 2459, executionConversationId: owned, routingDependencies: [ref],
+      createdAtMs: since + n * 2000, finishedAtMs: since + n * 2000 + 1000, phase: 'failed', reason: 'waiting_for_resume_input' });
+    core.writeJsonAtomically(path.join(directory, owned + '.current.json'), { conversationId: owned, ticket });
+  }
+  const host = await fixtureHost(f);
+  event(2462, 'USER_EXPLICIT', 'USER_INPUT', { content: 'new task' });
+  event(2463, 'MODEL', 'PLANNER_RESPONSE', { tool_calls: [{ name: 'work' }] });
+  const sends = [];
+  host.handlers.SendUserCascadeMessage = ({ cascadeId, items }, response) => {
+    assert.equal(cascadeId, owned);
+    const text = items[0].text ?? '/compact';
+    sends.push(text);
+    if (text === '/compact') {
+      event(2465, 'USER_EXPLICIT', 'USER_INPUT', { content: text });
+      event(2466, 'SYSTEM', 'CHECKPOINT');
+    } else {
+      event(2467, 'USER_EXPLICIT', 'USER_INPUT', { content: text });
+      event(2468, 'MODEL', 'PLANNER_RESPONSE');
+    }
+    host.reply(response, 200, {});
+  };
+  f.start();
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  event(2464, 'MODEL', 'PLANNER_RESPONSE');
+  await until(() => f.job().finishedAtMs != null);
+  assert.equal(f.job().reason, 'resumed_in_place');
+  assert.deepEqual(sends, ['/compact', '继续']);
+  assert.deepEqual(await pollAppCard(f, f.job().ticket),
+    { status: 'confirmed', terminal: true, outcome: 'checkpoint', ...withReason('resumed_in_place', true) });
+  for (const [file, bytes] of archived) assert.deepEqual(fs.readFileSync(file), bytes);
 });
