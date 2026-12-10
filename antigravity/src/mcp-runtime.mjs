@@ -447,8 +447,9 @@ export function createMcpRuntime(core, {
       if (replaced) active = core.readAppCompactJob({ conversationId, env });
       if ((!active || active.finishedAtMs !== undefined) &&
           (core.reusableCompactTicket(state, transcript, env) || core.hasDispatchedCompact(state, transcript, env))) return {};
+      const checkedAtMs = appNow();
       if (active && active.finishedAtMs === undefined &&
-          !core.appCompactLifecycleReason(active, appNow(), {})) {
+          (!core.appCompactLifecycleReason(active, checkedAtMs, {}) || core.appHealthySampleIsFresh(active, checkedAtMs))) {
         if (automatic && (active.automaticTurn && active.automaticTurn !== automatic.turn ||
           state.pendingCompact?.appInputStepIndex !== transcript.lastExplicitInput?.stepIndex)) return {};
         if (typeof args.keep === 'string') {
