@@ -369,7 +369,7 @@ function checkPhysical(home, file, allowHardlink = false) {
     current = path.join(current, part);
     const info = fs.lstatSync(current, { throwIfNoEntry: false });
     if (!info) break;
-    if (current === file ? !info.isFile() || (!allowHardlink && info.nlink > 1) : !info.isDirectory()) {
+    if (samePath(current, file) ? !info.isFile() || (!allowHardlink && info.nlink > 1) : !info.isDirectory()) {
       throw Object.assign(new Error('Linked or non-regular installation path: ' + current), { code: 'ELINK' });
     }
   }
@@ -415,7 +415,7 @@ class InstallPlan {
       entries.push({ file, before: hashBytes(before), after: hashBytes(after), mode, hardlink });
     }
     // Verify the saved set together, including the manifest, before the first publish.
-    const manifest = { home: this.home, entries, skillLink: this.skillLink };
+    const manifest = { home: this.home, entries, skillLink: this.skillLink, externalCodexHome: this.externalCodexHome ?? null };
     const file = path.join(this.backupPath, 'install.json');
     fs.writeFileSync(file, jsonBytes(manifest), { flag: 'wx', mode: 0o600 });
     if (!isDeepStrictEqual(readJsonFile(file), JSON.parse(JSON.stringify(manifest)))) throw new Error('Invalid install journal');
@@ -454,10 +454,21 @@ export function restoreInstall(dir, homeDir = os.homedir(), env = process.env, a
   checkPhysical(home, path.join(dir, 'install.json'));
   const manifest = readJsonFile(path.join(dir, 'install.json'));
   if (!manifest || !samePath(home, manifest.home) || !Array.isArray(manifest.entries)) throw new Error('Invalid install journal');
-  const outside = extraCodexConfigs(home, env).map(pathKey);
+  // Older journals relied on the caller's environment. New journals bind the only external
+  // target to the exact config.toml beneath the Codex home selected at installation time.
+  const outside = new Set();
+  if (!Object.hasOwn(manifest, 'externalCodexHome')) {
+    for (const file of extraCodexConfigs(home, env)) outside.add(pathKey(file));
+  } else if (manifest.externalCodexHome !== null) {
+    const root = manifest.externalCodexHome;
+    if (typeof root !== 'string' || !path.isAbsolute(root) || !samePath(root, path.resolve(root))) {
+      throw new Error('Invalid external Codex home in install journal');
+    }
+    outside.add(pathKey(path.join(root, 'config.toml')));
+  }
   for (const { file } of manifest.entries) {
     const relative = path.relative(home, file);
-    if ((!relative || relative.startsWith('..') || path.isAbsolute(relative)) && !outside.includes(pathKey(file))) {
+    if ((!relative || relative.startsWith('..') || path.isAbsolute(relative)) && !outside.has(pathKey(file))) {
       throw new Error('Restore target outside installation: ' + file);
     }
   }
@@ -485,14 +496,14 @@ export function restoreInstall(dir, homeDir = os.homedir(), env = process.env, a
   }
   if (manifest.skillLink && (!applied || applied.has(manifest.skillLink.file))) {
     const { file, target } = manifest.skillLink;
-    if (file !== path.join(home, '.claude', 'skills', 'compact-switch')) throw new Error('Invalid Claude skill link');
+    if (!samePath(file, path.join(home, '.claude', 'skills', 'compact-switch'))) throw new Error('Invalid Claude skill link');
     try {
       checkPhysical(home, path.join(path.dirname(file), 'placeholder'));
       if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
         fs.symlinkSync(target, file, process.platform === 'win32' ? 'junction' : 'dir');
         restored.push(file);
       }
-      if (fs.readlinkSync(file) !== target) throw new Error('Skill link changed');
+      if (!samePath(fs.readlinkSync(file), target)) throw new Error('Skill link changed');
     } catch (err) { pending.push({ file, reason: err.message }); }
   }
   return { ok: !pending.length, backupPath: dir, restored, pending };
@@ -561,21 +572,20 @@ function backupFile(home, backupPath, file, previous) {
 }
 
 // One backup folder per install step, made on first use, with restore.json listing what it holds.
-function backupRecorder(home, prefix, prepare) {
+function backupRecorder(home, prefix, preparedDir) {
   let dir = null;
   const files = [];
   const notes = {};
   const open = () => {
     if (dir) return;
-    prepare?.();
-    dir = installBackupDir(home, prefix);
+    dir = preparedDir ? preparedDir() : installBackupDir(home, prefix);
   };
   const list = () => writeJsonAtomically(path.join(dir, 'restore.json'), { files, ...notes });
   return {
     get path() { return dir; },
     save(file, previous) {
       open();
-      backupFile(home, dir, file, previous);
+      if (!preparedDir) backupFile(home, dir, file, previous);
       files.push(backupName(home, file).listed);
       list();
     },
@@ -836,8 +846,7 @@ function planClaudeInstall(plan, { claudeExe, allowDowngrade = false }) {
   const marketplacePath = path.join(marketRoot, '.claude-plugin', 'marketplace.json');
   const skillDir = path.join(claude, 'skills', 'compact-switch');
   const skillPath = path.join(skillDir, 'SKILL.md');
-  const backups = path.join(home, '.agents', 'compact-switch-install-backups');
-  const backup = backupRecorder(home, 'claude-', () => checkParents(path.join(backups, 'placeholder')));
+  const backup = backupRecorder(home, 'claude-', () => plan.backupPath);
   const rolledBack = [];
 
   function checkParents(file) {
@@ -1014,7 +1023,7 @@ function planClaudeInstall(plan, { claudeExe, allowDowngrade = false }) {
         plan.applied.add(file);
       }
       if (skillLink !== undefined) {
-        if (fs.readlinkSync(skillDir) !== skillLink) throw new Error('Claude skill link changed during installation');
+        if (!samePath(fs.readlinkSync(skillDir), skillLink)) throw new Error('Claude skill link changed during installation');
         backup.note('skillLink', { path: path.relative(home, skillDir), target: skillLink });
         fs.unlinkSync(skillDir);
         plan.applied.add(skillDir);
@@ -1042,7 +1051,7 @@ export function installClaudeCompactSwitch({
   const plan = new InstallPlan(path.resolve(homeDir));
   const apply = planClaudeInstall(plan, options);
   const result = executePlan(plan, () => ({ claude: apply() }));
-  return { ...result.claude, installBackupPath: result.backupPath };
+  return { ...result.claude, backupPath: result.backupPath, installBackupPath: result.backupPath };
 }
 
 // Codex homes beside ~/.codex that may run compact-switch: $CODEX_HOME and FutureAide's ~/.agents/codex-homes/*.
@@ -1081,6 +1090,11 @@ function planHostInstall(plan, { localAppData, nodeExec = process.execPath, env 
   const codexConfigPath = codexMounted ? path.join(codexDir, 'config.toml') : null;
   const codexSkillPath = codexMounted ? fromRel(codexDir, SKILL_FILE) : null;
   const extra = extraCodexConfigs(home, env).filter(file => fs.existsSync(file));
+  if (env.CODEX_HOME?.trim()) {
+    const root = path.resolve(env.CODEX_HOME.trim());
+    const relative = path.relative(home, root);
+    if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) plan.externalCodexHome = root;
+  }
   const configs = [...(codexMounted ? [codexConfigPath] : []), ...extra];
   for (const file of configs) {
     plan.add(file, bytes => {
@@ -1157,6 +1171,8 @@ export function listProcessCommandLines() {
 function planRetirement(plan, env, listProcesses) {
   const home = plan.home;
   const legacyRoot = compactSwitchRoots(home).antigravityRoot;
+  // On a retirement-only retry, no host write needs a backup before checking the gates.
+  const retirement = plan.entries.size || plan.skillLink ? plan : new InstallPlan(home);
   const result = { retired: [], pending: [], references: [], processes: [], deferred: [], backupPath: null, skipped: [] };
   const files = [];
   const skip = (rel, reason) => {
@@ -1166,15 +1182,14 @@ function planRetirement(plan, env, listProcesses) {
   for (const rel of LEGACY_APP_FILES) {
     const file = fromRel(legacyRoot, rel);
     try {
-      if (plan.add(file, undefined)) files.push({ file, rel });
+      if (retirement.add(file, undefined)) files.push({ file, rel });
     } catch (err) {
       if (!locked(err) && err.code !== 'ELINK') throw err;
       skip(rel, err.code);
     }
   }
 
-  return () => {
-    if (!files.length) return result;
+  function blocked() {
     const code = legacyCodePattern(home);
     const shims = ['compact-switch.cmd', 'compact-switch.ps1'].map(name => path.join(home, '.local', 'bin', name));
     const hooks = path.join(legacyRoot, 'hooks.json');
@@ -1223,7 +1238,7 @@ function planRetirement(plan, env, listProcesses) {
     ].filter(referencesLegacy);
     if (result.references.length) {
       result.deferred.push('references');
-      return result;
+      return true;
     }
     const running = listProcesses();
     if (!Array.isArray(running)) result.deferred.push('process_check_failed');
@@ -1233,11 +1248,19 @@ function planRetirement(plan, env, listProcesses) {
         root.test(row.command)).map(({ pid, name, command }) => ({ pid, name, command: command.slice(0, 300) }));
       if (result.processes.length) result.deferred.push('processes');
     }
-    if (result.deferred.length) return result;
+    return result.deferred.length > 0;
+  }
+
+  return () => {
+    if (!files.length || blocked()) return result;
+    if (retirement !== plan) {
+      try { retirement.prepare(); } finally { plan.backupPath = retirement.backupPath; }
+      if (blocked()) return result;
+    }
     result.backupPath = plan.backupPath;
     for (const { rel, file } of files) {
       try {
-        plan.check(plan.entries.get(file));
+        retirement.check(retirement.entries.get(file));
         fs.unlinkSync(file);
         plan.applied.add(file);
         result.retired.push(rel);
@@ -1289,7 +1312,21 @@ export function installCompactSwitch({
   const retire = planRetirement(plan, env, listProcesses ?? listProcessCommandLines);
   return executePlan(plan, () => {
     const res = applyHosts();
-    if (applyClaude) claude = applyClaude();
+    if (applyClaude) {
+      const appliedHosts = new Set(plan.applied);
+      try {
+        claude = applyClaude();
+      } catch (error) {
+        const appliedClaude = new Set([...plan.applied].filter(file => !appliedHosts.has(file)));
+        let recovery;
+        if (appliedClaude.size) {
+          try { recovery = restoreInstall(plan.backupPath, home, env, appliedClaude); }
+          catch (restoreError) { recovery = { ok: false, error: restoreError.message }; }
+        }
+        claude = { ok: false, error: error.message, backupPath: plan.backupPath, recovery,
+          rolledBack: [...new Set([...(error.rolledBack ?? []), ...(recovery?.restored ?? [])])] };
+      }
+    }
     const legacyRuntime = retire();
     const retry = legacyRuntime.pending.length || legacyRuntime.deferred.length || claude?.ok === false
       ? 'Resolve the listed failures or old references, reload affected hosts, then rerun node antigravity/install.mjs.' : null;
