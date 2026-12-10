@@ -912,7 +912,14 @@ export function appCompactLifecycleReason(job, nowMs, {
     nowMs >= job.receiptConfirmedAtMs + pickupDeadlineMs) return 'pickup_expired';
 }
 
-function expireAppAdmission(job, nowMs, timing) {
+export function appHealthySampleIsFresh(job, nowMs) {
+  const progress = job.sourceProgress;
+  const age = nowMs - progress?.sampledAtMs;
+  return Boolean(progress?.healthy && age >= 0 && age <= APP_COMPACT_MINUTE &&
+    progress.observedInstanceId === job.owner?.instanceId && appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true);
+}
+
+function expireAppAdmission(job, nowMs, timing, current = true) {
   let reason = appCompactLifecycleReason(job, nowMs, timing);
   if (!reason && (!job.receiptRequired || job.workStartedAtMs != null)) {
     const { phaseDeadlineMs = 12 * APP_COMPACT_MINUTE, anomalyBudgetMs = 6 * APP_COMPACT_MINUTE } = timing;
@@ -930,7 +937,7 @@ function expireAppAdmission(job, nowMs, timing) {
         (handover?.abnormal && handover.reason) || 'phase_deadline';
     }
   }
-  if (!reason) return job;
+  if (!reason || (current && appHealthySampleIsFresh(job, nowMs))) return job;
   const verifiedTarget = job.newConversationId && (job.createIntent?.mode === 'empty' ||
     job.handoverProgress?.verifiedTargetAtMs !== undefined);
   return {
@@ -1262,13 +1269,9 @@ export function pollAppCompactJob({ conversationId, ticket, env = process.env, n
     const job = readAppJobTicket(appJobPaths(conversationId, env), conversationId, ticket);
     if (!job) return { status: 'not_applied', terminal: true, reason: 'ticket_unknown' };
     const current = readAppCompactJob({ conversationId, ticket, env });
-    let latest = job.finishedAtMs === undefined ? expireAppAdmission(job, nowMs, {}) : job;
+    const latest = job.finishedAtMs === undefined ? expireAppAdmission(job, nowMs, {}, Boolean(current)) : job;
     if (latest !== job && current) {
-      // The worker checks for a cancellation or takeover before ending a recently observed healthy turn.
-      const fresh = job.sourceProgress?.healthy && nowMs - job.sourceProgress.sampledAtMs <= APP_COMPACT_MINUTE &&
-        appCompactOwnerIsCurrent(job.owner, job.claimedAtMs) === true;
-      if (fresh) latest = job;
-      else writeJsonAtomically(appJobPaths(conversationId, env).job(ticket), latest);
+      writeJsonAtomically(appJobPaths(conversationId, env).job(ticket), latest);
     }
     const failed = appCompactFailurePhases.has(latest.phase);
     const terminal = latest.finishedAtMs !== undefined || latest.phase === 'completed' || failed || !current;
@@ -1406,7 +1409,8 @@ export function claimAppCompactMiss({ conversationId, inputStepIndex, env = proc
       if (!transcript.complete || !input || input.stepIndex <= job.armedAtStepIndex ||
           (inputStepIndex !== undefined && inputStepIndex !== input.stepIndex) ||
           transcript.steps.some(row => row.stepIndex > input.stepIndex && (row.isTurnInput && !rejectedAppInput(row) ||
-            row.type === 'SYSTEM_MESSAGE' || row.backgroundRestart)) || !input.text || /^\s*\/compact\b/i.test(input.text)) return '';
+            (row.type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM') || row.backgroundRestart)) ||
+          !input.text || /^\s*\/compact\b/i.test(input.text)) return '';
       const checkpoint = appCheckpointAfter(job, transcript);
       const landed = Boolean(checkpoint);
       if ((landed && job.reason === 'user_intervened') ||
@@ -1577,7 +1581,7 @@ export function selectAppCompactExecution({ conversationId, ticket, owner, execu
       (job.executionConversationId && job.executionConversationId !== executionConversationId) ||
       (atSource ? (job.phase === 'handover' || (emptyCreate && job.phase !== 'source_wake')) :
         (job.phase === 'source_wake' || appSourceMayHaveTask(job) || !emptyCreate || job.createIntent.opRef !== job.opRef ||
-          appPendingRouteDependencies({ conversationId, previous: job, env, inherit: false }).active.length > 0))) {
+          appPendingRouteDependencies({ conversationId, previous: job, env, nowMs, inherit: false }).active.length > 0))) {
       return { status: 'execution_conflict', job };
     }
     if (authorizeWrite && authorizeWrite(job) !== true) return { status: 'write_unauthorized', job };
@@ -2519,19 +2523,69 @@ export function readAppCompactTranscript({ conversationId, afterStepIndex = -1, 
   return inspectAntigravityTranscript([], { conversationId, afterStepIndex });
 }
 
-function appOriginalToolGap(input, previous, step) {
-  if (input?.source !== 'USER_EXPLICIT' || !input.text || input.text === appCompactResumeText() || input.text === '/compact' ||
-      previous.turnId || step.turnId) return false;
+function truncatedSdkContent(entry) {
+  const fields = entry.truncated_fields;
+  return (Array.isArray(fields) ? fields.includes('content') : fields === 'content') ||
+    (typeof entry.content === 'string' && /<truncated\s+\d+\s+bytes?>/i.test(entry.content));
+}
+
+// Only the compact transcript supplies events and turn boundaries. Its full
+// sibling can supply the body of an already identified, truncated SDK step.
+export function readAppFullRecoveryBodies({ conversationId, steps, env }) {
+  const wanted = new Map(steps.map(step => [step.stepIndex, step]));
+  const bodies = new Map();
+  const { file } = appTranscriptPath(conversationId, env);
+  const full = path.join(path.dirname(file), 'transcript_full.jsonl');
+  const home = path.resolve(resolveHomeDir(env));
+  let fd;
+  try {
+    const realHome = fs.realpathSync(home);
+    const bound = candidate => path.relative(path.join(realHome, path.relative(home, candidate)), fs.realpathSync(candidate)) === '';
+    if (!bound(file) || !bound(full) || !fs.lstatSync(full).isFile()) return bodies;
+    fd = fs.openSync(full, 'r');
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(full, { bigint: true });
+    if (!bound(full) || !opened.isFile() || opened.nlink !== 1n || opened.dev !== current.dev || opened.ino !== current.ino) return bodies;
+    for (const line of fs.readFileSync(fd, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const entry = JSON.parse(line);
+      if ([entry.conversation_id, entry.conversationId].some(id => id != null && id !== conversationId)) return new Map();
+      const step = wanted.get(entry.step_index);
+      if (!step) continue;
+      const created = entry.created_at ?? entry.timestamp ?? entry.createdAt;
+      const time = typeof created === 'string' ? Date.parse(created) : created;
+      if (bodies.has(step.stepIndex) || entry.source !== 'SYSTEM_SDK' || entry.type !== step.type ||
+          entry.status !== step.status || normalizeAppTurnId(entry.turn_id ?? entry.turnId) !== step.turnId ||
+          (time || 0) !== step.timestampMs || truncatedSdkContent(entry) || typeof entry.content !== 'string' ||
+          appBackgroundRestart.test(entry.content)) return new Map();
+      bodies.set(step.stepIndex, entry.content);
+    }
+    return bodies;
+  } catch {
+    return new Map();
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function appToolGap(input, previous, step) {
+  if (!input) return false;
+  const background = input.source === 'SYSTEM' && input.type === 'SYSTEM_MESSAGE' && input.status === 'DONE';
+  const original = input.source === 'USER_EXPLICIT' && input.text && input.text !== appCompactResumeText() && input.text !== '/compact';
+  if ((!original && !background) || previous.turnId || step.turnId) return false;
   return (previous.source === 'MODEL' && previous.type === 'PLANNER_RESPONSE' && previous.hasToolCalls && step.type === 'TOOL_RESULT') ||
-    (previous.type === 'TOOL_RESULT' && step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' && step.status === 'DONE');
+    (previous.type === 'TOOL_RESULT' && step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL' &&
+      (step.status === 'DONE' || (background && isNativeActiveStatus(step.status))));
 }
 
 export function readAppCompactTurn(transcript, input, through = Infinity) {
   // Summary rows are part of the turn. Other native inputs are boundaries
   // even when they have no user-visible request text.
   const next = transcript.steps.find(step => step.isTurnInput && step.stepIndex > input.stepIndex && !rejectedAppInput(step));
+  const background = input.source === 'SYSTEM' && input.type === 'SYSTEM_MESSAGE';
   const otherTurnIds = !input.turnId && new Set(transcript.steps.filter(step =>
-    step.turnId && (step.stepIndex < input.stepIndex || (step.isTurnInput && step.stepIndex !== input.stepIndex)))
+    step.turnId && (step.stepIndex < input.stepIndex || (step.stepIndex !== input.stepIndex &&
+      (step.isTurnInput || (background && step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE')))))
     .map(step => step.turnId));
   const steps = [];
   let previous = input;
@@ -2545,7 +2599,7 @@ export function readAppCompactTurn(transcript, input, through = Infinity) {
     expected = step.stepIndex + 1;
     const known = input.turnId && input.turnId === step.turnId;
     const foreign = step.turnId && (input.turnId ? !known : otherTurnIds.has(step.turnId));
-    const toolGap = appOriginalToolGap(input, previous, step);
+    const toolGap = appToolGap(input, previous, step);
     observedSpan &&= !foreign && (known || step.stepIndex === previous.stepIndex + 1 || toolGap);
     if (!foreign && (known || observedSpan)) steps.push(step);
     previous = step;
@@ -2603,7 +2657,7 @@ export function appCompactNativeActive(transcript) {
   let contiguousSince = -1;
   let anchor;
   for (const step of transcript.steps) {
-    if (previous && step.stepIndex !== previous.stepIndex + 1 && !appOriginalToolGap(anchor, previous, step)) {
+    if (previous && step.stepIndex !== previous.stepIndex + 1 && !appToolGap(anchor, previous, step)) {
       contiguousSince = step.stepIndex;
       turn = step.stepIndex;
     }
@@ -2747,7 +2801,8 @@ function inspectAntigravityTranscript(candidates, native) {
         ...(typeStr === 'USER_INPUT' && summary && (source === 'SYSTEM' || source === 'SYSTEM_SDK') &&
           isSucceededStepStatus(status) && { recoverySummarySig: textSignature(summary) }),
         ...(source === 'SYSTEM_SDK' && ['USER_INPUT', 'SYSTEM_MESSAGE'].includes(typeStr) && isSucceededStepStatus(status) &&
-          typeof entry.content === 'string' && { recoveryBody: entry.content }),
+          (truncatedSdkContent(entry) ? { truncatedRecovery: true } :
+            typeof entry.content === 'string' && { recoveryBody: entry.content })),
         ...(turnId ? { turnId } : {}),
         ...(source === 'MODEL' && typeof entry.model === 'string' ? { model: entry.model } : {}),
         ...(backgroundRestart && { backgroundRestart: true }),
@@ -4826,7 +4881,13 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
       transcript, workspaceRoot: hookWorkspaceRoot(payload) });
     if (frozen && native?.endpoint === 'antigravity' && resident.text?.trim() && resident.parts.some(part => part.ok && part.chars > 0)) {
       const tail = transcript.steps.at(-1);
-      state.appRecoveryInjection = { ticket: appJob.ticket, checkpointStepIndex: compactStep,
+      const checkpoint = appCheckpointAfter(appJob, transcript);
+      const compactInput = transcript.lastExplicitInput;
+      const pendingSummary = !checkpoint && compactionReason === 'hook-compaction-summary' && compactInput?.text === '/compact' &&
+        appDeliveryAttempts(appJob.compactAttempt).some(attempt => !['not_sent', 'rejected'].includes(attempt.outcome) &&
+          compactInput.stepIndex > attempt.watermark && (attempt.through == null || compactInput.stepIndex <= attempt.through));
+      state.appRecoveryInjection = { ticket: appJob.ticket,
+        ...(checkpoint ? { checkpointStepIndex: checkpoint.stepIndex } : pendingSummary && { compactInputStepIndex: compactInput.stepIndex }),
         observedThrough: transcript.lastStepIndex, ...(tail?.source === 'MODEL' && tail.type === 'PLANNER_RESPONSE' &&
           isNativeActiveStatus(tail.status) && { runningModelStep: tail.stepIndex }) };
     }
@@ -4911,7 +4972,7 @@ function evaluateSessionHook({ conversationId, payload, transcript, lastInput, r
       appCandidate = native.endpoint === 'antigravity';
     }
   }
-  const missed = rawHookEvent === 'PreInvocation' && !slashInput && !payload.systemMessage && !payload.system_message && native?.endpoint === 'antigravity' && !appCandidate && !isManagedSingleTurnCli(env)
+  const missed = /^pre[_-]?invocation$/i.test(rawHookEvent) && !slashInput && !payload.systemMessage && !payload.system_message && native?.endpoint === 'antigravity' && !appCandidate && !isManagedSingleTurnCli(env)
     ? claimAppCompactMiss({ conversationId, env, nowMs }) : '';
   const text = [initHint, warning, resident?.text, missed].filter(Boolean).join('\n\n');
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
@@ -5090,7 +5151,8 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
   const result = withCurrentAppJob({ conversationId, ticket, env }, (job, save) => {
     const status = appJobEffectStatus(job, owner);
     if (status !== 'ok') return { status };
-    job = refreshAppRoute(job, env, Date.now(), save);
+    const nowMs = Date.now();
+    job = refreshAppRoute(job, env, nowMs, save);
     const compact = kind === 'compact';
     const target = kind === 'target';
     if (!target && (typeof authorizeWrite !== 'function' || authorizeWrite(job) !== true)) return { status: 'write_unauthorized' };
@@ -5099,11 +5161,11 @@ async function sendAppCascadeMessage({ conversationId, ticket, owner, env, autho
         appSourceMayHaveTask(job) || job.phase === 'handover' || job.createIntent?.mode === 'empty') :
       job.executionConversationId !== targetId)) return { status: 'execution_conflict' };
     if (!target && (job.observedDeliveries || job.routingDependencies) &&
-      readAppInheritedDeliveries({ job, transcript: readAppCompactTranscript({ conversationId, env }), env }).missingPlain) {
+      readAppInheritedDeliveries({ job, transcript: readAppCompactTranscript({ conversationId, env }), env, nowMs }).missingPlain) {
       return { status: 'execution_conflict' };
     }
     if (target && (targetId === conversationId || job.createIntent?.mode !== 'empty' || job.createIntent.opRef !== job.opRef ||
-      appPendingRouteDependencies({ conversationId, previous: job, env, inherit: false }).active.length > 0)) {
+      appPendingRouteDependencies({ conversationId, previous: job, env, nowMs, inherit: false }).active.length > 0)) {
       return { status: 'execution_conflict' };
     }
     if (target ? job.phase === 'source_wake' : !compact && (job.phase === 'handover' ||

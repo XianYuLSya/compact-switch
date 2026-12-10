@@ -49,12 +49,6 @@ async function fixture(t, appTiming = {}) {
   });
   const env = { HOME: homeDir, USERPROFILE: homeDir };
   const installed = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
-  // Supply the registration and revision written by the matching installer.
-  const registration = path.join(installed.registrationRoot, 'plugin.json');
-  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: core.PLUGIN_VERSION });
-  const manifest = JSON.parse(fs.readFileSync(installed.manifestPath));
-  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(installed.targetRoot)}`;
-  core.writeJsonAtomically(installed.manifestPath, manifest);
   const load = rel => import(pathToFileURL(path.join(installed.targetRoot, rel)).href);
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
@@ -175,7 +169,9 @@ test('App-only installation and static card preserve the exact gate and legacy c
   assert.match(read(path.join(f.installed.registrationRoot, 'hooks.json'))['compact-switch-guard'].Stop[0].command, /--event Stop$/);
   assert.equal(read(f.config).sidecars['compact-switch/app-auto-compact'].enabled, true);
   for (const item of ['.local', '.codex']) assert.equal(fs.existsSync(path.join(f.homeDir, item)), false);
-  assert.deepEqual(fs.readdirSync(path.join(f.homeDir, '.agents')), ['compact-switch']);
+  assert.deepEqual(fs.readdirSync(path.join(f.homeDir, '.agents')).sort(), ['compact-switch', 'compact-switch-install-backups']);
+  const journal = read(path.join(f.installed.backupPath, 'install.json'));
+  assert.ok(journal.entries.some(entry => entry.file === f.installed.manifestPath && entry.before === null));
   assert.equal(f.startAppAutoCompactWorker({ env: f.env }).reason, 'missing_host_environment');
   assert.equal(fs.existsSync(f.hostFile), false);
   const initialStatus = await f.status(owned);
@@ -2810,6 +2806,7 @@ test('follow-up notices preserve the ticket reason and can only be claimed by a 
       f.user(owned, 'new explicit request');
       hook({ systemMessage: { systemMessage: 'background event' } });
       assert.equal(f.job().unappliedReminderAtMs, undefined);
+      f.add(owned, { source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'SDK hint' });
       const first = reason === 'waiting_for_idle' ? hook() : await f.status(owned);
       assert.ok(first.includes(core.appCompactReasonText(reason, true, landed)));
       assert.ok(first.includes(landed ? '上次压缩已落盘，续跑未核实' : '上次压缩未生效'));
@@ -2860,6 +2857,125 @@ test('natural recovery requires consumed content, a background event, and its su
     assert.equal(compact, 1);
     assert.equal(resume, 0);
   });
+});
+
+test('sparse background turns use only matching recovery bodies and independently bounded events', async t => {
+  for (const mode of ['full', 'summary-marker', 'early-hook', 'role', 'docs', 'board', 'constraints',
+    'foreign', 'wrong-step', 'ambiguous-gap', 'different-turn', 'later-checkpoint', 'restart']) await t.test(mode, async t => {
+    const f = await fixture(t);
+    f.seed(owned);
+    const role = 'sample-role';
+    const doc = 'Reference: notes.md';
+    const board = path.join(f.homeDir, 'progress.md');
+    const constraint = 'Preserve the recorded measurements.';
+    fs.writeFileSync(board, 'Progress');
+    const memory = { role: { role }, docs: { docs: [doc] }, board: { board }, constraints: { constraints: [constraint] } }[mode];
+    const expected = { role: core.ROLE_MARK + '\n' + role, docs: doc, board: board.replaceAll('\\', '/'), constraints: constraint }[mode] ?? keep;
+    let runState = idle;
+    const sends = [];
+    f.start({
+      getConversation: async () => ({ id: owned, state: { runState } }),
+      sendCompact: async () => {
+        sends.push('/compact');
+        f.user(owned, '/compact');
+        if (mode === 'early-hook') {
+          const hook = core.evaluateHookPayload({ hookEventName: 'PreInvocation', conversationId: owned,
+            contextSummary: '<CONTEXT_SUMMARY>Recent progress</CONTEXT_SUMMARY>' }, f.env);
+          assert.ok(hook.injectSteps[0].systemMessage.systemMessage.includes(keep));
+        }
+        f.checkpoint(owned);
+        const trace = core.readAppCompactTranscript({ conversationId: owned, env: f.env }).path;
+        const sdk = { step_index: 14, created_at: Date.now(), source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', status: 'DONE' };
+        if (mode !== 'early-hook') {
+          if (memory) f.add(owned, { ...sdk, content: expected });
+          else {
+            f.add(owned, { ...sdk, content: mode === 'summary-marker' ? 'head<truncated 200 bytes>tail' : 'excerpt',
+              ...(mode !== 'summary-marker' && { truncated_fields: ['content'] }) });
+            fs.writeFileSync(path.join(path.dirname(trace), 'transcript_full.jsonl'), JSON.stringify({ ...sdk, content: expected,
+              conversation_id: mode === 'foreign' ? 'another-session' : owned, step_index: mode === 'wrong-step' ? 15 : 14 }) + '\n');
+          }
+        }
+        if (mode === 'later-checkpoint') f.add(owned, { step_index: 15, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE' });
+        if (mode === 'restart') f.add(owned, { step_index: 15, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE',
+          content: 'All your background tasks have been stopped due to server restart' });
+        const event = { source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE' };
+        f.add(owned, { ...event, step_index: 18, ...(mode === 'different-turn' && { turn_id: 'first' }) });
+        f.add(owned, { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+          step_index: mode === 'ambiguous-gap' ? 21 : 19, ...(mode === 'different-turn' && { turn_id: 'other' }) });
+        f.add(owned, { ...event, step_index: 22 });
+        runState = running;
+        return { status: 'ok' };
+      },
+      sendResume: async () => { sends.push('continue'); return { status: 'ok' }; },
+    });
+    assert.equal((await f.compact(owned, memory && { keep: '', continuePrompt: '', goal: '', ...memory })).content[0].text, queued);
+    f.model(owned);
+    const valid = ['full', 'summary-marker', 'early-hook', 'role', 'docs', 'board', 'constraints'].includes(mode);
+    if (valid) {
+      await until(() => f.job().finishedAtMs != null);
+      assert.deepEqual([f.job().phase, f.job().reason], ['completed', 'resumed_naturally']);
+    } else {
+      await until(() => f.job().checkpointVerifiedAtMs != null && f.job().reason === 'waiting_for_transcript');
+      assert.equal(f.job().finishedAtMs, undefined);
+    }
+    assert.deepEqual(sends, ['/compact']);
+  });
+});
+
+test('sparse background tool work suspends the anomaly budget until its model completes', async t => {
+  let now = Date.now();
+  const f = await fixture(t, { nowMs: () => now });
+  f.seed(owned);
+  let runState = idle;
+  const sends = [];
+  const add = (step_index, source, type, extra = {}) => f.add(owned, { step_index, source, type, status: 'DONE', ...extra });
+  f.start({
+    timing: { nowMs: () => now, quietMs: 0, pollMs: 2, scanMs: 10 },
+    getConversation: async () => ({ id: owned, state: { runState } }),
+    sendCompact: async () => {
+      sends.push('/compact');
+      f.user(owned, '/compact'); f.checkpoint(owned);
+      add(12, 'SYSTEM', 'SYSTEM_MESSAGE');
+      add(13, 'MODEL', 'PLANNER_RESPONSE', { tool_calls: [{ name: 'work' }] });
+      add(16, 'SYSTEM', 'TOOL_RESULT');
+      runState = running;
+      return { status: 'ok' };
+    },
+    sendResume: async () => { sends.push('continue'); return { status: 'ok' }; },
+  });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  f.model(owned);
+  await until(() => f.job().sourceProgress?.healthy === 'background');
+  for (let minute = 0; minute < 7; minute++) {
+    now += 60000;
+    await until(() => f.job().sourceProgress.sampledAtMs === now);
+    assert.equal(f.job().sourceProgress.abnormalMs, 0);
+  }
+  add(17, 'SYSTEM_SDK', 'SYSTEM_MESSAGE', { content: keep });
+  add(18, 'MODEL', 'PLANNER_RESPONSE');
+  await until(() => f.job().reason === 'resumed_naturally');
+  assert.deepEqual(sends, ['/compact']);
+});
+
+test('reissuing compact during a fresh healthy heartbeat keeps the same ticket', async t => {
+  let now = Date.now();
+  const f = await fixture(t, { nowMs: () => now });
+  f.seed(owned);
+  f.start({ timing: { nowMs: () => now, pollMs: 5 },
+    getConversation: async () => ({ id: owned, state: { runState: running } }) });
+  assert.equal((await f.compact(owned)).content[0].text, queued);
+  await until(() => f.job().sourceProgress?.healthy === 'original');
+  const job = f.job();
+  const key = { conversationId: owned, env: f.env };
+  const transcript = core.readAppCompactTranscript(key);
+  const state = core.loadSessionState(owned, f.env, 'antigravity');
+  now += 20000;
+  assert.equal(core.issueAppCompactJob({ ...key, transcript, state, nowMs: now,
+    timing: { phaseDeadlineMs: 10000 } }).ticket, job.ticket);
+  core.updateAppCompactJob({ ...key, ticket: job.ticket, owner: job.owner,
+    update: () => ({ createdAtMs: job.createdAtMs - 45 * 60000 + 10000 }) });
+  assert.equal((await f.compact(owned, { keep: 'updated content' })).content[0].text, queued);
+  assert.deepEqual([f.job().ticket, f.job().finishedAtMs, f.job().state.keep], [job.ticket, undefined, 'updated content']);
 });
 
 test('a real host fault closes at 360 seconds after healthy original work', async t => {

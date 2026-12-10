@@ -62,6 +62,36 @@ function writeTranscript(env, id, rows, product = 'antigravity') {
   return file;
 }
 
+test('full recovery reads require the same physical session log and an unambiguous SDK step', t => {
+  const env = fixture(t);
+  const conversationId = 'sample';
+  const sdk = { step_index: 11, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', status: 'DONE',
+    created_at: 12345, turn_id: 'sample-turn', content: 'saved memory' };
+  const trace = writeTranscript(env, conversationId, [{ ...sdk, content: 'excerpt', truncated_fields: ['content'] }]);
+  const { steps } = core.readAppCompactTranscript({ conversationId, env });
+  const read = () => core.readAppFullRecoveryBodies({ conversationId, steps, env }).get(11);
+  const full = path.join(path.dirname(trace), 'transcript_full.jsonl');
+  const line = JSON.stringify(sdk) + '\n';
+  for (const invalid of [{ ...sdk, source: 'SYSTEM' }, { ...sdk, turn_id: 'another-turn' },
+    { ...sdk, created_at: 23456 }, { ...sdk, truncated_fields: ['content'] }, { ...sdk, status: 'ERROR' }]) {
+    fs.writeFileSync(full, JSON.stringify(invalid) + '\n');
+    assert.equal(read(), undefined);
+  }
+  for (const invalid of [line + line, line + '{', line + JSON.stringify({ ...sdk, step_index: 12, conversation_id: 'other' })]) {
+    fs.writeFileSync(full, invalid);
+    assert.equal(read(), undefined);
+  }
+  fs.writeFileSync(full, line);
+  assert.equal(read(), sdk.content);
+  const logs = path.dirname(trace);
+  const elsewhere = path.join(env.HOME, 'other-logs');
+  fs.renameSync(logs, elsewhere);
+  fs.symlinkSync(elsewhere, logs, 'junction');
+  assert.equal(read(), undefined);
+  fs.renameSync(elsewhere, elsewhere + '-moved');
+  assert.equal(read(), undefined);
+});
+
 const explicit = (step_index, content) => ({ step_index, content, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE' });
 const terminal = step_index => ({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE' });
 const checkpoint = (step_index, status = 'DONE') => ({ step_index, type: 'CHECKPOINT', source: 'SYSTEM', status });

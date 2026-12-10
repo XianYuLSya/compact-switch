@@ -127,7 +127,7 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
 
   // Batch 2: append labeled docs & goal
   assertWireReply(await call('compact_switch_status', {
-    docs: ['目标真源图: .map/maps/期1/grill.json', '总控图: .map/maps/期1/plan.json'],
+    docs: ['目标真源图: .map/maps/期1/grill.json', '计划图: .map/maps/期1/plan.json'],
     goal: '完成极简指针改造',
   }), '已保存');
 
@@ -1499,11 +1499,10 @@ test('app installation records its source repository and remains accessible', t 
   const home = testDirectory(t, 'cs-app-repo-meta-');
   const { targetRoot, manifestPath, nodeExec, registrationRoot } = installAntigravityAppPlugin({ homeDir: home });
   const meta = JSON.parse(fs.readFileSync(path.join(targetRoot, 'repo-meta.json'), 'utf8'));
-  assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, sourceRoot: path.resolve(ROOT, '..') });
-  const registration = path.join(registrationRoot, 'plugin.json');
-  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: PLUGIN_VERSION });
-  core.writeJsonAtomically(manifestPath, buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec,
-    revision: `${PLUGIN_VERSION}-${appRuntimeDigest(targetRoot)}` }));
+  const digest = appRuntimeDigest(targetRoot);
+  assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, runtimeDigest: digest, sourceRoot: path.resolve(ROOT, '..') });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(registrationRoot, 'plugin.json'))).version, PLUGIN_VERSION);
+  assert.equal(JSON.parse(fs.readFileSync(manifestPath)).env.COMPACT_SWITCH_SIDECAR_REV, PLUGIN_VERSION + '-' + digest);
   const access = appCompactAccess(core, { HOME: home, USERPROFILE: home }, targetRoot, nodeExec);
   assert.equal(access.manifestPath, manifestPath);
 });
@@ -3062,7 +3061,7 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     { status: 'confirmed', terminal: true, outcome: 'checkpoint', title: '已确认压缩落盘（CHECKPOINT）' },
     { status: 'confirmed', terminal: true, outcome: 'handover', title: '已确认换新会话接力' },
     { status: 'not_applied', terminal: true, reason: '本轮结束前收到新消息打断', title: '压缩未生效（未落盘 CHECKPOINT）' },
-    { status: 'not_applied', terminal: true, landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未完成' },
+    { status: 'not_applied', terminal: true, landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未能核实' },
   ]) {
     const { title, ...result } = outcome;
     let complete;
@@ -3150,17 +3149,17 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     _meta: { [COMPACT_CARD_RESULT_META]: { cardAction: 'app_auto_compact', appStatus: 'queued',
       ticket: job.ticket, conversationId: appId } },
   } });
-  await waitForCard(() => app.cardRoot.className.includes('tone-success'));
-  assert.match(app.cardRoot.textContent, /已确认压缩落盘.*正在核实续跑结果/);
-  await waitForCard(() => app.cardRoot.className.includes('tone-waiting'));
-  assert.match(app.cardRoot.textContent, /等待本轮结束并核实 CHECKPOINT 落盘/);
+  await waitForCard(() => app.cardRoot.textContent.includes('已确认压缩落盘'));
+  assert.match(app.cardRoot.className, /tone-waiting/);
   await waitForCard(() => appPolls === 4);
+  assert.match(app.cardRoot.className, /tone-waiting/);
+  assert.match(app.cardRoot.textContent, /压缩.*落盘.*核实续跑/);
   assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
     phase: 'cancelled', reason: 'user_intervened', finishedAtMs: Date.now(),
   }) }).status, 'ok');
   cancelAppJob();
-  await waitForCard(() => app.cardRoot.className.includes('tone-warning'));
-  assert.match(app.cardRoot.textContent, /压缩未生效（未落盘 CHECKPOINT）.*本轮结束前已由你接手/);
+  await waitForCard(() => app.cardRoot.className.includes('tone-neutral'));
+  assert.match(app.cardRoot.textContent, /压缩已落盘，已由你接手/);
   await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal(appPolls, 4);
 

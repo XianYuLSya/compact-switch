@@ -133,27 +133,45 @@ function observeSource(job, transcript, env, nowMs) {
     missingPriorPlain: inherited.missingPlain };
 }
 
-function observeNaturalRecovery(job, transcript, checkpoint, marker, runState) {
+function observeNaturalRecovery(job, transcript, checkpoint, marker, runState, env) {
   if (job.resumeAttempt || job.sourceWakeAttempt || job.deliveryIssued?.resume ||
       job.deliveryIssued?.source_model_unavailable || possibleTarget(job)) return;
   const after = transcript.steps.filter(row => row.stepIndex > checkpoint.stepIndex);
-  if (after.some((row, i) => row.stepIndex !== checkpoint.stepIndex + i + 1 || row.backgroundRestart ||
-      row.type === 'CHECKPOINT' || (row.isTurnInput && !row.recoveryBody))) return;
-  const event = after.findLast(row => row.type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM' && row.status === 'DONE');
-  if (!event) return;
-  const turn = core.readAppCompactTurn(transcript, event);
-  const models = turn.steps.filter(row => row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE');
-  if (models.some(row => failed.test(row.status) || cancelled.test(row.status))) return;
-  const injected = marker?.ticket === job.ticket && marker.checkpointStepIndex === checkpoint.stepIndex;
-  const saved = [job.state?.keep, job.state?.goal, job.state?.continuePrompt].filter(value => typeof value === 'string' && value.trim());
-  const sdk = after.find(row => row.recoveryBody && saved.some(value => row.recoveryBody.includes(value)));
-  if (models.some(row => row.status === 'DONE' && ((injected && (row.stepIndex > marker.observedThrough ||
-      row.stepIndex === marker.runningModelStep)) || (sdk && sdk.stepIndex < row.stepIndex)))) {
-    return { status: 'resumed', reason: 'resumed_naturally' };
+  if (after.some(row => row.backgroundRestart || row.type === 'CHECKPOINT' ||
+      (row.isTurnInput && !row.recoveryBody && !row.truncatedRecovery) ||
+      (row.source === 'MODEL' && (failed.test(row.status) || cancelled.test(row.status))))) return;
+  const events = after.filter(row => row.type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM');
+  if (!events.length) return;
+  const compactInput = transcript.explicitInputs.findLast(row => row.stepIndex < checkpoint.stepIndex);
+  const injected = marker?.ticket === job.ticket && (marker.checkpointStepIndex === checkpoint.stepIndex ||
+    (compactInput?.text === '/compact' && marker.compactInputStepIndex === compactInput.stepIndex &&
+      marker.observedThrough >= compactInput.stepIndex && marker.observedThrough < checkpoint.stepIndex));
+  const state = job.state ?? {};
+  const saved = [state.keep, state.goal, state.continuePrompt, state.role && core.ROLE_MARK + '\n' + state.role,
+    ...(state.docs ?? []), ...(state.constraints ?? []), state.board?.replaceAll('\\', '/')].filter(value => typeof value === 'string' && value.trim());
+  const truncated = after.filter(row => row.truncatedRecovery);
+  const bodies = !injected && saved.length && truncated.length
+    ? core.readAppFullRecoveryBodies({ conversationId: job.conversationId, steps: truncated, env }) : undefined;
+  const sdk = after.find(row => {
+    const body = row.recoveryBody ?? bodies?.get(row.stepIndex);
+    return body && saved.some(value => body.includes(value));
+  });
+  for (const [i, event] of events.entries()) {
+    if (event.status !== 'DONE') continue;
+    const through = events[i + 1]?.stepIndex ?? Infinity;
+    const turn = core.readAppCompactTurn(transcript, event, through - 1);
+    const models = turn.steps.filter(row => row.source === 'MODEL' && row.type === 'PLANNER_RESPONSE');
+    if (models.some(row => row.status === 'DONE' && ((injected && (row.stepIndex > marker.observedThrough ||
+        row.stepIndex === marker.runningModelStep)) || (sdk && sdk.stepIndex < row.stepIndex)))) {
+      return { status: 'resumed', reason: 'resumed_naturally' };
+    }
+    const last = models.at(-1);
+    if (i === events.length - 1 && runState === 'RUN_STATE_RUNNING' && turn.latest &&
+        turn.steps.at(-1)?.stepIndex === transcript.lastStepIndex && last &&
+        (/^(?:RUNNING|IN_PROGRESS|STARTED)$/.test(last.status) || (last.status === 'DONE' && last.hasToolCalls))) {
+      return { status: 'waiting', reason: 'waiting_for_idle', healthy: 'background' };
+    }
   }
-  const last = models.at(-1);
-  if (runState === 'RUN_STATE_RUNNING' && last && (/^(?:RUNNING|IN_PROGRESS|STARTED)$/.test(last.status) ||
-      last.status === 'DONE' && last.hasToolCalls)) return { status: 'waiting', reason: 'waiting_for_idle', healthy: 'background' };
 }
 
 function sourceInterruption(observed) {
@@ -389,7 +407,7 @@ export function startAppAutoCompactWorker({ env = process.env, dependencies = {}
     });
     const superseded = sourceInterruption(observed);
     if (superseded) return { status: 'superseded', reason: superseded };
-    const natural = checkpoint && observeNaturalRecovery(job, transcript, checkpoint, stateFor(job).appRecoveryInjection, runState);
+    const natural = checkpoint && observeNaturalRecovery(job, transcript, checkpoint, stateFor(job).appRecoveryInjection, runState, env);
     if (natural) return natural;
     // A start verifies that attempt. Admission separately accounts for every issued delivery.
     if (transcript.complete && observed.resume && !possibleTarget(job)) {
