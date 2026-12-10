@@ -7,7 +7,6 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { installAntigravityAppPlugin } from '../install.mjs';
 import * as core from '../src/core.mjs';
-import { appRuntimeDigest } from '../src/mcp-runtime.mjs';
 
 const conversationId = 'source';
 const user = (step_index, content, fields = {}) =>
@@ -32,11 +31,6 @@ async function fixture(t, { wake = false, count = 1, legacy = true } = {}) {
   const env = { HOME: homeDir, USERPROFILE: homeDir };
   const installed = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
   // Supply the registration and revision written by the matching installer.
-  const registration = path.join(installed.registrationRoot, 'plugin.json');
-  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: core.PLUGIN_VERSION });
-  const manifest = JSON.parse(fs.readFileSync(installed.manifestPath));
-  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(installed.targetRoot)}`;
-  core.writeJsonAtomically(installed.manifestPath, manifest);
   const { startAppAutoCompactWorker } = await import(pathToFileURL(path.join(installed.targetRoot, 'bin/app-auto-compact.mjs')).href);
   const key = { conversationId, env };
   const state = core.loadSessionState(conversationId, env, 'antigravity');

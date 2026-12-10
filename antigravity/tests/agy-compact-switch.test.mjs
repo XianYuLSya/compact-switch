@@ -127,7 +127,7 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
 
   // Batch 2: append labeled docs & goal
   assertWireReply(await call('compact_switch_status', {
-    docs: ['目标真源图: .map/maps/期1/grill.json', '总控图: .map/maps/期1/plan.json'],
+    docs: ['目标真源图: .map/maps/期1/grill.json', '计划图: .map/maps/期1/plan.json'],
     goal: '完成极简指针改造',
   }), '已保存');
 

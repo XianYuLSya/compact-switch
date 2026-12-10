@@ -872,19 +872,19 @@ test('支持中英文角色、分批记录 docs 按路径去重更新与清空�
 
   // 第二批补充 docs（带用途说明）和 goal
   expect(await status($, {
-    docs: ['目标真源图: .map/maps/期1/grill.json', '总控图: .map/maps/期1/plan.json'],
+    docs: ['目标真源图: .map/maps/期1/grill.json', '计划图: .map/maps/期1/plan.json'],
     goal: '完成极简指针改造',
   })).toBe('已保存')
 
   // 第三批追加新 doc 并更新同路径用途说明（按路径去重不重复）
   expect(await status($, {
-    docs: ['总控指挥台: .map/maps/期1/plan.json', '工单: D:\\Work\\task.md'],
+    docs: ['交付计划: .map/maps/期1/plan.json', '工单: C:\\sample-project\\task.md'],
   })).toBe('已保存')
 
   const mid = await status($, { restore: true })
   expect(mid).toBe([
     `${ROLE_MARK}\n蓝鹭`,
-    `${DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n总控指挥台: .map/maps/期1/plan.json\n工单: D:\\Work\\task.md`,
+    `${DOCS_MARK}\n目标真源图: .map/maps/期1/grill.json\n交付计划: .map/maps/期1/plan.json\n工单: C:\\sample-project\\task.md`,
     `${GOAL_MARK}\n完成极简指针改造`,
   ].join('\n\n'))
   expect(mid).not.toContain(MARK)
