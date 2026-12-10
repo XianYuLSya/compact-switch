@@ -1499,11 +1499,10 @@ test('app installation records its source repository and remains accessible', t 
   const home = testDirectory(t, 'cs-app-repo-meta-');
   const { targetRoot, manifestPath, nodeExec, registrationRoot } = installAntigravityAppPlugin({ homeDir: home });
   const meta = JSON.parse(fs.readFileSync(path.join(targetRoot, 'repo-meta.json'), 'utf8'));
-  assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, sourceRoot: path.resolve(ROOT, '..') });
-  const registration = path.join(registrationRoot, 'plugin.json');
-  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: PLUGIN_VERSION });
-  core.writeJsonAtomically(manifestPath, buildAppCompactManifest({ pluginRoot: targetRoot, nodeExec,
-    revision: `${PLUGIN_VERSION}-${appRuntimeDigest(targetRoot)}` }));
+  const digest = appRuntimeDigest(targetRoot);
+  assert.deepEqual(meta, { name: 'compact-switch', version: PLUGIN_VERSION, runtimeDigest: digest, sourceRoot: path.resolve(ROOT, '..') });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(registrationRoot, 'plugin.json'))).version, PLUGIN_VERSION);
+  assert.equal(JSON.parse(fs.readFileSync(manifestPath)).env.COMPACT_SWITCH_SIDECAR_REV, PLUGIN_VERSION + '-' + digest);
   const access = appCompactAccess(core, { HOME: home, USERPROFILE: home }, targetRoot, nodeExec);
   assert.equal(access.manifestPath, manifestPath);
 });

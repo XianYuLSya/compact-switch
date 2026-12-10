@@ -49,12 +49,6 @@ async function fixture(t, appTiming = {}) {
   });
   const env = { HOME: homeDir, USERPROFILE: homeDir };
   const installed = installAntigravityAppPlugin({ homeDir, nodeExec: process.execPath });
-  // Supply the registration and revision written by the matching installer.
-  const registration = path.join(installed.registrationRoot, 'plugin.json');
-  core.writeJsonAtomically(registration, { ...JSON.parse(fs.readFileSync(registration)), version: core.PLUGIN_VERSION });
-  const manifest = JSON.parse(fs.readFileSync(installed.manifestPath));
-  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(installed.targetRoot)}`;
-  core.writeJsonAtomically(installed.manifestPath, manifest);
   const load = rel => import(pathToFileURL(path.join(installed.targetRoot, rel)).href);
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');

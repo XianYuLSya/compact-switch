@@ -51,7 +51,7 @@ async function fixture(t, { claim = true, selector = model, sourceModel = model,
     env.COMPACT_SWITCH_SKILL_DIR = root;
     state.board = path.join(home, 'board.md');
     fs.mkdirSync(roleDir, { recursive: true });
-    fs.writeFileSync(path.join(roleDir, '角色.md'), '审查员角色原文');
+    fs.writeFileSync(path.join(roleDir, '角色.md'), '示例角色原文');
     fs.writeFileSync(path.join(roleDir, 'doing.md'), '  施工单关原话\r\n末行  ');
     fs.writeFileSync(state.board, '# 项目-doing阶段\n当前看板内容');
   }
@@ -261,7 +261,7 @@ test('automatic App handover delivers minimal role, stage and board pointers exa
     const prompt = body.items[0].text;
     assert.ok(prompt.includes(workspace));
     assert.ok(!prompt.includes(f.job.ticket) && !prompt.includes(f.job.opRef));
-    assert.ok(!prompt.includes('审查员角色原文') && !prompt.includes('施工单关原话') && !prompt.includes('当前看板内容'));
+    assert.ok(!prompt.includes('示例角色原文') && !prompt.includes('施工单关原话') && !prompt.includes('当前看板内容'));
     const restored = core.evaluateHookPayload({
       hookEventName: 'PreInvocation', conversationId: targetId, lastUserInput: prompt,
       contextSummary: '<CONTEXT_SUMMARY>Already delivered recovery</CONTEXT_SUMMARY>',
@@ -277,7 +277,7 @@ test('automatic App handover delivers minimal role, stage and board pointers exa
   assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'waiting', terminal: false });
   assert.deepEqual(await f.run(), { status: 'completed', newConversationId: targetId });
   core.updateAppCompactJob({ ...f.key, owner: f.owner, update: () => ({ phase: 'completed', finishedAtMs: Date.now() }) });
-  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'confirmed', terminal: true, outcome: 'handover' });
+  assert.deepEqual(core.pollAppCompactJob(f.key), { status: 'confirmed', terminal: true, outcome: 'handover', reason: 'resumed_in_new_conversation' });
   assert.deepEqual(f.methods(), ['CreateConversation', 'SendUserCascadeMessage', 'UpdateConversation']);
 });
 
