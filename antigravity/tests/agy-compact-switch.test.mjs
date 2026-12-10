@@ -3062,7 +3062,7 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     { status: 'confirmed', terminal: true, outcome: 'checkpoint', title: '已确认压缩落盘（CHECKPOINT）' },
     { status: 'confirmed', terminal: true, outcome: 'handover', title: '已确认换新会话接力' },
     { status: 'not_applied', terminal: true, reason: '本轮结束前收到新消息打断', title: '压缩未生效（未落盘 CHECKPOINT）' },
-    { status: 'not_applied', terminal: true, landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未完成' },
+    { status: 'not_applied', terminal: true, landed: true, reason: '用户在续跑完成前接手', title: '压缩已落盘，续跑未能核实' },
   ]) {
     const { title, ...result } = outcome;
     let complete;
@@ -3150,17 +3150,17 @@ test('MCP card copies manual /compact, starts explicit handover or Codex compact
     _meta: { [COMPACT_CARD_RESULT_META]: { cardAction: 'app_auto_compact', appStatus: 'queued',
       ticket: job.ticket, conversationId: appId } },
   } });
-  await waitForCard(() => app.cardRoot.className.includes('tone-success'));
-  assert.match(app.cardRoot.textContent, /已确认压缩落盘.*正在核实续跑结果/);
-  await waitForCard(() => app.cardRoot.className.includes('tone-waiting'));
-  assert.match(app.cardRoot.textContent, /等待本轮结束并核实 CHECKPOINT 落盘/);
+  await waitForCard(() => app.cardRoot.textContent.includes('已确认压缩落盘'));
+  assert.match(app.cardRoot.className, /tone-waiting/);
   await waitForCard(() => appPolls === 4);
+  assert.match(app.cardRoot.className, /tone-waiting/);
+  assert.match(app.cardRoot.textContent, /压缩.*落盘.*核实续跑/);
   assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
     phase: 'cancelled', reason: 'user_intervened', finishedAtMs: Date.now(),
   }) }).status, 'ok');
   cancelAppJob();
-  await waitForCard(() => app.cardRoot.className.includes('tone-warning'));
-  assert.match(app.cardRoot.textContent, /压缩未生效（未落盘 CHECKPOINT）.*本轮结束前已由你接手/);
+  await waitForCard(() => app.cardRoot.className.includes('tone-neutral'));
+  assert.match(app.cardRoot.textContent, /压缩已落盘，已由你接手/);
   await new Promise(resolve => setTimeout(resolve, 1100));
   assert.equal(appPolls, 4);
 
