@@ -284,6 +284,17 @@ test('other Codex homes only have the entries that run the old copy re-pointed, 
   const again = installAntigravityCompactSwitch(options);
   assert.equal(again.codexBackupPath, null);
   assert.ok(again.codexHomes.every(row => row.changed === false));
+  const journal = path.join(result.backupPath, 'install.json');
+  const manifest = readJson(journal);
+  assert.equal(manifest.externalCodexHome, codexHome);
+  // A different terminal need not set CODEX_HOME. Its value cannot expand the original restore scope.
+  const outsider = path.join(base, 'other-home', 'config.toml');
+  fs.writeFileSync(journal, JSON.stringify({ ...manifest, entries: [...manifest.entries, { file: outsider }] }));
+  assert.throws(() => restoreInstall(result.backupPath, homeDir, { CODEX_HOME: path.dirname(outsider) }), /outside installation/);
+  fs.writeFileSync(journal, JSON.stringify(manifest));
+  const restoreHome = process.platform === 'win32' ? homeDir.toUpperCase() : homeDir;
+  assert.deepEqual(restoreInstall(result.backupPath, restoreHome, {}).pending, []);
+  assert.equal(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'), slashed);
 });
 
 test('re-pointing leaves a sibling directory whose name only starts with compact-switch', () => {
@@ -352,6 +363,12 @@ test('the old copy stays while a running process loads it or the processes canno
     listProcesses: () => undefined });
   assert.deepEqual(unlisted.legacyRuntime.deferred, ['process_check_failed']);
   assert.equal(unlisted.legacyRuntime.backupPath, null);
+  const backups = path.dirname(unlisted.backupPath);
+  const earlier = fs.readdirSync(backups);
+  const retry = installCompactSwitch({ homeDir, localAppData, claudeExe: false, env: {}, listProcesses: () => undefined });
+  assert.deepEqual(retry.legacyRuntime.deferred, ['process_check_failed']);
+  assert.equal(retry.backupPath, null);
+  assert.deepEqual(fs.readdirSync(backups), earlier);
   // A process started from the old copy, as a host's MCP server would be, found through the real process listing.
   const server = path.join(legacy, 'src', 'mcp-server.mjs');
   const holder = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', server],
@@ -397,6 +414,48 @@ test('a failing Claude Code step is reported while Antigravity, Codex and the re
   assert.deepEqual(skipped.claude, { skipped: true });
 });
 
+test('an active Claude settings writer rolls back only Claude publication and preserves the other host installs', t => {
+  const homeDir = fixture(t).homeDir;
+  const legacy = seedLegacyInstall(homeDir);
+  const claudeConfig = path.join(homeDir, '.claude.json');
+  const original = fs.readFileSync(claudeConfig);
+  const settings = path.join(homeDir, '.claude', 'settings.json');
+  const concurrent = { ...readJson(settings), model: 'concurrent-choice' };
+  const local = path.join(homeDir, '.claude', 'local-plugins');
+  const pluginReadme = path.join(local, 'compact-switch', 'README.md');
+  fs.mkdirSync(path.dirname(pluginReadme), { recursive: true });
+  fs.writeFileSync(pluginReadme, 'previous plugin');
+  const rename = fs.renameSync;
+  let wrote = false;
+  const race = t.mock.method(fs, 'renameSync', (from, to) => {
+    rename(from, to);
+    if (!wrote && to === claudeConfig) {
+      wrote = true;
+      fs.writeFileSync(settings, JSON.stringify(concurrent));
+    }
+  });
+  const result = installCompactSwitch({ homeDir, claudeExe: false, ...quiet });
+  race.mock.restore();
+  assert.ok(wrote);
+  assert.equal(result.claude.ok, false);
+  assert.match(result.claude.error, /target changed/);
+  assert.equal(result.claude.recovery.ok, true);
+  assert.equal(result.claude.backupPath, result.backupPath);
+  assert.equal(fs.readFileSync(pluginReadme, 'utf8'), 'previous plugin');
+  assert.deepEqual(tree(local), ['compact-switch/README.md']);
+  assert.deepEqual(fs.readFileSync(claudeConfig), original);
+  assert.deepEqual(readJson(settings), concurrent);
+  assert.deepEqual(result.legacyRuntime.deferred, ['references']);
+  assert.ok(fs.existsSync(path.join(legacy, 'repo-meta.json')));
+  assert.equal(runtimeDigest(result.targetRoot), runtimeDigest(SOURCE));
+  assert.doesNotMatch(fs.readFileSync(result.codexConfigPath, 'utf8'), LEGACY_REFERENCE);
+  assert.deepEqual(readJson(path.join(legacy, 'mcp_config.json')).mcpServers['compact-switch'].args, [result.mcpServerPath]);
+  const retried = installCompactSwitch({ homeDir, claudeExe: false, ...quiet });
+  assert.equal(retried.claude.ok, true);
+  assert.equal(readJson(settings).model, concurrent.model);
+  assert.deepEqual(retried.legacyRuntime.deferred, []);
+});
+
 test('the CLI prints its JSON result when Claude Code fails, and --skip-claude and --claude-only behave', t => {
   const homeDir = path.join(fixture(t).homeDir, 'home');
   seedLegacyInstall(homeDir);
@@ -424,6 +483,30 @@ test('the CLI prints its JSON result when Claude Code fails, and --skip-claude a
   const skipped = cli('--skip-claude');
   assert.equal(skipped.status, 0, skipped.stderr);
   assert.deepEqual(JSON.parse(skipped.stdout).claude, { skipped: true });
+  delete env.COMPACT_SWITCH_CLAUDE_EXE;
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+  env.PATH = homeDir;
+  const settings = path.join(homeDir, '.claude', 'settings.json');
+  const original = fs.readFileSync(settings);
+  const skillsDir = path.join(homeDir, '.claude', 'skills');
+  const legacySkill = path.join(skillsDir, 'compact-switch');
+  const skillSource = path.join(homeDir, 'skill-source');
+  fs.mkdirSync(skillsDir, { recursive: true });
+  fs.mkdirSync(skillSource);
+  fs.copyFileSync(path.join(SOURCE, 'skills', 'compact-switch', 'SKILL.md'), path.join(skillSource, 'SKILL.md'));
+  fs.symlinkSync(skillSource, legacySkill, process.platform === 'win32' ? 'junction' : 'dir');
+  const success = cli('--claude-only');
+  assert.equal(success.status, 0, success.stderr || success.stdout);
+  const result = JSON.parse(success.stdout);
+  assert.equal(result.backupPath, result.installBackupPath);
+  assert.ok(fs.existsSync(path.join(result.backupPath, 'install.json')));
+  assert.equal(fs.existsSync(legacySkill), false);
+  if (process.platform === 'win32') env.USERPROFILE = homeDir.toUpperCase();
+  const undo = cli('--restore', result.backupPath);
+  assert.equal(undo.status, 0, undo.stderr || undo.stdout);
+  assert.deepEqual(JSON.parse(undo.stdout).pending, []);
+  assert.equal(fs.realpathSync(legacySkill), fs.realpathSync(skillSource));
+  assert.deepEqual(fs.readFileSync(settings), original);
 });
 
 test('preserves BOM, CRLF, nested data and unrelated bytes; backups are exact', t => {
