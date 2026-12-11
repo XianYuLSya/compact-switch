@@ -282,6 +282,44 @@ test('Codex ID lookup skips conflicting rollouts and keeps explicit and legacy l
   assert.equal(lookup({ explicitPath: renamed }).latestContextTokens, 789);
 });
 
+test('Codex ID lookup prefers complete filenames to newer loose suffixes', t => {
+  const home = testDirectory(t, 'cs-rollout-filename-');
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: home };
+  const dir = path.join(home, 'sessions');
+  fs.mkdirSync(dir);
+  const id = '10000000-0000-4000-8000-000000000001';
+  const write = (name, mtime, input_tokens, model) => {
+    const file = path.join(dir, name);
+    const rows = [{ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens } } } }];
+    if (model) rows.unshift({ type: 'session_meta', payload: { id, cwd: home, model } });
+    fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n'));
+    fs.utimesSync(file, mtime, mtime);
+    return file;
+  };
+  const loose = write(`rollout-2026-12-11T02-02-03-other-${id}.jsonl`, 300, 777);
+  const standard = write(`rollout-2026-12-11T01-02-03-${id}.jsonl`, 100, 555, 'own');
+  const lookup = options => inspectCodexTranscript({ threadId: id, env, cwd: home, ...options });
+  const open = t.mock.method(fs, 'openSync');
+  const assertLookup = (file, tokens, options) => {
+    open.mock.resetCalls();
+    const view = lookup(options);
+    assert.equal(view.path, file);
+    assert.equal(view.latestContextTokens, tokens);
+    assert.deepEqual(open.mock.calls.map(call => call.arguments[0]), [file]);
+    return view;
+  };
+
+  assert.equal(assertLookup(standard, 555).model, 'own');
+  assertLookup(loose, 777, { explicitPath: loose });
+  assertLookup(standard, 555, { env: { ...env, FUTUREAIDE_MANAGED_CLI: '1' }, explicitPath: loose });
+
+  const legacy = write(`rollout-${id}.jsonl`, 200, 406);
+  assertLookup(legacy, 406);
+  fs.unlinkSync(standard);
+  fs.unlinkSync(legacy);
+  assertLookup(loose, 777);
+});
+
 test('missing custom entry follows the routing index only on a safe missing path', t => {
   const home = testDirectory(t, 'cs-entry-');
   const skill = path.join(home, 'skill');

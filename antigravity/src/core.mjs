@@ -3176,7 +3176,7 @@ function readCodexRollout(targetPath, threadId, matchMeta) {
 
 /**
   * Inspect Codex CLI / App rollout `.jsonl` under `~/.codex/sessions/`:
-  * - Matches by explicit `threadId` (`CODEX_THREAD_ID`, e.g. `rollout-*<threadId>.jsonl`) OR by `cwd === process.cwd()`
+  * - Matches by explicit `threadId` (`CODEX_THREAD_ID`), preferring complete filename IDs, or by `cwd === process.cwd()`
   * - Reads last `event_msg` (`payload.type === 'token_count'`) `payload.info.last_token_usage.input_tokens`
   *   (OpenAI Responses `input_tokens` ALREADY includes `cached_input_tokens` — never double-add!)
   * - Extracts model (`thread_settings_applied` / `turn_context`), first user prompt, and turn completion (`task_complete`).
@@ -3198,32 +3198,45 @@ export function inspectCodexTranscript({
         ? resolveFutureAideTurnSession(env, 'codex').sessionId || ''
         : env.CODEX_THREAD_ID?.trim() || '';
 
-  const matchesThread = (name) => {
-    if (!cleanThreadId) return false;
-    const filename = name.toLowerCase();
-    const id = cleanThreadId.toLowerCase();
-    if (!managed) return filename.startsWith('rollout-') && filename.endsWith(`-${id}.jsonl`);
+  const id = cleanThreadId.toLowerCase();
+  const suffix = `-${id}.jsonl`;
+  const legacyName = `rollout${suffix}`;
+  const matchesStandardName = (filename) => {
     const match = /^rollout-\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-\d{2}(?:\.\d+)?z?-(.+)\.jsonl$/.exec(filename);
     return match?.[1] === id;
   };
 
   const checkedPaths = new Set();
-  if (typeof explicitPath === 'string' && explicitPath && (!managed || matchesThread(path.basename(explicitPath)))) {
-    const file = path.resolve(explicitPath);
+  const readCandidate = (file) => {
     const view = readCodexRollout(file, cleanThreadId);
+    if (!view) checkedPaths.add(file);
+    return view;
+  };
+  if (typeof explicitPath === 'string' && explicitPath &&
+      (!managed || matchesStandardName(path.basename(explicitPath).toLowerCase()))) {
+    const view = readCandidate(path.resolve(explicitPath));
     if (view) return view;
-    checkedPaths.add(file);
   }
 
   if (!managed || cleanThreadId) {
     const sessionsRoot = path.join(resolveCodexHome(env), 'sessions');
     const files = collectCodexRolloutFiles(sessionsRoot).sort((a, b) => b.mtimeMs - a.mtimeMs);
-    if (cleanThreadId) {
+    if (id) {
+      const suffixMatches = [];
       for (const file of files) {
-        if (checkedPaths.has(file.path) || !matchesThread(file.name)) continue;
-        const view = readCodexRollout(file.path, cleanThreadId);
+        if (checkedPaths.has(file.path)) continue;
+        const filename = file.name.toLowerCase();
+        if (!filename.startsWith('rollout-') || !filename.endsWith(suffix)) continue;
+        if (matchesStandardName(filename) || (!managed && filename === legacyName)) {
+          const view = readCandidate(file.path);
+          if (view) return view;
+        } else if (!managed) {
+          suffixMatches.push(file.path);
+        }
+      }
+      for (const file of suffixMatches) {
+        const view = readCandidate(file);
         if (view) return view;
-        checkedPaths.add(file.path);
       }
     }
 
