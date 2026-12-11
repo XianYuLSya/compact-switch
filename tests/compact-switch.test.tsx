@@ -459,12 +459,12 @@ test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，
   const docsSchema = {
     type: 'array',
     items: { type: 'string' },
-    description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+    description: '追加文档或地图，每项写「用途: 路径」。同路径更新用途，[] 清空。',
   }
   const goalSchema = { type: 'string', description: '一句话核心目标，可选；省略保留已存，空串清除' }
   const keepSchema = {
     type: 'string',
-    description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+    description: '整段替换，省略保留，空串清除。简记用户决定、版本、回执键、待答 ID 和下一步，路径标用途，勿抄正文',
   }
   expect(published).toEqual({
     compact: {
@@ -472,7 +472,7 @@ test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，
       properties: {
         role: roleSchema,
         docs: docsSchema,
-        replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
+        replaceDocs: { ...docsSchema, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' },
         goal: goalSchema,
         keep: keepSchema,
       },
@@ -482,7 +482,7 @@ test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，
       properties: {
         role: roleSchema,
         docs: docsSchema,
-        replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
+        replaceDocs: { ...docsSchema, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' },
         goal: goalSchema,
         keep: keepSchema,
         restore: { type: 'boolean', description: '取回已保存内容' },
@@ -908,6 +908,10 @@ test('支持中英文角色、分批记录 docs 按路径去重更新与清空�
   expect(updated).toContain('当前卡: next.md')
   expect(updated).not.toContain('期1')
   expect(updated).toContain('完成极简指针改造')
+  const links = ['回执: https://example.invalid/jobs/K17', '结果: https://example.invalid/jobs/k17',
+    'https://a.invalid:8443/entry', 'https://b.invalid:8443/entry']
+  await status($, { replaceDocs: links })
+  expect(await status($, { restore: true })).toContain(links.join('\n'))
   // 支持逐项清空，全空后恢复为空且回到首次提示
   expect(await status($, { role: '', docs: [], goal: '', keep: '' })).toBe('已保存')
   expect(await status($, { restore: true })).toBe('')
@@ -1041,6 +1045,9 @@ test('prompt.compose 只读状态栏用量，不在组装提示时要上下文�
   expect(world.breakdowns.length).toBeGreaterThan(0)
   expect(world.breakdowns.every(detail => detail === undefined)).toBe(true)
   world.breakdowns.length = 0
+  await $.tool.call({ tool: STATUS, keep: '用户决定离线，版本 r7，回执 K17，待答 Q9' })
+  await $.tool.call({ tool: STATUS, restore: true })
+  expect(world.breakdowns).toEqual([undefined, undefined])
   await $.tool.call({ tool: STATUS })
   expect(world.breakdowns).toContain('summary')
 })

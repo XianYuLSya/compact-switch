@@ -174,6 +174,59 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
   assertWireReply(await call('compact_switch_status', {}), '未保存');
 });
 
+test('stage changes retain valid links, user decisions and receipt keys without duplicating history', async t => {
+  const home = testDirectory(t, 'cs-stage-');
+  const links = ['回执: https://example.invalid/jobs/K17', '结果: https://example.invalid/jobs/k17',
+    'https://a.invalid:8443/entry', 'https://b.invalid:8443/entry'];
+  const keep = '用户决定仅离线，版本 r7，回执 K17，待答 Q9';
+  for (const host of ['antigravity', 'codex']) {
+    const env = { HOME: home, USERPROFILE: home, ANTIGRAVITY_CONVERSATION_ID: 'stage', CODEX_THREAD_ID: 'stage' };
+    const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', host] });
+    const status = async args => (await runtime.handleToolCall('compact_switch_status', args)).content[0].text;
+    await status({ role: '验收员', goal: '验收导出功能', docs: ['约定: spec.md', '旧计划: plan.md'], keep });
+    await status({ docs: ['新约定: spec.md', '进度: progress.md'] });
+    assert.match(await status({ restore: true }), /新约定: spec.md\n旧计划: plan.md\n进度: progress.md/);
+    const result = await status({ replaceDocs: ['新约定: spec.md', ...links, links[0]], restore: true });
+    assert.equal(result, ['【角色】\n验收员', '【文档与地图】\n新约定: spec.md\n' + links.join('\n'),
+      '【目标】\n验收导出功能', '【补充】\n' + keep].join('\n\n'));
+    assert.equal(await status({ keep: '先接 K17', restore: true }), result.replace(keep, '先接 K17'));
+  }
+});
+
+test('Codex lookup stops at foreign metadata and preserves split UTF-8, events and checkpoint indexes', t => {
+  const home = testDirectory(t, 'cs-rollout-');
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: home };
+  const dir = path.join(home, 'sessions');
+  fs.mkdirSync(dir);
+  const other = path.join(dir, 'foreign.jsonl');
+  const file = path.join(dir, 'renamed.jsonl');
+  const meta = id => JSON.stringify({ type: 'session_meta', payload: { id, cwd: home } });
+  const header = '\uFEFF' + meta('original') + '\r\n\nbad-json\r\n';
+  const start = '{"type":"event_msg","payload":{"type":"user_message","message":"';
+  const padding = ' '.repeat(8191 - Buffer.byteLength(header + start));
+  const request = '回执🧭';
+  const body = header + padding + start + request + '"}}' +
+    ' '.repeat(70000) + '\r\n{"type":"compacted"}\n' +
+    JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 987 } } } });
+  fs.writeFileSync(file, body);
+  fs.writeFileSync(other, meta('other') + '\n' + 'z'.repeat(200000));
+  fs.utimesSync(file, 1, 1);
+  const reads = t.mock.method(fs, 'readSync');
+  const view = inspectCodexTranscript({ threadId: 'original', cwd: home, env });
+  const bytes = reads.mock.calls.reduce((sum, c) => sum + c.result, 0);
+  assert.ok(bytes > Buffer.byteLength(body) && bytes <= Buffer.byteLength(body) + 8192);
+  assert.equal(view.path, file);
+  assert.equal(view.bytes, Buffer.byteLength(body));
+  assert.equal(view.lineCount, 5);
+  assert.equal(view.firstUserRequest, request);
+  assert.equal(view.latestContextTokens, 987);
+  assert.deepEqual(view.confirmedCheckpoints, [{ stepIndex: 3, id: 'record:3' }]);
+  assert.deepEqual(inspectCodexTranscript({ explicitPath: file, env }), view);
+  fs.writeFileSync(other, '\n'.repeat(30) + meta('late'));
+  assert.equal(inspectCodexTranscript({ threadId: 'late', env }).exists, false);
+});
+
+
 test('missing custom entry follows the routing index only on a safe missing path', t => {
   const home = testDirectory(t, 'cs-entry-');
   const skill = path.join(home, 'skill');
@@ -259,12 +312,12 @@ test('running stdio server reloads core, runtime, and card changes without a res
   const docsSchema = {
     type: 'array',
     items: { type: 'string' },
-    description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+    description: '追加文档或地图，每项写「用途: 路径」。同路径更新用途，[] 清空。',
   };
   const goalSchema = { type: 'string', description: '一句话核心目标，可选；省略保留已存，空串清除' };
   const keepSchema = {
     type: 'string',
-    description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+    description: '整段替换，省略保留，空串清除。简记用户决定、版本、回执键、待答 ID 和下一步，路径标用途，勿抄正文',
   };
   assert.deepEqual(published.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })), [
     {
@@ -275,7 +328,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
         properties: {
           role: roleSchema,
           docs: docsSchema,
-          replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
+          replaceDocs: { ...docsSchema, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' },
           goal: goalSchema,
           keep: keepSchema,
           restore: { type: 'boolean', description: '取回已保存内容' },
@@ -290,7 +343,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
         properties: {
           role: roleSchema,
           docs: docsSchema,
-          replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
+          replaceDocs: { ...docsSchema, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' },
           goal: goalSchema,
           keep: keepSchema,
         },
@@ -1062,6 +1115,13 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
       error => error.status === 1 && error.stderr.includes('--doc') && !error.stderr.includes(home));
     assert.deepEqual(fs.readFileSync(session), before);
   }
+  for (const args of [['save', '--keep', '--clear-docs', '--doc', 'bad.md'],
+    ['save', '--clear-docs', '--docs', 'bad.md'], ['save', '--clear-docs', '--keep'],
+    ['save', '--goal', '--doc', 'bad.md'], ['svae', '--keep', 'bad', '--clear-docs']]) {
+    assert.throws(() => cli(...args), error => error.status === 1 && !error.stderr.includes(home));
+    assert.deepEqual(fs.readFileSync(session), before);
+  }
+  assert.match(cli('save', '--keep=--原话', '--restore'), /--原话/);
   assert.equal(saved.goal, original);
   assert.equal(saved.hasBoard, true);
   assert.equal(saved.conversationId, undefined);
@@ -1413,8 +1473,13 @@ test('role, docs, board and paused status writes return only the save acknowledg
   };
   const runtime = createMcpRuntime(core, { env, cwd: home, argv: ['--host', 'antigravity'] });
   const status = args => runtime.handleToolCall('compact_switch_status', args);
+  const readFile = t.mock.method(fs, 'readFileSync');
+  const opened = t.mock.method(fs, 'openSync');
   for (const args of [{ role: 'boss', board }, { role: 'boss' }, { docs: ['工单: docs/task.md'] }, { board }, { paused: true }]) {
     assert.deepEqual(await status(args), { content: [{ type: 'text', text: '已保存' }] });
+  }
+  for (const method of [readFile, opened]) {
+    assert.ok(!method.mock.calls.some(call => [card, board].includes(call.arguments[0])));
   }
   const recovery = await status({ role: 'boss', restore: true });
   assert.ok(recovery.content[0].text.includes(`${core.ROLE_MARK}\nboss（角色卡: ${card.replaceAll('\\', '/')}）`));
@@ -1681,16 +1746,11 @@ test('the same FutureAide agent gets fresh first-turn state for a different run 
   fs.mkdirSync(rolloutDir);
   const foreign = path.join(rolloutDir, 'rollout-2026-11-30T08-10-00-other-own-new-thread.jsonl');
   fs.writeFileSync(foreign, JSON.stringify({ type: 'session_meta', payload: { id: 'foreign-thread', cwd: tmp } }) + '\n');
-  let foreignReads = 0;
-  const readFile = fs.readFileSync;
-  t.mock.method(fs, 'readFileSync', (file, ...options) => {
-    if (file === foreign) foreignReads += 1;
-    return readFile(file, ...options);
-  });
+  const open = t.mock.method(fs, 'openSync');
   assert.equal(inspectCodexTranscript({ cwd: tmp, env: next }).exists, false);
   assert.equal(inspectCodexTranscript({ explicitPath: foreign, cwd: tmp, env: next }).exists, false);
   assert.doesNotMatch(await restore(), /OLD KEEP/);
-  assert.equal(foreignReads, 0);
+  assert.ok(!open.mock.calls.some(call => call.arguments[0] === foreign));
 });
 
 test('managed stdio isolates recovery by member and task on a reused native session', t => {

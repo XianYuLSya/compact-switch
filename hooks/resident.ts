@@ -51,14 +51,17 @@ export function docPathKey(entry: string): string {
     if (ch !== ':' && ch !== '：') continue
     const isDrive = ch === ':' && i === 1 && /^[A-Za-z]$/.test(text[0] ?? '') && (text[2] === '/' || text[2] === '\\')
     const isScheme = ch === ':' && text.slice(i, i + 3) === '://'
-    if (isDrive || isScheme) continue
+    if (isScheme) break
+    if (isDrive) continue
     const rest = text.slice(i + 1).trim()
     if (rest) {
       candidate = rest
       break
     }
   }
-  return candidate.replace(/^["'`]|["'`]$/g, '').replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+  candidate = candidate.replace(/^["'`]|["'`]$/g, '')
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(candidate)) return candidate
+  return candidate.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
 }
 
 export function normalizeDocs(value: unknown): { docs: string[] } | { problem: string } {
@@ -99,7 +102,7 @@ export function mergeDocs(existing: readonly string[] | undefined, incoming: unk
  */
 export const HINT =
   `压缩开关：首次使用请先用 ToolSearch 载入 ${TOOL_STATUS} 存极简三要素（role 角色、docs「用途: 路径」列表、goal 一句话目标），` +
-  `可分批记录也可跳过；空白项不显示。后续可随时补充 keep/docs，旧记录无用时自调 ${TOOL_COMPACT} 压缩，禁让用户执行 /compact。`
+  `可分批记录或跳过。docs 追加，replaceDocs 换入口，keep 整段替换。旧记录无用时自调 ${TOOL_COMPACT} 压缩，禁让用户执行 /compact。`
 
 const FOOT =
   `压缩开关：用 ${TOOL_STATUS} 补充或取回，用 ${TOOL_COMPACT} 自动压缩（用前先 ToolSearch 载入）；禁让用户执行 /compact。`

@@ -497,10 +497,10 @@ const ROLE_SCHEMA = {
 const DOCS_SCHEMA = {
   type: 'array',
   items: { type: 'string' },
-  description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+  description: '追加文档或地图，每项写「用途: 路径」。同路径更新用途，[] 清空。',
 }
 
-const REPLACE_DOCS_SCHEMA = { ...DOCS_SCHEMA, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' }
+const REPLACE_DOCS_SCHEMA = { ...DOCS_SCHEMA, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' }
 
 const GOAL_SCHEMA = {
   type: 'string',
@@ -509,7 +509,7 @@ const GOAL_SCHEMA = {
 
 const KEEP_SCHEMA = {
   type: 'string',
-  description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+  description: '整段替换，省略保留，空串清除。简记用户决定、版本、回执键、待答 ID 和下一步，路径标用途，勿抄正文',
 }
 
 const COMPACT_SCHEMA = {
@@ -647,7 +647,7 @@ export const register: Register = on => {
       e.goal === undefined && e.keep === undefined && !writesBoard) {
       return { result: SAVED }
     }
-    const usage = await readWatermark($, true)
+    const usage = await readWatermark($, e.restore !== true && !changesSnapshot)
     const warning = watermarkNotice(usage)
     if (e.restore === true || changesSnapshot) {
       if (e.restore !== true) return { result: [warning, SAVED].filter(Boolean).join('\n\n') }

@@ -184,16 +184,16 @@ const roleSchema = {
 const docsSchema = {
   type: 'array',
   items: { type: 'string' },
-  description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
+  description: '追加文档或地图，每项写「用途: 路径」。同路径更新用途，[] 清空。',
 };
-const replaceDocsSchema = { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' };
+const replaceDocsSchema = { ...docsSchema, description: '换阶段列全有效入口（含沿用项），每项写「用途: 路径」。与 docs 互斥，[] 清空。' };
 const goalSchema = {
   type: 'string',
   description: '一句话核心目标，可选；省略保留已存，空串清除',
 };
 const keepSchema = {
   type: 'string',
-  description: '后续自增的极简补充，不限字数但须极简，文中路径须写明用途、禁抄大段正文，可选；省略保留已存，空串清除',
+  description: '整段替换，省略保留，空串清除。简记用户决定、版本、回执键、待答 ID 和下一步，路径标用途，勿抄正文',
 };
 const MODEL_TOOLS = [
   {
@@ -867,10 +867,7 @@ export function createMcpRuntime(core, {
           return { state, ...recovery };
       };
       const { state, snapshot } = writesState ? core.withSessionRoute(convId, env, host, readOrUpdate) : readOrUpdate();
-      const resident = buildResidentPayload(core.applyRecoverySnapshot(state, snapshot), env, {
-        restore: args.restore === true,
-        transcript, workspaceRoot,
-      });
+      const recovery = core.applyRecoverySnapshot(state, snapshot);
       const missed = host === 'antigravity' && !singleTurnCli && core.isAppConversationId(convId)
         ? core.claimAppCompactMiss({ conversationId: convId, env })
         : '';
@@ -880,11 +877,13 @@ export function createMcpRuntime(core, {
       // A live interactive Claude process cannot be compacted from here, so the warning must not ask for compact.
       const live = host === 'claude' && !managed && !singleTurnCli && hasRealSessionId &&
         Boolean(core.findLiveClaudeSessionHolder?.({ id: convId, env }));
-      const warning = highContextWarning(resident.currentContextTokens, host, transcript.contextWindowTokens, env, false, live);
+      const current = core.currentContextTokens(recovery, transcript);
+      const warning = highContextWarning(current, host, transcript.contextWindowTokens, env, false, live);
       const reply = text => ({ content: [{ type: 'text', text: [warning, missed, text].filter(Boolean).join('\n\n') }] });
       if (writesState && args.restore !== true && args.diagnose !== true) {
         return reply(saved);
       }
+      const resident = buildResidentPayload(recovery, env, { transcript, workspaceRoot });
       if (args.restore === true) return reply(resident.text);
       if (args.diagnose !== true) return reply(resident.text || unsaved);
       const status = formatStatusReport(host, state, transcript, resident) +
@@ -974,7 +973,7 @@ export function createMcpRuntime(core, {
       host,
       conversationId: convId,
       slashCommand: pending?.slashCommand || slashCommand,
-      handoverPrompt: buildHandoverPrompt({ conversationId: convId, state, env, workspaceRoot }),
+      handoverPrompt: buildHandoverPrompt({ conversationId: convId, state, env, workspaceRoot, resident }),
       keepChars,
       residentChars: resident.totalChars,
       contextTokens: transcript.latestContextTokens,

@@ -30,36 +30,48 @@ import {
 
 function parseArgs(argv) {
   const [cmd = 'status', ...rest] = argv;
+  if (!['status', 'save', 'restore', 'handover', 'finish-handover', 'reconcile-handover'].includes(cmd)) {
+    process.stderr.write('Unknown command. Use status, save, restore or handover.\n');
+    process.exit(1);
+  }
   const opts = { cmd };
   for (let i = 0; i < rest.length; i += 1) {
-    const a = rest[i];
-    if (a === '--host') opts.host = rest[++i];
-    else if (a === '--id') opts.id = rest[++i];
-    else if (a === '--from') opts.from = rest[++i];
-    else if (a === '--to') opts.to = rest[++i];
-    else if (a === '--role') opts.role = rest[++i];
-    else if (a === '--doc') {
-      const value = rest[++i];
-      if (value === undefined || value.startsWith('--')) {
-        process.stderr.write('--doc 后须提供文档路径，例如「用途: docs/任务.md」。\n');
+    const arg = rest[i];
+    const inline = /^(--(?:role|board|goal|keep|constraint|title|model))=([\s\S]*)$/.exec(arg);
+    const a = inline ? inline[1] : arg;
+    const value = () => {
+      if (inline) return inline[2];
+      const next = rest[++i];
+      if (next === undefined || next.startsWith('--')) {
+        process.stderr.write(`${a} 后须提供值。\n`);
         process.exit(1);
       }
-      (opts.docs ??= []).push(value);
-    }
+      return next;
+    };
+    if (a === '--host') opts.host = value();
+    else if (a === '--id') opts.id = value();
+    else if (a === '--from') opts.from = value();
+    else if (a === '--to') opts.to = value();
+    else if (a === '--role') opts.role = value();
+    else if (a === '--doc') (opts.docs ??= []).push(value());
     else if (a === '--clear-docs') { opts.docs = []; opts.clearDocs = true; }
-    else if (a === '--board') opts.board = rest[++i];
-    else if (a === '--goal') opts.goal = rest[++i];
-    else if (a === '--keep') opts.keep = rest[++i];
-    else if (a === '--constraint') (opts.constraints ??= []).push(rest[++i]);
+    else if (a === '--board') opts.board = value();
+    else if (a === '--goal') opts.goal = value();
+    else if (a === '--keep') opts.keep = value();
+    else if (a === '--constraint') (opts.constraints ??= []).push(value());
     else if (a === '--clear-constraints') opts.constraints = [];
-    else if (a === '--title') opts.title = rest[++i];
-    else if (a === '--model') opts.model = rest[++i];
-    else if (a === '--cleanup-old') opts.cleanupOld = rest[++i];
+    else if (a === '--title') opts.title = value();
+    else if (a === '--model') opts.model = value();
+    else if (a === '--cleanup-old') opts.cleanupOld = value();
     else if (a === '--archive-current') opts.archiveCurrent = true;
     else if (a === '--delete' || a === '--delete-current') opts.cleanupOld = 'delete';
     else if (a === '--keep-current') opts.cleanupOld = 'keep';
-    else if (a === '--keep-archived' || a === '--max-archived') opts.maxArchived = rest[++i];
+    else if (a === '--keep-archived' || a === '--max-archived') opts.maxArchived = value();
     else if (a === '--restore') opts.restore = true;
+    else {
+      process.stderr.write('无法识别参数。文档用 --doc 逐条传入，替换时先加 --clear-docs。\n');
+      process.exit(1);
+    }
   }
   return opts;
 }
@@ -233,7 +245,4 @@ if (opts.cmd === 'restore' || opts.restore) {
     env: process.env,
   });
   process.stdout.write(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
-} else {
-  process.stderr.write('Unknown command. Use status, save, restore or handover.\n');
-  process.exit(1);
 }

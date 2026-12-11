@@ -17,7 +17,7 @@ export const DOCS_MARK = '【文档与地图】';
 export const GOAL_MARK = '【目标】';
 export const KEEP_MARK = '【补充】';
 export const CONSTRAINTS_MARK = '【用户硬约束与禁做项】';
-export const INIT_HINT = '压缩开关：首次使用请先调 compact_switch_status 存极简三要素（role 角色、docs「用途: 路径」列表、goal 一句话目标），可分批记录也可跳过；空白项不显示，后续可随时补充 keep/docs。';
+export const INIT_HINT = '压缩开关：首次使用请先调 compact_switch_status 存极简三要素（role 角色、docs「用途: 路径」列表、goal 一句话目标），可分批记录或跳过。docs 追加，replaceDocs 换入口，keep 整段替换。';
 const LEGACY_GOAL_MARK = '【本会话不可丢失的总目标】';
 const LEGACY_KEEP_MARK = '【压缩前要求原样保留的话】';
 export const BOARD_LIMIT = 1500;
@@ -190,14 +190,17 @@ export function docPathKey(entry) {
     if (ch !== ':' && ch !== '：') continue;
     const isDrive = ch === ':' && i === 1 && /^[A-Za-z]$/.test(text[0]) && (text[2] === '/' || text[2] === '\\');
     const isScheme = ch === ':' && text.slice(i, i + 3) === '://';
-    if (isDrive || isScheme) continue;
+    if (isScheme) break;
+    if (isDrive) continue;
     const rest = text.slice(i + 1).trim();
     if (rest) {
       candidate = rest;
       break;
     }
   }
-  candidate = candidate.replace(/^["'`]|["'`]$/g, '').replaceAll('\\', '/').replace(/\/+$/, '');
+  candidate = candidate.replace(/^["'`]|["'`]$/g, '');
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(candidate)) return candidate;
+  candidate = candidate.replaceAll('\\', '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? candidate.toLowerCase() : candidate;
 }
 
@@ -364,7 +367,7 @@ function expandHomePath(raw, home) {
   * - Strips optional UTF-8 BOM (`\uFEFF`)
   * - Never throws (returns `{ ok: false, error }` on missing, directory, or permission errors)
   */
-export function safeReadTextFile(filePath, rootPath, { versioned = false } = {}) {
+export function safeReadTextFile(filePath, rootPath, { versioned = false, firstNonblankLine = false } = {}) {
   if (!filePath || typeof filePath !== 'string') {
     return { ok: false, error: '路径为空' };
   }
@@ -380,6 +383,17 @@ export function safeReadTextFile(filePath, rootPath, { versioned = false } = {})
     const st = fs.statSync(filePath);
     if (!st.isFile()) {
       return { ok: false, error: st.isDirectory() ? '路径是目录而非文件' : '路径不是普通文件' };
+    }
+    if (firstNonblankLine) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        for (const line of utf8Lines(fd, st.size)) {
+          if (line.trim()) return { ok: true, text: line.trimStart(), size: st.size };
+        }
+        return { ok: true, text: '', size: st.size };
+      } finally {
+        fs.closeSync(fd);
+      }
     }
     const raw = fs.readFileSync(filePath);
     return { ok: true, text: raw.toString('utf8').replace(/^\uFEFF/, ''), size: st.size,
@@ -3091,15 +3105,35 @@ function collectCodexRolloutFiles(dir, out = []) {
   return out;
 }
 
-function peekCodexRolloutMeta(filePath) {
-  const readRes = safeReadTextFile(filePath);
-  if (!readRes.ok) return null;
-  const lines = readRes.text.split(/\r?\n/);
+// Stop after the requested lines, even when the rest of a rollout is large.
+// Keep partial UTF-8 characters and partial JSON records across chunk boundaries.
+function* utf8Lines(fd, size) {
+  const buffer = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+  const decoder = new TextDecoder();
+  let tail = '';
+  let pos = 0;
+  while (pos < size) {
+    const count = fs.readSync(fd, buffer, 0, Math.min(pos ? buffer.length : 8192, size - pos), pos);
+    if (!count) break;
+    pos += count;
+    const lines = decoder.decode(buffer.subarray(0, count), { stream: true }).split('\n');
+    lines[0] = tail + lines[0];
+    tail = lines.pop();
+    for (const line of lines) yield line.endsWith('\r') ? line.slice(0, -1) : line;
+  }
+  tail += decoder.decode();
+  if (tail) yield tail;
+}
+
+function peekCodexRolloutMeta(lines) {
+  const prefix = [];
   let threadId = '';
   let cwd = '';
-  const limit = Math.min(lines.length, 30);
-  for (let i = 0; i < limit; i += 1) {
-    const line = lines[i]?.trim();
+  while (prefix.length < 30) {
+    const next = lines.next();
+    if (next.done) break;
+    prefix.push(next.value);
+    const line = next.value.trim();
     if (!line) continue;
     try {
       const obj = JSON.parse(line);
@@ -3114,7 +3148,30 @@ function peekCodexRolloutMeta(filePath) {
       continue;
     }
   }
-  return { threadId, cwd, readRes };
+  return { threadId, cwd, prefix };
+}
+
+function readCodexRollout(targetPath, threadId, matchMeta) {
+  let fd;
+  try {
+    if (!fs.statSync(targetPath).isFile()) return;
+    fd = fs.openSync(targetPath, 'r');
+    const { size } = fs.fstatSync(fd);
+    const lines = utf8Lines(fd, size);
+    if (!matchMeta) return parseCodexRollout(targetPath, threadId, size, lines);
+    const meta = peekCodexRolloutMeta(lines);
+    if (!matchMeta(meta)) return;
+    // Reuse the probe and the same open file for the complete event history.
+    function* allLines() {
+      yield* meta.prefix;
+      yield* lines;
+    }
+    return parseCodexRollout(targetPath, threadId, size, allLines());
+  } catch (error) {
+    if (!error.code) throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /**
@@ -3141,8 +3198,6 @@ export function inspectCodexTranscript({
         ? resolveFutureAideTurnSession(env, 'codex').sessionId || ''
         : env.CODEX_THREAD_ID?.trim() || '';
 
-  let targetPath = '';
-  let readRes = null;
   const matchesThread = (name) => {
     if (!cleanThreadId) return false;
     const filename = name.toLowerCase();
@@ -3153,78 +3208,60 @@ export function inspectCodexTranscript({
   };
 
   if (typeof explicitPath === 'string' && explicitPath && (!managed || matchesThread(path.basename(explicitPath)))) {
-    const res = safeReadTextFile(path.resolve(explicitPath));
-    if (res.ok) {
-      targetPath = path.resolve(explicitPath);
-      readRes = res;
-    }
+    const view = readCodexRollout(path.resolve(explicitPath), cleanThreadId);
+    if (view) return view;
   }
 
-  if (!readRes && (!managed || cleanThreadId)) {
+  if (!managed || cleanThreadId) {
     const sessionsRoot = path.join(resolveCodexHome(env), 'sessions');
     const files = collectCodexRolloutFiles(sessionsRoot).sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-    if (cleanThreadId) {
-      const matched = files.find(f => matchesThread(f.name));
-      if (matched) {
-        const res = safeReadTextFile(matched.path);
-        if (res.ok) {
-          targetPath = matched.path;
-          readRes = res;
-        }
-      }
+    const matched = cleanThreadId && files.find(f => matchesThread(f.name));
+    if (matched) {
+      const view = readCodexRollout(matched.path, cleanThreadId);
+      if (view) return view;
     }
 
-    if (!readRes && !managed && (cleanThreadId || cwd)) {
+    if (!managed && (cleanThreadId || cwd)) {
       const wantCwd = normalizePathKey(cwd);
-      const scanLimit = Math.min(files.length, 35);
-      for (let i = 0; i < scanLimit; i += 1) {
-        const peeked = peekCodexRolloutMeta(files[i].path);
-        if (!peeked) continue;
-        if (cleanThreadId && peeked.threadId && peeked.threadId === cleanThreadId) {
-          targetPath = files[i].path;
-          readRes = peeked.readRes;
-          break;
-        }
-        if (!cleanThreadId && peeked.cwd && normalizePathKey(peeked.cwd) === wantCwd) {
-          targetPath = files[i].path;
-          readRes = peeked.readRes;
-          break;
-        }
+      const matchesMeta = meta => cleanThreadId ? meta.threadId === cleanThreadId
+        : meta.cwd && normalizePathKey(meta.cwd) === wantCwd;
+      for (const file of files.slice(0, 35)) {
+        const view = readCodexRollout(file.path, cleanThreadId, matchesMeta);
+        if (view) return view;
       }
     }
   }
 
-  if (!targetPath || !readRes) {
-    return {
-      exists: false,
-      host: 'codex',
-      threadId: cleanThreadId || undefined,
-      path: '',
-      bytes: 0,
-      lineCount: 0,
-      lastStepIndex: -1,
-      latestContextTokens: 0,
-      maxContextTokensSeen: 0,
-      firstUserRequest: '',
-      hasExplicitCompactStep: false,
-      hasCompletedCompaction: false,
-      lastCompactStepIndex: -1,
-      model: undefined,
-      cwd: undefined,
-      lastStepType: undefined,
-      lastStepStatus: undefined,
-      lastStepHasToolCalls: false,
-      lastStepCreatedAtMs: 0,
-      terminalStepIndex: -1,
-      terminalCreatedAtMs: 0,
-      activeTurnId: undefined,
-      terminalTurnId: undefined,
-      lifecycleEvents: [],
-    };
-  }
+  return {
+    exists: false,
+    host: 'codex',
+    threadId: cleanThreadId || undefined,
+    path: '',
+    bytes: 0,
+    lineCount: 0,
+    lastStepIndex: -1,
+    latestContextTokens: 0,
+    maxContextTokensSeen: 0,
+    firstUserRequest: '',
+    hasExplicitCompactStep: false,
+    hasCompletedCompaction: false,
+    lastCompactStepIndex: -1,
+    model: undefined,
+    cwd: undefined,
+    lastStepType: undefined,
+    lastStepStatus: undefined,
+    lastStepHasToolCalls: false,
+    lastStepCreatedAtMs: 0,
+    terminalStepIndex: -1,
+    terminalCreatedAtMs: 0,
+    activeTurnId: undefined,
+    terminalTurnId: undefined,
+    lifecycleEvents: [],
+  };
+}
 
-  const lines = readRes.text.split(/\r?\n/).filter(Boolean);
+function parseCodexRollout(targetPath, cleanThreadId, bytes, lines) {
+  let lineCount = 0;
   let resolvedThreadId = cleanThreadId || undefined;
   let resolvedCwd;
   let lastStepIndex = -1;
@@ -3254,10 +3291,12 @@ export function inspectCodexTranscript({
     if (completed) latestContextTokens = 0;
   }
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
+  for (const line of lines) {
+    if (!line) continue;
+    const idx = lineCount++;
     let entry;
     try {
-      entry = JSON.parse(lines[idx]);
+      entry = JSON.parse(line);
     } catch {
       continue;
     }
@@ -3387,8 +3426,8 @@ export function inspectCodexTranscript({
     threadId: resolvedThreadId,
     cwd: resolvedCwd,
     path: targetPath,
-    bytes: readRes.size ?? Buffer.byteLength(readRes.text, 'utf8'),
-    lineCount: lines.length,
+    bytes,
+    lineCount,
     lastStepIndex,
     latestContextTokens,
     preCompactContextTokens,
@@ -3775,13 +3814,13 @@ export function buildWorkspaceRecovery(state, env = process.env, {
       if (cardRes.ok) {
         pointers.push(`角色卡: ${formatPath(roleFiles.rolePath, roleFiles.skillRoot)}`);
         if (board) {
-          const boardRes = safeReadTextFile(board);
+          const boardRes = safeReadTextFile(board, undefined, { firstNonblankLine: true });
           if (boardRes.ok) {
-            const firstLine = boardRes.text.trimStart().split(/\r?\n/, 1)[0];
+            const firstLine = boardRes.text;
             const stage = /-(grill|plan|doing|end)(?=阶段|[^\p{L}\p{N}_-]|$)/u.exec(firstLine)?.[1];
             if (stage) {
               const stagePath = path.join(roleFiles.skillRoot, 'team', slug, `${stage}.md`);
-              const stageRes = safeReadTextFile(stagePath, roleFiles.skillRoot);
+              const stageRes = safeReadTextFile(stagePath, roleFiles.skillRoot, { firstNonblankLine: true });
               if (stageRes.ok && stageRes.text.trim()) {
                 pointers.push(`当前关: ${formatPath(stagePath, roleFiles.skillRoot)}`);
                 hasStage = true;
@@ -3825,7 +3864,6 @@ export function buildResidentPayload(state, env = process.env, {
 } = {}) {
   const blocks = [];
   const parts = [];
-  const recorded = state.lastRecoveryTokenUsage;
 
   const workspace = buildWorkspaceRecovery(state, env, { includePaths: includeWorkspacePaths, workspaceRoot });
   blocks.push(...workspace.blocks);
@@ -3857,13 +3895,17 @@ export function buildResidentPayload(state, env = process.env, {
     parts.push({ label: '续跑指令', chars: [...customContinue].length, ok: true });
   }
 
+  const fullText = blocks.join('\n\n');
+  return { text: fullText, parts, totalChars: [...fullText].length, currentContextTokens: currentContextTokens(state, transcript) };
+}
+
+export function currentContextTokens(state, transcript) {
+  const recorded = state.lastRecoveryTokenUsage;
   const recovery = recorded && !(transcript?.lastCompactStepIndex > recorded.observedStepIndex) ? recorded : undefined;
-  const current = recovery?.afterTokenStepIndex !== undefined &&
+  return recovery?.afterTokenStepIndex !== undefined &&
     !(transcript?.lastTokenStepIndex > recovery.afterTokenStepIndex)
     ? 0
-    : transcript?.latestContextTokens ?? state.lastContextTokens;
-  const fullText = blocks.join('\n\n');
-  return { text: fullText, parts, totalChars: [...fullText].length, currentContextTokens: current ?? 0 };
+    : transcript?.latestContextTokens ?? state.lastContextTokens ?? 0;
 }
 
 export function cleanContinuePrompt(continuePrompt) {
@@ -3885,8 +3927,8 @@ export function buildCompactSlashCommand({ host = 'antigravity', continuePrompt 
   return `/compact 摘要保留核心进展与待办。压缩后会自动恢复已保存的角色、文档路径、目标与补充，${tail}（切勿立即重复调 compact_switch_compact）。`;
 }
 
-export function buildHandoverPrompt({ conversationId, state, env = process.env, workspaceRoot }) {
-  const resident = buildResidentPayload(state, env, { includeContinuePrompt: true, workspaceRoot });
+export function buildHandoverPrompt({ conversationId, state, env = process.env, workspaceRoot,
+  resident = buildResidentPayload(state, env, { includeContinuePrompt: true, workspaceRoot }) }) {
   const ownerId = antigravityOwnerIdFor(conversationId);
   const adoptHint = ownerId
     ? `若原会话派有 FutureAide 团队成员且当前环境装有 \`futureaide_team\` 工具，首步可调用 \`futureaide_team({ action: "adopt", target: "${ownerId}" })\` 接管成员与黑板（未派团队或返回 \`agent-not-found\` 则忽略）。`
