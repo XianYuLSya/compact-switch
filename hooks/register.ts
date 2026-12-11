@@ -155,8 +155,9 @@ async function remember(
     }
     isChanged = true
   }
-  if (input.docs !== undefined) {
-    const merged = mergeDocs(next.docs, input.docs)
+  if (input.docs !== undefined && input.replaceDocs !== undefined) return { problem: 'docs 和 replaceDocs 请只传一项。' }
+  if (input.docs !== undefined || input.replaceDocs !== undefined) {
+    const merged = input.replaceDocs !== undefined ? mergeDocs([], input.replaceDocs) : mergeDocs(next.docs, input.docs)
     if ('problem' in merged) return { problem: merged.problem }
     next.docs = merged.docs
     isChanged = true
@@ -375,7 +376,7 @@ function refreshWaiting($: EngineInterface, id: string, input: Record<string, un
   return advance($, id, 'waiting', held => ({
     ...held,
     ...(input.role !== undefined ? { role: saved.role ?? null } : {}),
-    ...(input.docs !== undefined ? { docs: saved.docs ?? [] } : {}),
+    ...(input.docs !== undefined || input.replaceDocs !== undefined ? { docs: saved.docs ?? [] } : {}),
     ...(typeof input.keep === 'string' ? { keep: saved.keep ?? '' } : {}),
     ...(input.goal !== undefined ? { goal: saved.goal ?? null } : {}),
     ...(input.constraints !== undefined ? { constraints: saved.constraints ?? [] } : {}),
@@ -499,6 +500,8 @@ const DOCS_SCHEMA = {
   description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
 }
 
+const REPLACE_DOCS_SCHEMA = { ...DOCS_SCHEMA, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' }
+
 const GOAL_SCHEMA = {
   type: 'string',
   description: '一句话核心目标，可选；省略保留已存，空串清除',
@@ -514,6 +517,7 @@ const COMPACT_SCHEMA = {
   properties: {
     role: ROLE_SCHEMA,
     docs: DOCS_SCHEMA,
+    replaceDocs: REPLACE_DOCS_SCHEMA,
     goal: GOAL_SCHEMA,
     keep: KEEP_SCHEMA,
   },
@@ -524,6 +528,7 @@ const STATUS_SCHEMA = {
   properties: {
     role: ROLE_SCHEMA,
     docs: DOCS_SCHEMA,
+    replaceDocs: REPLACE_DOCS_SCHEMA,
     goal: GOAL_SCHEMA,
     keep: KEEP_SCHEMA,
     restore: {
@@ -624,7 +629,7 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__compact-switch__status' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: MAIN_ONLY }
-    const changesSnapshot = e.role !== undefined || e.docs !== undefined || e.goal !== undefined ||
+    const changesSnapshot = e.role !== undefined || e.docs !== undefined || e.replaceDocs !== undefined || e.goal !== undefined ||
       e.keep !== undefined || e.constraints !== undefined
     const writesBoard = e.board !== undefined
     const remembered = await writeSettings($, async () => {
@@ -638,7 +643,7 @@ export const register: Register = on => {
     if ('problem' in remembered) return { deny: remembered.problem }
     const saved = remembered.saved
     const now = await $.clock.now()
-    if (e.restore !== true && e.constraints !== undefined && e.role === undefined && e.docs === undefined &&
+    if (e.restore !== true && e.constraints !== undefined && e.role === undefined && e.docs === undefined && e.replaceDocs === undefined &&
       e.goal === undefined && e.keep === undefined && !writesBoard) {
       return { result: SAVED }
     }

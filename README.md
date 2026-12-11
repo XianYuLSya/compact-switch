@@ -12,11 +12,14 @@
 
 | 入口 | Agent 看到的内容 | 调用返回 |
 | --- | --- | --- |
-| MCP `compact_switch_status` / Claude SDK `mcp__compact-switch__status`（`role?`, `docs?`, `goal?`, `keep?`, `restore?`） | `首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容` | `已保存` / 极简指针卡 |
-| MCP `compact_switch_compact({ role?, docs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩续跑` | `停止后自动压缩续跑` |
-| Claude SDK `mcp__compact-switch__compact({ role?, docs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩` | `停止后自动压缩` |
+| MCP `compact_switch_status` / Claude SDK `mcp__compact-switch__status`（`role?`, `docs?`, `replaceDocs?`, `goal?`, `keep?`, `restore?`） | `首次使用先存极简三要素（role/docs/goal），可分批补充或跳过，也可取回已保存内容` | `已保存` / 极简指针卡 |
+| MCP `compact_switch_compact({ role?, docs?, replaceDocs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩续跑` | `停止后自动压缩续跑` |
+| Claude SDK `mcp__compact-switch__compact({ role?, docs?, replaceDocs?, goal?, keep? })` | `可选更新角色、文档路径、目标或极简补充，并自动压缩` | `停止后自动压缩` |
 
 - **极简三要素**：`role`（角色名，中英文均可）、`docs`（文档/地图路径数组，每条写明「用途: 路径」防压后不认识，自动追加并按路径去重，传 `[]` 清空）、`goal`（一句话目标）。
+- 换阶段用 `replaceDocs: ["目标: docs/目标.md", "当前卡: docs/任务.md"]` 一次替换并去重。需沿用的旧入口也要列出。`docs` 与 `replaceDocs` 只能传一项，任一传 `[]` 都会清空当前会话的文档指针。省略两项保留原列表，替换或清空均不会删除文档文件。Node MCP 收到互斥参数、无效文档列表或非字符串 `keep` 时会拒绝整次更新。
+- 命令行用 `save --doc "地图: docs/地图.md"` 追加，用 `save --clear-docs` 清空。要替换列表，用 `save --clear-docs --doc "当前卡: docs/任务.md"`，可连续传多个 `--doc`。只保留最后一个 `--clear-docs` 之后的条目。每个 `--doc` 须紧跟一个值，路径以 `--` 开头时请加用途前缀。
+- 在发起压缩前更新本阶段的入口。已派发的压缩可能在首次恢复时使用派发当时的快照，此后取回的是当前保存的列表。
 - **分批补充与跳过**：所有字段均可选，省略保留已存、空串（或 `docs: []`）清除，空白项不在恢复卡中显示。后续可随时通过 `keep` 补充极简要点（不死卡字数，但须极简且文中路径须写明用途、禁抄大段正文）。
 - 仅恢复四块精简指针（`【角色】` / `【文档与地图】` / `【目标】` / `【补充】`），不再灌入角色卡全文、看板正文或活图节选。旧会话遗留的 `constraints` 后台静默兼容恢复。
 

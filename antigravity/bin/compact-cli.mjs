@@ -38,8 +38,15 @@ function parseArgs(argv) {
     else if (a === '--from') opts.from = rest[++i];
     else if (a === '--to') opts.to = rest[++i];
     else if (a === '--role') opts.role = rest[++i];
-    else if (a === '--doc') (opts.docs ??= []).push(rest[++i]);
-    else if (a === '--clear-docs') opts.docs = [];
+    else if (a === '--doc') {
+      const value = rest[++i];
+      if (value === undefined || value.startsWith('--')) {
+        process.stderr.write('--doc 后须提供文档路径，例如「用途: docs/任务.md」。\n');
+        process.exit(1);
+      }
+      (opts.docs ??= []).push(value);
+    }
+    else if (a === '--clear-docs') { opts.docs = []; opts.clearDocs = true; }
     else if (a === '--board') opts.board = rest[++i];
     else if (a === '--goal') opts.goal = rest[++i];
     else if (a === '--keep') opts.keep = rest[++i];
@@ -119,7 +126,7 @@ if (opts.role !== undefined) {
   shouldSave = true;
 }
 if (opts.docs !== undefined) {
-  try { state.docs = mergeDocs(state.docs, opts.docs); }
+  try { state.docs = mergeDocs(opts.clearDocs ? [] : state.docs, opts.docs); }
   catch (error) {
     if (!(error instanceof TypeError)) throw error;
     process.stderr.write(`${error.message}\n`);

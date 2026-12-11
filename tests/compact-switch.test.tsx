@@ -472,6 +472,7 @@ test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，
       properties: {
         role: roleSchema,
         docs: docsSchema,
+        replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
         goal: goalSchema,
         keep: keepSchema,
       },
@@ -481,6 +482,7 @@ test('Claude 只公布精简四槽，status 原样保存和恢复极简指针，
       properties: {
         role: roleSchema,
         docs: docsSchema,
+        replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
         goal: goalSchema,
         keep: keepSchema,
         restore: { type: 'boolean', description: '取回已保存内容' },
@@ -900,6 +902,12 @@ test('支持中英文角色、分批记录 docs 按路径去重更新与清空�
   expect(await status($, { role: '../escape', goal: '不该覆盖' })).toContain('deny:')
   expect(await status($, { restore: true })).toContain('完成极简指针改造')
 
+  expect(await status($, { docs: [], replaceDocs: ['错误: bad.md'], goal: '错误' })).toContain('deny:')
+  expect(await status($, { replaceDocs: ['新卡: next.md', '当前卡: next.md'] })).toBe('已保存')
+  const updated = await status($, { restore: true })
+  expect(updated).toContain('当前卡: next.md')
+  expect(updated).not.toContain('期1')
+  expect(updated).toContain('完成极简指针改造')
   // 支持逐项清空，全空后恢复为空且回到首次提示
   expect(await status($, { role: '', docs: [], goal: '', keep: '' })).toBe('已保存')
   expect(await status($, { restore: true })).toBe('')

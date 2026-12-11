@@ -153,6 +153,21 @@ test('minimal pointer recovery supports Chinese/English roles, incremental docs 
   await assert.rejects(call('compact_switch_status', { role: '../escape', goal: '不应覆盖' }), /role/);
   assertWireReply(await call('compact_switch_status', { restore: true }), expected);
 
+  // A stage change is one validated write. Retain role and goal, never old paths.
+  await assert.rejects(call('compact_switch_status', { docs: [], replaceDocs: [], goal: 'bad' }), /replaceDocs/);
+  await assert.rejects(call('compact_switch_status', { replaceDocs: ['ok', 'a\nb'], keep: 'bad' }), /docs/);
+  for (const tool of ['compact_switch_status', 'compact_switch_compact']) {
+    await assert.rejects(call(tool, { replaceDocs: ['bad.md'], goal: 'bad', keep: 2 }), /keep/);
+    assertWireReply(await call('compact_switch_status', { restore: true }), expected);
+  }
+  const replaceDocs = ['任务: next.md', '当前任务: next.md'];
+  assertWireReply(await call('compact_switch_status', { replaceDocs, keep: 'K1' }), '已保存');
+  const stage = [core.ROLE_MARK + '\n示例角色', core.DOCS_MARK + '\n当前任务: next.md',
+    core.GOAL_MARK + '\n完成极简指针改造', core.KEEP_MARK + '\nK1'].join('\n\n');
+  assertWireReply(await call('compact_switch_status', { restore: true }), stage);
+  await call('compact_switch_compact', { mode: 'arm', replaceDocs: ['验收: check.md'] });
+  assertWireReply(await call('compact_switch_status', { restore: true }), stage.replace('当前任务: next.md', '验收: check.md'));
+
   // Clear all fields individually -> blank result
   assertWireReply(await call('compact_switch_status', { role: '', docs: [], goal: '', keep: '' }), '已保存');
   assertWireReply(await call('compact_switch_status', { restore: true }), '');
@@ -260,6 +275,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
         properties: {
           role: roleSchema,
           docs: docsSchema,
+          replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
           goal: goalSchema,
           keep: keepSchema,
           restore: { type: 'boolean', description: '取回已保存内容' },
@@ -274,6 +290,7 @@ test('running stdio server reloads core, runtime, and card changes without a res
         properties: {
           role: roleSchema,
           docs: docsSchema,
+          replaceDocs: { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' },
           goal: goalSchema,
           keep: keepSchema,
         },
@@ -1035,6 +1052,16 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
   const saved = JSON.parse(cli('save', '--role', '示例角色', '--doc', `参考单: ${original}`, '--board', board, '--goal', original, '--keep', original));
   assert.equal(saved.role, '示例角色');
   assert.deepEqual(saved.docs, [`参考单: ${original}`]);
+  const replaced = JSON.parse(cli('save', '--clear-docs', '--doc', '当前任务: next.md'));
+  assert.deepEqual(replaced.docs, ['当前任务: next.md']);
+  assert.equal(replaced.goal, original);
+  const session = core.sessionFilePath(id, env);
+  const before = fs.readFileSync(session);
+  for (const tail of [[], ['--goal', 'bad'], ['--doc', 'bad.md'], ['--clear-docs']]) {
+    assert.throws(() => cli('save', '--keep', 'bad', '--clear-docs', '--doc', ...tail),
+      error => error.status === 1 && error.stderr.includes('--doc') && !error.stderr.includes(home));
+    assert.deepEqual(fs.readFileSync(session), before);
+  }
   assert.equal(saved.goal, original);
   assert.equal(saved.hasBoard, true);
   assert.equal(saved.conversationId, undefined);
@@ -2451,8 +2478,8 @@ test('MCP server supports out-of-order LSP headers, io.modelcontextprotocol/ui, 
     assert.deepEqual(Object.fromEntries(modelTools.map(({ name, inputSchema }) => [
       name, Object.fromEntries(Object.entries(inputSchema.properties).map(([key, { type }]) => [key, type])),
     ])), {
-      compact_switch_status: { role: 'string', docs: 'array', goal: 'string', keep: 'string', restore: 'boolean' },
-      compact_switch_compact: { role: 'string', docs: 'array', goal: 'string', keep: 'string' },
+      compact_switch_status: { role: 'string', docs: 'array', replaceDocs: 'array', goal: 'string', keep: 'string', restore: 'boolean' },
+      compact_switch_compact: { role: 'string', docs: 'array', replaceDocs: 'array', goal: 'string', keep: 'string' },
     });
     for (const { description, inputSchema } of modelTools) {
       for (const value of [description, ...Object.values(inputSchema.properties).map(field => field.description)]) {

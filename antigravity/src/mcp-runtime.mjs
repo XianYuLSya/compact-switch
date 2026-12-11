@@ -186,6 +186,7 @@ const docsSchema = {
   items: { type: 'string' },
   description: '文档或地图路径数组，每条写明「用途: 路径」防压后不认识，可选；自动追加并按路径去重，传 [] 清除',
 };
+const replaceDocsSchema = { ...docsSchema, description: '换阶段时用此列表替换旧路径，不与 docs 同传。每项写「用途: 路径」。' };
 const goalSchema = {
   type: 'string',
   description: '一句话核心目标，可选；省略保留已存，空串清除',
@@ -203,6 +204,7 @@ const MODEL_TOOLS = [
       properties: {
         role: roleSchema,
         docs: docsSchema,
+        replaceDocs: replaceDocsSchema,
         goal: goalSchema,
         keep: keepSchema,
         restore: {
@@ -220,6 +222,7 @@ const MODEL_TOOLS = [
       properties: {
         role: roleSchema,
         docs: docsSchema,
+        replaceDocs: replaceDocsSchema,
         goal: goalSchema,
         keep: keepSchema,
       },
@@ -701,8 +704,15 @@ export function createMcpRuntime(core, {
     * Validate all incoming updates first so invalid fields never partially mutate or corrupt persisted state.
     */
   function applyUpdates(state, args) {
+    if (args.keep !== undefined && typeof args.keep !== 'string') {
+      throw new TypeError('keep 须为字符串，空串清除。');
+    }
     const constraints = args.constraints === undefined ? undefined : core.normalizeConstraints(args.constraints);
-    const nextDocs = args.docs === undefined ? undefined : core.mergeDocs(state.docs, args.docs);
+    if (args.replaceDocs !== undefined && args.docs !== undefined) {
+      throw new TypeError('docs 和 replaceDocs 请只传一项。');
+    }
+    const nextDocs = args.replaceDocs !== undefined ? core.normalizeDocs(args.replaceDocs)
+      : args.docs === undefined ? undefined : core.mergeDocs(state.docs, args.docs);
     const hasRole = args.role !== undefined;
     const nextRole = hasRole ? (core.normalizeRoleInput(args.role) || undefined) : undefined;
     let nextBoard;
@@ -840,7 +850,7 @@ export function createMcpRuntime(core, {
       throw new Error('Claude Code did not provide a session ID.');
     }
     if (name === 'compact_switch_status') {
-      const writesState = args.role !== undefined || args.docs !== undefined || args.goal !== undefined ||
+      const writesState = args.role !== undefined || args.docs !== undefined || args.replaceDocs !== undefined || args.goal !== undefined ||
         typeof args.keep === 'string' || args.constraints !== undefined || args.board !== undefined ||
         typeof args.paused === 'boolean';
       const readOrUpdate = () => {
