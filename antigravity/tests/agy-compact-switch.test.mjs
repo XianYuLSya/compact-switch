@@ -226,6 +226,61 @@ test('Codex lookup stops at foreign metadata and preserves split UTF-8, events a
   assert.equal(inspectCodexTranscript({ threadId: 'late', env }).exists, false);
 });
 
+test('Codex ID lookup skips conflicting rollouts and keeps explicit and legacy lookups', t => {
+  const home = testDirectory(t, 'cs-rollout-id-');
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: home };
+  const dir = path.join(home, 'sessions');
+  fs.mkdirSync(dir);
+  const id = 'a0000000-0000-4000-8000-000000000001';
+  const foreignId = 'b0000000-0000-4000-8000-000000000002';
+  const meta = (id, model) => ({ type: 'session_meta', payload: { id, cwd: home, model } });
+  const token = input_tokens => ({ type: 'event_msg', payload: { type: 'token_count', info: {
+    last_token_usage: { input_tokens, cached_input_tokens: 99 },
+  } } });
+  const write = (name, mtime, ...rows) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n'));
+    fs.utimesSync(file, mtime, mtime);
+    return file;
+  };
+  const standard = write(`rollout-2026-12-11T01-02-03-${id}.jsonl`, 400, meta(foreignId, 'foreign'), token(800));
+  const pseudo = write(`rollout-2026-12-11T01-02-03-other-${id}.jsonl`, 300, meta(id, 'own'),
+    ...Array(32).fill(token(10)), { type: 'session_meta', payload: { session_id: id, id: foreignId } }, token(900));
+  const foreign = write(`rollout-2026-12-11T01-02-03-${foreignId}.jsonl`, 200, meta(foreignId, 'foreign'), token(800));
+  const lookup = options => inspectCodexTranscript({ threadId: id, env, cwd: home, ...options });
+  const managedEnv = { ...env, FUTUREAIDE_MANAGED_CLI: '1' };
+  const open = t.mock.method(fs, 'openSync');
+
+  for (const options of [{}, { explicitPath: foreign }, { explicitPath: standard, env: managedEnv }]) {
+    const view = lookup(options);
+    assert.equal(view.exists, false);
+    assert.equal(view.threadId, id);
+    assert.equal(view.model, undefined);
+    assert.equal(view.latestContextTokens, 0);
+  }
+  open.mock.resetCalls();
+  assert.equal(lookup({ explicitPath: pseudo, env: managedEnv }).exists, false);
+  assert.deepEqual(open.mock.calls.map(call => call.arguments[0]), [standard]);
+  assert.equal(inspectCodexTranscript({ explicitPath: foreign, env }).threadId, foreignId);
+
+  const own = write(`rollout-2026-12-11T01-01-01-${id}.jsonl`, 100, meta(id, 'own'), token(123));
+  for (const options of [{}, { explicitPath: foreign }, { env: managedEnv }, { threadId: id.toUpperCase() }]) {
+    const view = lookup(options);
+    assert.equal(view.path, own);
+    assert.equal(view.model, 'own');
+    assert.equal(view.latestContextTokens, 123);
+  }
+
+  fs.unlinkSync(own);
+  const legacy = write(`rollout-${id}.jsonl`, 90, token(456));
+  assert.equal(lookup().path, legacy);
+  assert.equal(lookup().latestContextTokens, 456);
+  assert.equal(lookup({ env: managedEnv }).exists, false);
+  fs.unlinkSync(legacy);
+  const renamed = write('renamed.jsonl', 90, meta(id, 'renamed'), token(789));
+  assert.equal(lookup().path, renamed);
+  assert.equal(lookup({ explicitPath: renamed }).latestContextTokens, 789);
+});
 
 test('missing custom entry follows the routing index only on a safe missing path', t => {
   const home = testDirectory(t, 'cs-entry-');
@@ -1134,6 +1189,95 @@ test('CLI status, save and argument errors omit generated paths and session IDs'
     assert.throws(() => cli(...args), error => error.status === 1 && error.stderr &&
       !error.stderr.includes(home) && !/Error:|\n\s+at /.test(error.stderr));
   }
+});
+
+function testCliEnv(home) {
+  return {
+    SystemRoot: process.env.SystemRoot,
+    HOME: home, USERPROFILE: home, CODEX_HOME: home,
+    APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home, TMPDIR: home,
+    COMPACT_SWITCH_CODEX_DIR: path.join(home, 'codex-state'),
+    COMPACT_SWITCH_AGY_DIR: path.join(home, 'agy-state'),
+    COMPACT_SWITCH_DISABLE_CLI_DAEMON: '1', COMPACT_SWITCH_DISABLE_HANDOVER_DAEMON: '1',
+  };
+}
+
+function runCompactCli(home, env, ...args) {
+  return execFileSync(process.execPath, [path.join(ROOT, 'bin', 'compact-cli.mjs'), ...args], {
+    env, cwd: home, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+test('CLI rejects blank explicit IDs and keeps omitted and managed session resolution', t => {
+  const home = testDirectory(t, 'cs-cli-id-');
+  const env = testCliEnv(home);
+  const dir = path.join(home, 'sessions');
+  const turn = path.join(home, 'turn');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(turn);
+  for (const [id, model, mtime] of [['own', 'own-model', 100], ['other', 'other-model', 200]]) {
+    const file = path.join(dir, `rollout-2026-12-11T01-02-03-${id}.jsonl`);
+    fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, cwd: home, model } }));
+    fs.utimesSync(file, mtime, mtime);
+    saveSessionState(id, { docs: [`${id}.md`], keep: id }, env, 'codex');
+  }
+  fs.writeFileSync(path.join(turn, 'state.json'), JSON.stringify({ threadId: 'own', workspace: home }));
+  const byEnv = { ...env, CODEX_THREAD_ID: 'own' };
+  const managed = { ...env, CODEX_THREAD_ID: 'other', FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_TURN_DIR: turn };
+  const status = (targetEnv, ...args) => JSON.parse(runCompactCli(home, targetEnv, 'status', '--host', 'codex', ...args));
+  assert.equal(status(env).model, 'other-model');
+  assert.equal(status(byEnv).model, 'own-model');
+  assert.equal(status(managed).model, 'own-model');
+
+  const files = ['own', 'other'].map(id => core.sessionFilePath(id, env, 'codex'));
+  const readStates = () => files.map(file => fs.readFileSync(file));
+  const before = readStates();
+  for (const targetEnv of [env, byEnv, managed]) {
+    for (const id of ['', ' \t ']) {
+      assert.throws(() => runCompactCli(home, targetEnv, 'save', '--host', 'codex', '--id', id, '--clear-docs', '--keep', 'wrong'),
+        error => error.status === 1 && /^Invalid session ID\./.test(error.stderr) && !error.stdout);
+      assert.deepEqual(readStates(), before);
+    }
+  }
+
+  runCompactCli(home, managed, 'save', '--host', 'codex', '--id', 'other', '--keep', 'still own');
+  assert.equal(loadSessionState('own', managed, 'codex').keep, 'still own');
+  assert.equal(fs.existsSync(core.sessionFilePath('other', managed, 'codex')), false);
+  assert.deepEqual(readStates(), before);
+});
+
+test('CLI handover validates cleanup before state updates or managed migration', t => {
+  const home = testDirectory(t, 'cs-cli-cleanup-');
+  const env = testCliEnv(home);
+  const id = 'handover-source';
+  saveSessionState(id, { docs: ['original.md'], keep: 'original' }, env);
+  const file = core.sessionFilePath(id, env);
+  const before = fs.readFileSync(file);
+  for (const cmd of ['handover', 'finish-handover', 'reconcile-handover']) {
+    for (const [flag, value, field] of [
+      ['--cleanup-old', home, 'cleanupOld'], ['--max-archived', '-1', 'maxArchived'], ['--keep-archived', '1.5', 'maxArchived'],
+    ]) {
+      assert.throws(() => runCompactCli(home, env, cmd, '--host', 'antigravity', '--id', id,
+        flag, value, '--clear-docs', '--keep', 'wrong'),
+      error => error.status === 1 && !error.stdout && error.stderr.startsWith(`${field} 须为`) &&
+        error.stderr.trim().split(/\r?\n/).length === 1 && !error.stderr.includes(home));
+      assert.deepEqual(fs.readFileSync(file), before);
+    }
+  }
+
+  const managed = { ...env, FUTUREAIDE_MANAGED_CLI: '1', FUTUREAIDE_TURN_DIR: home, FUTUREAIDE_RUN_ID: 'run' };
+  const key = core.futureAideSessionKey(managed);
+  saveSessionState(key, { keep: 'waiting to migrate' }, managed);
+  fs.writeFileSync(path.join(home, 'state.json'), JSON.stringify({ conversationId: 'native', workspace: home }));
+  assert.equal(resolveFutureAideTurnSession(managed, 'antigravity').sessionId, 'native');
+  assert.throws(() => runCompactCli(home, managed, 'handover', '--host', 'antigravity', '--max-archived', 'invalid'),
+    error => error.status === 1 && error.stderr.startsWith('maxArchived 须为'));
+  assert.equal(fs.existsSync(core.sessionFilePath('native', managed)), false);
+
+  const kept = JSON.parse(runCompactCli(home, env, 'finish-handover', '--host', 'antigravity', '--id', id,
+    '--keep-current', '--keep-archived', '0'));
+  assert.equal(kept.ok, true);
+  assert.equal(kept.cleanupOld, 'keep');
 });
 
 test('App receipt queues without UI metadata and coalesced compact can clear an explicit goal', async t => {

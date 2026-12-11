@@ -3,7 +3,6 @@
 // Supports status, save, restore, and proactive same-model session handover!
 import path from 'node:path';
 import {
-  DEFAULT_MAX_ARCHIVED_HANDOVERS,
   PLUGIN_VERSION,
   buildResidentPayload,
   applyRecoverySnapshot,
@@ -28,6 +27,8 @@ import {
   spawnDetachedHandoverReconciler,
 } from '../src/core.mjs';
 
+const invalidSessionId = 'Invalid session ID. Check --id or run inside a supported session.\n';
+
 function parseArgs(argv) {
   const [cmd = 'status', ...rest] = argv;
   if (!['status', 'save', 'restore', 'handover', 'finish-handover', 'reconcile-handover'].includes(cmd)) {
@@ -49,8 +50,13 @@ function parseArgs(argv) {
       return next;
     };
     if (a === '--host') opts.host = value();
-    else if (a === '--id') opts.id = value();
-    else if (a === '--from') opts.from = value();
+    else if (a === '--id') {
+      opts.id = value();
+      if (!opts.id.trim()) {
+        process.stderr.write(invalidSessionId);
+        process.exit(1);
+      }
+    } else if (a === '--from') opts.from = value();
     else if (a === '--to') opts.to = value();
     else if (a === '--role') opts.role = value();
     else if (a === '--doc') (opts.docs ??= []).push(value());
@@ -77,6 +83,19 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const reconcile = opts.cmd === 'finish-handover' || opts.cmd === 'reconcile-handover';
+let cleanOpts;
+if (opts.cmd === 'handover' || reconcile) {
+  try {
+    cleanOpts = normalizeHandoverCleanupOptions({
+      cleanupOld: opts.cleanupOld ?? (opts.cmd === 'handover' && opts.archiveCurrent ? 'archive' : undefined),
+      maxArchived: opts.maxArchived,
+    });
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exit(1);
+  }
+}
 const host = detectHost({
   argv: opts.host ? ['--host', opts.host] : [],
   env: process.env,
@@ -84,13 +103,13 @@ const host = detectHost({
 
 const managed = isFutureAideManagedCli();
 const turn = managed ? resolveFutureAideTurnSession(process.env, host) : {};
-const initialId = managed ? turn.sessionId : opts.id ||
+const initialId = managed ? turn.sessionId : opts.id ??
   (host === 'codex'
     ? process.env.CODEX_THREAD_ID?.trim()
     : process.env.ANTIGRAVITY_CONVERSATION_ID?.trim());
 
 if (initialId && !isSafeConversationId(initialId)) {
-  process.stderr.write('Invalid session ID. Check --id or run inside a supported session.\n');
+  process.stderr.write(invalidSessionId);
   process.exit(1);
 }
 
@@ -103,11 +122,7 @@ const transcript = inspectHostTranscript({
 
 const convId = initialId || transcript.threadId || (managed ? futureAideSessionKey() : undefined);
 
-if (opts.cmd === 'finish-handover' || opts.cmd === 'reconcile-handover') {
-  const cleanOpts = normalizeHandoverCleanupOptions({
-    cleanupOld: opts.cleanupOld,
-    maxArchived: opts.maxArchived ?? DEFAULT_MAX_ARCHIVED_HANDOVERS,
-  });
+if (reconcile) {
   const res = await reconcileHandoverConversations({
     fromConversationId: opts.from,
     toConversationId: opts.to || convId,
@@ -229,10 +244,6 @@ if (opts.cmd === 'restore' || opts.restore) {
     )}\n`
   );
 } else if (opts.cmd === 'handover') {
-  const cleanOpts = normalizeHandoverCleanupOptions({
-    cleanupOld: opts.cleanupOld ?? (opts.archiveCurrent ? 'archive' : undefined),
-    maxArchived: opts.maxArchived ?? DEFAULT_MAX_ARCHIVED_HANDOVERS,
-  });
   const res = await performProactiveHandover({
     conversationId: convId,
     state,

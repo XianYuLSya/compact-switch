@@ -3207,18 +3207,24 @@ export function inspectCodexTranscript({
     return match?.[1] === id;
   };
 
+  const checkedPaths = new Set();
   if (typeof explicitPath === 'string' && explicitPath && (!managed || matchesThread(path.basename(explicitPath)))) {
-    const view = readCodexRollout(path.resolve(explicitPath), cleanThreadId);
+    const file = path.resolve(explicitPath);
+    const view = readCodexRollout(file, cleanThreadId);
     if (view) return view;
+    checkedPaths.add(file);
   }
 
   if (!managed || cleanThreadId) {
     const sessionsRoot = path.join(resolveCodexHome(env), 'sessions');
     const files = collectCodexRolloutFiles(sessionsRoot).sort((a, b) => b.mtimeMs - a.mtimeMs);
-    const matched = cleanThreadId && files.find(f => matchesThread(f.name));
-    if (matched) {
-      const view = readCodexRollout(matched.path, cleanThreadId);
-      if (view) return view;
+    if (cleanThreadId) {
+      for (const file of files) {
+        if (checkedPaths.has(file.path) || !matchesThread(file.name)) continue;
+        const view = readCodexRollout(file.path, cleanThreadId);
+        if (view) return view;
+        checkedPaths.add(file.path);
+      }
     }
 
     if (!managed && (cleanThreadId || cwd)) {
@@ -3226,6 +3232,7 @@ export function inspectCodexTranscript({
       const matchesMeta = meta => cleanThreadId ? meta.threadId === cleanThreadId
         : meta.cwd && normalizePathKey(meta.cwd) === wantCwd;
       for (const file of files.slice(0, 35)) {
+        if (checkedPaths.has(file.path)) continue;
         const view = readCodexRollout(file.path, cleanThreadId, matchesMeta);
         if (view) return view;
       }
@@ -3261,6 +3268,7 @@ export function inspectCodexTranscript({
 }
 
 function parseCodexRollout(targetPath, cleanThreadId, bytes, lines) {
+  const expectedThreadId = cleanThreadId.toLowerCase();
   let lineCount = 0;
   let resolvedThreadId = cleanThreadId || undefined;
   let resolvedCwd;
@@ -3338,8 +3346,10 @@ function parseCodexRollout(targetPath, cleanThreadId, bytes, lines) {
     }
 
     if (topType === 'session_meta') {
-      const sid = String(payload.session_id || payload.id || '').trim();
-      if (sid) resolvedThreadId = sid;
+      const sessionId = String(payload.session_id ?? '').trim();
+      const id = String(payload.id ?? '').trim();
+      if (expectedThreadId && [sessionId, id].some(value => value && value.toLowerCase() !== expectedThreadId)) return;
+      if (sessionId || id) resolvedThreadId = sessionId || id;
       if (typeof payload.cwd === 'string' && payload.cwd) resolvedCwd = payload.cwd;
       if (typeof payload.model === 'string' && payload.model.trim()) model = payload.model.trim();
     } else if (topType === 'turn_context') {
@@ -5299,7 +5309,7 @@ export function normalizeHandoverCleanupOptions({ cleanupOld, maxArchived } = {}
   if (cleanupOld !== undefined && cleanupOld !== null && String(cleanupOld).trim() !== '') {
     const v = String(cleanupOld).trim().toLowerCase();
     if (v !== 'archive' && v !== 'delete' && v !== 'keep') {
-      throw new Error(`cleanupOld 须为 "archive" | "delete" | "keep"，收到：${cleanupOld}`);
+      throw new Error('cleanupOld 须为 "archive" | "delete" | "keep"。');
     }
     mode = v;
   }
@@ -5307,7 +5317,7 @@ export function normalizeHandoverCleanupOptions({ cleanupOld, maxArchived } = {}
   if (maxArchived !== undefined && maxArchived !== null && String(maxArchived).trim() !== '') {
     const n = Number(maxArchived);
     if (!Number.isSafeInteger(n) || n < 0) {
-      throw new Error(`maxArchived 须为非负整数（默认 ${DEFAULT_MAX_ARCHIVED_HANDOVERS}），收到：${maxArchived}`);
+      throw new Error(`maxArchived 须为非负整数（默认 ${DEFAULT_MAX_ARCHIVED_HANDOVERS}）。`);
     }
     keepLimit = n;
   }
