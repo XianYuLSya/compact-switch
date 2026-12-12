@@ -28,7 +28,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   appCompactManifestPath, parseLoopbackLsAddress, resolveClaudeExecutable, writeJsonAtomically,
 } from './src/core.mjs';
-import { buildAppCompactManifest, compactSwitchRoots } from './src/mcp-runtime.mjs';
+import { buildAppCompactManifest, compactSwitchRoots, inspectAppCompactRegistration } from './src/mcp-runtime.mjs';
 import { enableAppCompactSidecar, enabledSidecarConfig } from './install-sidecar-config.mjs';
 
 const SRC_ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -523,10 +523,8 @@ function planRuntime(plan) {
 }
 
 function publishRuntime(plan, { root, digest }) {
-  let changed = false;
-  for (const rel of [...RUNTIME_FILES, 'repo-meta.json']) changed = plan.publish(fromRel(root, rel)) || changed;
+  for (const rel of [...RUNTIME_FILES, 'repo-meta.json']) plan.publish(fromRel(root, rel));
   if (runtimeDigest(root) !== digest) throw new Error('Deployed runtime digest differs from source');
-  return { root, changed };
 }
 
 // Antigravity runs hooks through `cmd /c` (Windows) or `sh -c` from the folder holding hooks.json. A relative,
@@ -1334,15 +1332,43 @@ export function installCompactSwitch({
   }, env);
 }
 
-/** Publish only the host-neutral runtime, e.g. to run its Node entry points directly. */
+function planAntigravityRuntimeRevision(plan, runtime) {
+  const { antigravityRoot } = compactSwitchRoots(plan.home);
+  const pluginPath = path.join(antigravityRoot, 'plugin.json');
+  const manifestPath = appCompactManifestPath(antigravityRoot);
+  try {
+    checkPhysical(plan.home, pluginPath);
+    checkPhysical(plan.home, manifestPath);
+  } catch (error) {
+    if (error.code === 'ELINK') return [];
+    throw error;
+  }
+  const plugin = readJsonFile(pluginPath);
+  const manifest = readJsonFile(manifestPath);
+  const registration = inspectAppCompactRegistration({ manifest, plugin, runtimeRoot: runtime.root });
+  if (!registration) return [];
+  const versionChanged = plugin.version !== runtime.version;
+  if (versionChanged) plan.add(pluginPath, jsonBytes({ ...plugin, version: runtime.version }));
+  const installed = `${runtime.version}-${runtime.digest}`;
+  const runtimeChanged = DIGEST_FILES.some(rel => plan.entries.has(fromRel(runtime.root, rel)));
+  if (registration.revision !== installed && (registration.deployment !== installed || versionChanged || runtimeChanged)) {
+    manifest.env.COMPACT_SWITCH_SIDECAR_REV = installed;
+    plan.add(manifestPath, jsonBytes(manifest));
+  }
+  return [pluginPath, manifestPath];
+}
+
+/** Publish the host-neutral runtime and refresh its existing Antigravity registration. */
 export function installCompactSwitchRuntime({
   homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir(),
 } = {}) {
   const plan = new InstallPlan(path.resolve(homeDir));
   const runtime = planRuntime(plan);
+  const registration = planAntigravityRuntimeRevision(plan, runtime);
   return executePlan(plan, () => {
-    const { root, changed } = publishRuntime(plan, runtime);
-    return { targetRoot: root, changed };
+    publishRuntime(plan, runtime);
+    for (const file of registration) plan.publish(file);
+    return { targetRoot: runtime.root, changed: plan.applied.size > 0 };
   });
 }
 

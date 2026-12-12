@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import test from 'node:test';
 import * as core from '../src/core.mjs';
-import { appRuntimeDigest } from '../src/mcp-runtime.mjs';
+import { appCompactAccess, appRuntimeDigest } from '../src/mcp-runtime.mjs';
 import { installAntigravityAppPlugin } from '../install.mjs';
 
 const queued = '停止后自动压缩续跑';
@@ -2709,25 +2709,132 @@ test('runtime digest frames path, decimal byte length and raw content in frozen 
   assert.equal(appRuntimeDigest(root), undefined);
 });
 
-test('a live older executor refuses a new ticket with a private, ticketless reason', async t => {
-  const f = await fixture(t);
-  f.seed(owned);
-  f.start({});
-  const host = read(f.hostFile);
-  for (const fields of [{ pluginVersion: '1.5.0' }, { runtimeDigest: '0'.repeat(64) }]) {
-    core.writeJsonAtomically(f.hostFile, { ...host, ...fields });
-    const reasonCode = 'executor_upgrade_pending';
-    const reasonText = '执行器正在升级，请在宿主重载后重试';
+function advanceRuntime(f, { cold = false } = {}) {
+  const { manifestPath, registrationRoot, targetRoot } = f.installed;
+  const manifest = read(manifestPath);
+  if (cold) {
+    manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${Date.now()}-${manifest.env.COMPACT_SWITCH_SIDECAR_REV}-previous`;
+    core.writeJsonAtomically(manifestPath, manifest);
+  }
+  fs.appendFileSync(path.join(targetRoot, 'src', 'mcp-runtime.mjs'), '\n// New deployed bytes\n');
+  for (const file of [path.join(targetRoot, 'repo-meta.json'), path.join(registrationRoot, 'plugin.json')]) {
+    core.writeJsonAtomically(file, { ...read(file), version: '1.6.0' });
+  }
+  return manifest.env.COMPACT_SWITCH_SIDECAR_REV;
+}
+
+for (const live of [false, true]) {
+  test(`a stale revision reloads and queues with ${live ? 'an older' : 'no'} live executor`, async t => {
+    const f = await fixture(t, { coldMs: 8000 });
+    f.seed(owned);
+    const h = await fixtureHost(f);
+    h.source.state.runState = running;
+    let oldReads = 0;
+    const oldWorker = live && f.start({
+      getConversation: async () => { oldReads++; return h.source; },
+      sendCompact: assert.fail,
+    });
+    if (live) assert.equal(oldWorker.started, true);
+    const previous = advanceRuntime(f, { cold: live });
+    const access = appCompactAccess(core, f.env, f.installed.targetRoot);
+    assert.equal(access.reason, undefined);
+    assert.equal(access.staleRevision, true);
+    assert.equal(access.installed, `${core.PLUGIN_VERSION}-${appRuntimeDigest(f.installed.targetRoot)}`);
+    const pending = f.compact(owned);
+    const revision = await until(() => {
+      const marker = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
+      return marker !== previous && marker;
+    });
+    assert.match(revision, /^\d+-\d+\.\d+\.\d+-[a-f0-9]{64}-[\da-f-]{36}$/);
+    assert.ok(revision.includes(`-${access.installed}-`));
+    assert.equal(f.job().acceptedAtMs, undefined);
+    assert.equal(oldReads, 0);
+    const { child } = await launchFixtureWorker(f);
+    assert.equal((await pending).structuredContent.appStatus, 'queued');
+    const host = read(f.hostFile);
+    assert.equal(host.pluginVersion, core.PLUGIN_VERSION);
+    assert.equal(host.runtimeDigest, access.runtimeDigest);
+    assert.equal(f.job().owner.pid, child.pid);
+    assert.equal(f.job().acceptedInstanceId, host.instanceId);
+    assert.ok(f.job().receiptConfirmedAtMs);
+    assert.equal(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revision);
+    assert.equal(oldReads, 0);
+  });
+}
+
+for (const mismatch of ['version', 'digest', 'absent']) {
+  test(`a reload timeout cancels the unaccepted ticket when the executor mismatch is ${mismatch}`, async t => {
+    const f = await fixture(t, { coldMs: 350 });
+    f.seed(owned);
+    let oldReads = 0;
+    const live = mismatch !== 'absent';
+    const oldWorker = live && f.start({
+      getConversation: async () => { oldReads++; return { id: owned, state: { runState: idle } }; },
+      sendCompact: assert.fail,
+    });
+    if (live) assert.equal(oldWorker.started, true);
+    const previous = advanceRuntime(f);
+    if (mismatch === 'version') {
+      // Simulate a registered revision already updated by the installer, while the host is still old.
+      const { manifestPath } = f.installed;
+      const manifest = read(manifestPath);
+      manifest.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${appRuntimeDigest(f.installed.targetRoot)}`;
+      core.writeJsonAtomically(manifestPath, manifest);
+      core.writeJsonAtomically(f.hostFile, {
+        ...read(f.hostFile), pluginVersion: '1.6.0', runtimeDigest: appRuntimeDigest(f.installed.targetRoot),
+      });
+    }
+    const before = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
+    const reasonCode = live ? 'executor_upgrade_pending' : 'executor_not_ready';
+    const reasonText = core.appCompactReasonText(reasonCode, true);
     const call = { ...request(owned), method: 'tools/call' };
-    const reply = await f.runtime.handleToolCall('compact_switch_compact', { keep }, call, ui);
+    const compact = () => f.runtime.handleToolCall('compact_switch_compact', { keep }, call, ui);
+    const pending = compact();
+    if (mismatch === 'version') {
+      // A receipt recorded by the older instance must still fail the MCP handshake check.
+      const { ticket, createdAtMs } = f.job();
+      const key = { conversationId: owned, ticket, env: f.env, owner: oldWorker.owner };
+      assert.equal(core.claimAppCompactJob(key).status, 'ok');
+      assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
+        acceptedAtMs: createdAtMs, acceptedInstanceId: oldWorker.owner.instanceId,
+      }) }).status, 'ok');
+    }
+    const reply = await pending;
     assert.deepEqual(reply, { content: [{ type: 'text', text: `${unavailable}（${reasonText}）` }],
       _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'unavailable', reasonCode, reasonText } } });
+    const revived = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
+    assert.notEqual(revived, previous);
+    assert.notEqual(revived, before);
+    assert.equal(f.job().phase, 'cancelled');
+    assert.equal(f.job().reason, reasonCode);
+    assert.equal(f.job().acceptedInstanceId, mismatch === 'version' ? oldWorker.owner.instanceId : undefined);
+    assert.equal(f.job().receiptConfirmedAtMs, undefined);
+    assert.equal(f.job().workStartedAtMs, undefined);
+    assert.equal(oldReads, 0);
+    assert.deepEqual(await compact(), reply);
+    assert.equal(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revived);
     await assert.rejects(f.runtime.handleToolCall('compact_switch_consume_ticket', {
       action: 'poll_app_job', conversationId: owned, ticket: '0'.repeat(32),
     }, call, { clientSupportsMcpUi: false }), /Unknown tool/);
-    assert.equal(f.job(), undefined);
-  }
-});
+  });
+}
+
+test('Windows command path casing leaves a valid installation accessible and survives revival',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await fixture(t, { coldMs: 350 });
+    f.seed(owned);
+    const manifest = read(f.installed.manifestPath);
+    const command = manifest.command.replace(/^[a-z]/i, letter =>
+      letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase());
+    assert.notEqual(command, manifest.command);
+    core.writeJsonAtomically(f.installed.manifestPath, { ...manifest, command });
+    const access = appCompactAccess(core, f.env, f.installed.targetRoot);
+    assert.equal(access.reason, undefined);
+    assert.equal(access.staleRevision, false);
+    assert.equal((await f.compact(owned)).structuredContent.reason, 'executor_not_ready');
+    assert.equal(read(f.installed.manifestPath).command, command);
+    assert.notEqual(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, access.revision);
+  });
 
 test('verified original work keeps its queue for 89 minutes and closes at the 90-minute wall', async t => {
   for (const mode of ['resume', 'handover', 'timeout']) await t.test(mode, async t => {

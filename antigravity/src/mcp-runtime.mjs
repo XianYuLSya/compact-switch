@@ -10,6 +10,7 @@ export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 export const COMPACT_CARD_RESULT_META = 'compact-switch/card-result';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
+const APP_REVIVE_INTERVAL_MS = 8000;
 const queued = '停止后自动压缩续跑';
 const unavailable = '暂不可用，继续工作稍后再试';
 const saved = '已保存';
@@ -49,6 +50,24 @@ export function buildAppCompactManifest({ pluginRoot, nodeExec = process.execPat
   };
 }
 
+export function inspectAppCompactRegistration({ manifest, plugin, runtimeRoot, nodeExec }) {
+  if (plugin?.name !== 'compact-switch' || typeof plugin.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(plugin.version) ||
+      !isRecord(manifest) || typeof manifest.command !== 'string' || !path.isAbsolute(manifest.command)) return;
+  const revision = manifest.env?.[APP_REVISION];
+  if (typeof revision !== 'string') return;
+  const cold = /^(\d+)-(\d+\.\d+\.\d+-[a-f0-9]{64})-([\w-]+)$/.exec(revision);
+  if (!cold && !/^\d+\.\d+\.\d+-[a-f0-9]{64}$/.test(revision)) return;
+  const expected = buildAppCompactManifest({ pluginRoot: runtimeRoot, nodeExec: manifest.command, revision });
+  if (!isDeepStrictEqual(manifest, expected)) return;
+  try {
+    if (!fs.statSync(manifest.command).isFile() ||
+        (nodeExec && !samePath(fs.realpathSync(manifest.command), fs.realpathSync(nodeExec)))) return;
+  } catch {
+    return;
+  }
+  return { revision, deployment: cold?.[2] ?? revision, revivedAtMs: cold ? Number(cold[1]) : undefined };
+}
+
 // Every host loads the runtime from one host-neutral folder; Antigravity's plugin folder only holds
 // the manifests that point at it.
 export function compactSwitchRoots(home) {
@@ -70,29 +89,28 @@ export function appCompactAccess(core, env, pluginRoot, nodeExec = process.execP
   }
   if (sidecar?.enabled !== true) return { reason: 'opt_in_required' };
   const manifestPath = core.appCompactManifestPath(installedRoot);
+  const pluginPath = path.join(installedRoot, 'plugin.json');
   const manifest = readAppCompactJson(manifestPath);
-  const revision = manifest?.env?.[APP_REVISION];
-  const expected = buildAppCompactManifest({ pluginRoot: runtimeRoot, nodeExec, revision });
+  const registration = readAppCompactJson(pluginPath);
+  const verified = inspectAppCompactRegistration({ manifest, plugin: registration, runtimeRoot, nodeExec });
+  const version = core.PLUGIN_VERSION;
+  if (!verified || registration.version.split('.')[0] !== version.split('.')[0]) return { reason: 'installation_unverified' };
   try {
     const bound = samePath(fs.realpathSync(pluginRoot), fs.realpathSync(runtimeRoot));
     const ownFile = (root, file) => samePath(fs.realpathSync(file),
       path.join(fs.realpathSync(root), path.relative(root, file)));
-    if (!bound || !ownFile(installedRoot, manifestPath) || !ownFile(runtimeRoot, expected.args[0]) ||
-      !ownFile(installedRoot, path.join(installedRoot, 'plugin.json')) || typeof revision !== 'string' ||
-      !isRecord(manifest) || !isDeepStrictEqual(manifest, expected)) {
+    if (!bound || !ownFile(installedRoot, manifestPath) || !ownFile(runtimeRoot, manifest.args[0]) ||
+        !ownFile(installedRoot, pluginPath)) {
       return { reason: 'installation_unverified' };
     }
   } catch {
     return { reason: 'installation_unverified' };
   }
   const runtimeDigest = appRuntimeDigest(runtimeRoot);
-  const version = core.PLUGIN_VERSION;
+  if (!runtimeDigest) return { reason: 'installation_unverified' };
   const installed = `${version}-${runtimeDigest}`;
-  const cold = /^(\d+)-(\d+\.\d+\.\d+-[a-f0-9]{64})-([\w-]+)$/.exec(revision);
-  if (!runtimeDigest || (revision !== installed && cold?.[2] !== installed) ||
-      readAppCompactJson(path.join(installedRoot, 'plugin.json'))?.version !== version ||
-      readAppCompactJson(path.join(runtimeRoot, 'repo-meta.json'))?.version !== version) return { reason: 'installation_unverified' };
-  return { manifest, manifestPath, revision, installedRoot, runtimeDigest, installed, revivedAtMs: cold && Number(cold[1]) };
+  const { revision, deployment, revivedAtMs } = verified;
+  return { manifest, manifestPath, revision, installedRoot, runtimeDigest, installed, revivedAtMs, staleRevision: deployment !== installed };
 }
 
 // Publish a nonempty lock directory atomically. Remove only the recorded owner
@@ -263,7 +281,7 @@ const APP_TICKET_TOOL = {
 
 export function createMcpRuntime(core, {
   argv = process.argv.slice(2), env = process.env, cwd = process.cwd(),
-  appTiming = { warmMs: 500, coldMs: 8000, readMs: 40 },
+  appTiming = { warmMs: 500, coldMs: APP_REVIVE_INTERVAL_MS, readMs: 40 },
 } = {}) {
   const {
     PLUGIN_VERSION,
@@ -325,14 +343,16 @@ export function createMcpRuntime(core, {
   const appNow = appTiming.nowMs ?? Date.now;
 
   function hostMatches(host, access) {
-    return host?.generation && host.pluginVersion === PLUGIN_VERSION && host.runtimeDigest === access.runtimeDigest;
+    return host?.pid && host.generation && !access.reason && host.pluginVersion === PLUGIN_VERSION &&
+      host.runtimeDigest === access.runtimeDigest;
   }
 
-  function settleReceipt(key, reason) {
+  function settleReceipt(key, reason, { acceptUntilMs, reloadingInstanceId } = {}) {
     const access = appCompactAccess(core, env, pluginRoot);
     const host = readAppCompactHost(core.appCompactDirectory(env));
-    const verified = hostMatches(host, access);
-    const result = core.settleAppCompactReceipt({ ...key, reason, now: appNow, verifyOwner: true, ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !verified });
+    const verified = hostMatches(host, access) && host.instanceId !== reloadingInstanceId;
+    const result = core.settleAppCompactReceipt({ ...key, reason, now: appNow, verifyOwner: true,
+      ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !verified, acceptUntilMs });
     const { status, job } = result;
     if ((status === 'ok' && job.receiptConfirmedAtMs != null) ||
         (status === 'finished' && job.phase === 'completed') ||
@@ -347,36 +367,51 @@ export function createMcpRuntime(core, {
     const start = appNow();
     const deadline = start + appTiming.coldMs;
     const host = readAppCompactHost(directory);
-    const warmUntil = Math.min(deadline, start + (host?.generation && appCompactPidIsAlive(host.pid) ? appTiming.warmMs : 0));
-    let consideredRevival = false;
+    const warm = !access.staleRevision && hostMatches(host, access) && appCompactPidIsAlive(host.pid);
+    const warmUntil = Math.min(deadline, start + (warm ? appTiming.warmMs : 0));
+    let consideredDeployment;
+    let reloadingInstanceId;
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
-      if (job.acceptedAtMs !== undefined || job.receiptConfirmedAtMs != null || job.finishedAtMs !== undefined) {
-        const activeHost = readAppCompactHost(directory);
-        const differentInstance = job.acceptedAtMs != null && (!hostMatches(activeHost, access) ||
-          job.owner?.pid !== activeHost.pid || job.owner?.generation !== activeHost.generation ||
-          job.acceptedInstanceId !== activeHost.instanceId);
-        const receipt = differentInstance && job.finishedAtMs == null ? undefined : settleReceipt(key);
-        if (receipt) return receipt;
-      }
       const currentAccess = appCompactAccess(core, env, pluginRoot);
       if (currentAccess.reason) return settleReceipt(key, currentAccess.reason);
       const now = appNow();
-      if (now >= deadline) return settleReceipt(key, job.reason === 'permission_denied' ? job.reason : 'executor_not_ready');
-      if (!consideredRevival && now >= warmUntil && job.reason !== 'permission_denied') {
-        consideredRevival = true;
+      const activeHost = readAppCompactHost(directory);
+      const matched = hostMatches(activeHost, currentAccess);
+      if (now >= deadline) {
+        const olderLive = !matched && appCompactPidIsAlive(activeHost?.pid) &&
+          core.appCompactOwnerIsCurrent(activeHost, Date.parse(activeHost.observedAt)) !== false;
+        const reason = job.reason === 'permission_denied' ? job.reason : olderLive ? 'executor_upgrade_pending' : 'executor_not_ready';
+        return settleReceipt(key, reason, { acceptUntilMs: deadline, reloadingInstanceId });
+      }
+      if (consideredDeployment !== currentAccess.installed && (currentAccess.staleRevision || now >= warmUntil) &&
+          job.reason !== 'permission_denied' && job.finishedAtMs === undefined && job.receiptConfirmedAtMs == null) {
+        consideredDeployment = currentAccess.installed;
         withAppCompactLock(directory, 'manifest', () => {
           const latest = core.readAppCompactJob(key);
           if (!latest || latest.reason === 'permission_denied' || latest.finishedAtMs !== undefined ||
-            latest.acceptedAtMs !== undefined) return;
+              latest.receiptConfirmedAtMs != null) return;
           const current = appCompactAccess(core, env, pluginRoot);
-          if (current.reason || current.revision !== access.revision) return;
+          if (current.reason || current.installed !== consideredDeployment || current.revision !== currentAccess.revision) return;
+          // A cold marker from another deployment does not throttle the new deployment's first reload.
           const last = current.revivedAtMs;
-          if (Number.isFinite(last) && now - last < 8000) return;
+          if (!current.staleRevision && Number.isFinite(last) && now - last < APP_REVIVE_INTERVAL_MS) return;
+          const advertised = readAppCompactHost(directory);
+          const currentHost = hostMatches(advertised, current);
+          if (!current.staleRevision && currentHost && latest.acceptedInstanceId === advertised.instanceId) return;
           current.manifest.env[APP_REVISION] = `${Math.trunc(now)}-${current.installed}-${randomUUID()}`;
           writeJsonAtomically(current.manifestPath, current.manifest);
+          if (current.staleRevision && currentHost) reloadingInstanceId = advertised.instanceId;
         });
+      }
+      if (job.acceptedAtMs !== undefined || job.receiptConfirmedAtMs != null || job.finishedAtMs !== undefined) {
+        const differentInstance = job.acceptedAtMs != null && (!matched ||
+          job.owner?.pid !== activeHost.pid || job.owner?.generation !== activeHost.generation ||
+          job.acceptedInstanceId !== activeHost.instanceId);
+        const receipt = differentInstance && job.finishedAtMs == null ? undefined :
+          settleReceipt(key, undefined, { acceptUntilMs: deadline, reloadingInstanceId });
+        if (receipt) return receipt;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, deadline - now)));
     }
@@ -413,12 +448,6 @@ export function createMcpRuntime(core, {
     let autoHost;
     const issue = () => core.withSessionRoute(conversationId, env, 'antigravity', () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
-      const access = appCompactAccess(core, env, pluginRoot);
-      const host = readAppCompactHost(directory);
-      if (!access.reason && host?.pid && appCompactPidIsAlive(host.pid) &&
-          !hostMatches(host, access) && core.appCompactOwnerIsCurrent(host, Date.parse(host.observedAt)) !== false) {
-        return { refusal: 'executor_upgrade_pending' };
-      }
       if (automatic && (state.paused || state.lastAutomaticCompactTurn === automaticTurnKey)) return;
       let active = core.readAppCompactJob({ conversationId, env });
       if (automatic) {
@@ -505,7 +534,6 @@ export function createMcpRuntime(core, {
     try {
       const issued = issue();
       if (!issued) return;
-      if (issued.refusal) return automatic ? false : appReply(false, { conversationId, reason: issued.refusal });
       ({ job, keepChars } = issued);
       if (!automatic && job?.issueBlockedReason === 'prior_target_unresolved' &&
           await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {

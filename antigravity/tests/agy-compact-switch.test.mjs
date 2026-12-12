@@ -1331,7 +1331,7 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
   const manifest = buildAppCompactManifest({ pluginRoot: runtimeRoot, revision: `${Date.now()}-fixture` });
   write(core.appCompactManifestPath(plugin), JSON.stringify(manifest));
   write(manifest.args[0], '');
-  write(path.join(plugin, 'plugin.json'), JSON.stringify({ version: PLUGIN_VERSION }));
+  write(path.join(plugin, 'plugin.json'), JSON.stringify({ name: 'compact-switch', version: PLUGIN_VERSION }));
   write(path.join(runtimeRoot, 'repo-meta.json'), JSON.stringify({ version: PLUGIN_VERSION }));
   write(path.join(config, 'config.json'), JSON.stringify({
     sidecars: { 'compact-switch/app-auto-compact': { enabled: true } },

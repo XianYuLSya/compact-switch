@@ -9,12 +9,14 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  installAntigravityAppPlugin, installAntigravityCompactSwitch, installCompactSwitch, repointLegacyMcpServers,
+  installAntigravityAppPlugin, installAntigravityCompactSwitch, installCompactSwitch, installCompactSwitchRuntime, repointLegacyMcpServers,
   retireLegacyAppRuntime, runtimeDigest, restoreInstall,
 } from '../install.mjs';
-import { resolveRoleSlug } from '../src/core.mjs';
+import * as core from '../src/core.mjs';
+import { appCompactAccess } from '../src/mcp-runtime.mjs';
 import { editCompactSwitchSidecar, enableAppCompactSidecar } from '../install-sidecar-config.mjs';
 
+const { resolveRoleSlug } = core;
 const name = 'compact-switch/app-auto-compact';
 const SOURCE = fileURLToPath(new URL('..', import.meta.url));
 const CODE = ['src/core.mjs', 'src/app-handover.mjs', 'src/mcp-server.mjs', 'src/mcp-runtime.mjs', 'hooks/hook-runner.mjs',
@@ -44,6 +46,64 @@ test('runtimeDigest hashes four ordered binary frames', t => {
   assert.equal(runtimeDigest(homeDir), 'a9198547303b7748b130ae21b973a22ae82fe15b2192c28447b70f3b3021d399');
   fs.unlinkSync(path.join(homeDir, paths[2]));
   assert.throws(() => runtimeDigest(homeDir), { code: 'ENOENT' });
+});
+
+test('runtime-only install updates the owned Antigravity manifests in the runtime transaction', t => {
+  const { homeDir, file } = fixture(t);
+  const { targetRoot, registrationRoot, manifestPath } = installAntigravityAppPlugin({ homeDir });
+  const env = { HOME: homeDir, USERPROFILE: homeDir };
+  const runtimeFile = path.join(targetRoot, 'src', 'mcp-runtime.mjs');
+  const pluginPath = path.join(registrationRoot, 'plugin.json');
+  const configBefore = fs.readFileSync(file);
+  fs.appendFileSync(runtimeFile, '\n// Previous deployed bytes\n');
+  const previous = readJson(manifestPath);
+  previous.env.COMPACT_SWITCH_SIDECAR_REV = `1.6.0-${runtimeDigest(targetRoot)}`;
+  fs.writeFileSync(manifestPath, JSON.stringify(previous));
+  const plugin = { ...readJson(pluginPath), version: '1.6.0' };
+  fs.writeFileSync(pluginPath, JSON.stringify(plugin));
+
+  const rename = fs.renameSync;
+  const fail = t.mock.method(fs, 'renameSync', (source, dest) => {
+    if (dest === manifestPath) throw new Error('simulated manifest publication failure');
+    return rename(source, dest);
+  });
+  assert.throws(() => installCompactSwitchRuntime({ homeDir }), error =>
+    error.message === 'simulated manifest publication failure' && error.recovery?.ok === true);
+  fail.mock.restore();
+  assert.deepEqual(readJson(pluginPath), plugin);
+  assert.deepEqual(readJson(manifestPath), previous);
+  assert.equal(`1.6.0-${runtimeDigest(targetRoot)}`, previous.env.COMPACT_SWITCH_SIDECAR_REV);
+
+  const installed = installCompactSwitchRuntime({ homeDir });
+  assert.equal(installed.changed, true);
+  const revision = `${core.PLUGIN_VERSION}-${runtimeDigest(targetRoot)}`;
+  assert.equal(runtimeDigest(targetRoot), runtimeDigest(SOURCE));
+  assert.deepEqual(readJson(manifestPath), { ...previous, env: { COMPACT_SWITCH_SIDECAR_REV: revision } });
+  assert.deepEqual(readJson(pluginPath), { ...plugin, version: core.PLUGIN_VERSION });
+  assert.deepEqual(fs.readFileSync(file), configBefore);
+  const journal = readJson(path.join(installed.backupPath, 'install.json'));
+  for (const file of [runtimeFile, pluginPath, manifestPath]) assert.ok(journal.entries.some(entry => entry.file === file));
+  const access = appCompactAccess(core, env, targetRoot);
+  assert.equal(access.reason, undefined);
+  assert.equal(access.staleRevision, false);
+  assert.equal(access.installed, revision);
+  assert.deepEqual(installCompactSwitchRuntime({ homeDir }), { targetRoot, changed: false, backupPath: null });
+});
+
+test('runtime-only install leaves missing and foreign Antigravity registrations alone', t => {
+  const { homeDir } = fixture(t);
+  const { targetRoot } = installCompactSwitchRuntime({ homeDir });
+  assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false);
+  const { manifestPath, registrationRoot } = installAntigravityAppPlugin({ homeDir });
+  const pluginPath = path.join(registrationRoot, 'plugin.json');
+  fs.writeFileSync(pluginPath, JSON.stringify({ ...readJson(pluginPath), name: 'foreign-plugin', version: '1.6.0' }));
+  const previous = readJson(manifestPath);
+  previous.env.COMPACT_SWITCH_SIDECAR_REV = `1.6.0-${'0'.repeat(64)}`;
+  fs.writeFileSync(manifestPath, JSON.stringify(previous));
+  const registration = snapshot(registrationRoot);
+  assert.equal(installCompactSwitchRuntime({ homeDir }).changed, false);
+  assert.deepEqual(snapshot(registrationRoot), registration);
+  assert.equal(appCompactAccess(core, { HOME: homeDir, USERPROFILE: homeDir }, targetRoot).reason, 'installation_unverified');
 });
 
 test('creates a missing config and is idempotent', t => {
