@@ -1348,7 +1348,7 @@ test('App receipt queues without UI metadata and coalesced compact can clear an 
     version: 1, support: 'observed', basis: 'host_handshake', observedAt: new Date().toISOString(),
     ...owner, pluginVersion: PLUGIN_VERSION, runtimeDigest: digest,
   }));
-  const runtime = installed.createMcpRuntime(core, { env, argv: [], appTiming: { warmMs: 500, coldMs: 1500, readMs: 5 } });
+  const runtime = installed.createMcpRuntime(core, { env, argv: [], appTiming: { coldMs: 1500, readMs: 5 } });
   const conversationId = 'native-no-card';
   const params = { _meta: { 'antigravity.google/conversation_id': conversationId } };
   const compact = args => runtime.handleToolCall('compact_switch_compact', args, { params }, { clientSupportsMcpUi: true });

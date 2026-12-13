@@ -52,9 +52,10 @@ async function fixture(t, appTiming = {}) {
   const load = rel => import(pathToFileURL(path.join(installed.targetRoot, rel)).href);
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
-  const runtime = createMcpRuntime(core, {
-    env, argv: [], cwd: homeDir, appTiming: { warmMs: 100, coldMs: 1800, readMs: 8, ...appTiming },
+  const createRuntime = () => createMcpRuntime(core, {
+    env, argv: [], cwd: homeDir, appTiming: { coldMs: 1800, readMs: 8, ...appTiming },
   });
+  const runtime = createRuntime();
   const config = path.join(homeDir, '.gemini', 'config', 'config.json');
   const directory = core.appCompactDirectory(env);
   const hostFile = path.join(directory, 'host.json');
@@ -78,7 +79,7 @@ async function fixture(t, appTiming = {}) {
   const checkpoint = id => add(id, { source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE' });
   const seed = id => { user(id, '初始任务'); model(id, true); };
   const job = (conversationId = owned) => core.readAppCompactJob({ conversationId, env });
-  const compact = (conversationId, fields = {}) => runtime.handleToolCall('compact_switch_compact',
+  const compact = (conversationId, fields = {}, caller = runtime) => caller.handleToolCall('compact_switch_compact',
     { keep, continuePrompt, goal, ...fields }, request(conversationId), ui);
   const start = dependencies => {
     const worker = startAppAutoCompactWorker({ env, dependencies: { isHost: () => true, timing, ...dependencies } });
@@ -86,7 +87,7 @@ async function fixture(t, appTiming = {}) {
     return worker;
   };
   const status = id => runtime.handleToolCall('compact_switch_status', { diagnose: true }, request(id), ui).then(r => r.content[0].text);
-  return { homeDir, env, installed, runtime, start, startAppAutoCompactWorker, hostFile, config, disable,
+  return { homeDir, env, installed, runtime, createRuntime, start, startAppAutoCompactWorker, hostFile, config, disable,
     add, user, model, checkpoint, seed, job, compact, status, closers };
 }
 
@@ -545,7 +546,8 @@ test('cold requests coalesce one manifest revision; disabled and auth denial ref
   f.seed(owned);
   f.seed(denied);
   const cold = [f.compact(owned), f.compact(denied)];
-  const coldTicket = f.job().ticket;
+  assert.equal(f.job(), undefined);
+  assert.equal(f.job(denied), undefined);
   await until(() => read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV !== before.env.COMPACT_SWITCH_SIDECAR_REV);
   const change = read(f.installed.manifestPath);
   const configBefore = fs.readFileSync(f.config, 'utf8');
@@ -562,8 +564,8 @@ test('cold requests coalesce one manifest revision; disabled and auth denial ref
   assert.equal(b.structuredContent.reason, 'permission_denied');
   assert.deepEqual({ ...change, env: before.env }, before);
   assert.deepEqual(read(f.installed.manifestPath), change);
-  assert.equal(f.job().ticket, coldTicket);
   assert.equal(f.job().acceptedInstanceId, worker.owner.instanceId);
+  const coldTicket = f.job().ticket;
   assert.equal((await f.compact(owned)).content[0].text, queued);
   const deniedTicket = f.job(denied).ticket;
   assert.equal((await f.compact(denied)).structuredContent.reason, 'permission_denied');
@@ -603,10 +605,8 @@ test('a historical handshake with a dead PID retains support without acknowledgi
   assert.equal(cold.content[0].text, `${unavailable}（执行器未回执）`);
   assert.equal(cold.structuredContent.reason, 'executor_not_ready');
   assert.notEqual(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, before.env.COMPACT_SWITCH_SIDECAR_REV);
-  const ticket = f.job().ticket;
-  assert.equal(f.job().acceptedAtMs, undefined);
-  assert.equal(f.job().phase, 'cancelled');
-  assert.match(await f.status(owned), /observed.*已停止.*执行器未回执/);
+  assert.equal(f.job(), undefined);
+  assert.match(await f.status(owned), /observed/);
   f.model(owned);
   let reads = 0;
   let writes = 0;
@@ -616,9 +616,8 @@ test('a historical handshake with a dead PID retains support without acknowledgi
   });
   await sleep(90);
   assert.deepEqual([reads, writes], [0, 0]);
-  assert.equal(f.job().ticket, ticket);
+  assert.equal(f.job(), undefined);
   assert.equal((await f.compact(owned)).content[0].text, queued);
-  assert.notEqual(f.job().ticket, ticket);
   assert.equal(f.job().acceptedInstanceId, worker.owner.instanceId);
 });
 
@@ -630,10 +629,17 @@ test('a reused live PID cannot acknowledge a receipt before the new worker takes
   });
   const exited = once(unrelated, 'exit');
   f.closers.push(async () => { unrelated.stdin.end(); await exited; });
+  const announced = {
+    version: 1, support: 'observed', basis: 'host_handshake', observedAt: new Date().toISOString(),
+    ...core.createAppCompactOwner(), pluginVersion: core.PLUGIN_VERSION, runtimeDigest: appRuntimeDigest(f.installed.targetRoot),
+  };
+  fs.mkdirSync(path.dirname(f.hostFile), { recursive: true });
+  core.writeJsonAtomically(f.hostFile, announced);
   const attempt = f.compact(owned);
   const job = f.job();
   const owner = { ...core.createAppCompactOwner(), pid: unrelated.pid };
   assert.equal(core.appCompactOwnerIsCurrent(owner), false);
+  core.writeJsonAtomically(f.hostFile, { ...announced, ...owner });
   const file = path.join(core.appCompactDirectory(f.env), `${owned}.${job.ticket}.json`);
   core.writeJsonAtomically(file, {
     ...job, owner, claimedAtMs: job.createdAtMs, acceptedAtMs: job.createdAtMs, acceptedInstanceId: owner.instanceId,
@@ -1874,10 +1880,8 @@ test('an expired confirmed ticket with an exited worker cannot acknowledge a fre
   const fresh = await f.compact(owned, { keep: '独立的新请求' });
   assert.equal(fresh.content[0].text, `${unavailable}（执行器未回执）`);
   assert.equal(fresh.structuredContent.reason, 'executor_not_ready');
-  assert.notEqual(f.job().ticket, old.ticket);
-  assert.equal(f.job().state.keep, '独立的新请求');
-  assert.equal(f.job().receiptConfirmedAtMs, undefined);
-  assert.equal(f.job().phase, 'cancelled');
+  assert.equal(f.job().ticket, old.ticket);
+  core.pollAppCompactJob({ conversationId: owned, ticket: old.ticket, env: f.env, nowMs: Date.now() + clockOffset });
   const expired = read(journalFile(f, old));
   assert.equal(expired.reason, 'ticket_deadline');
   assert.ok(expired.finishedAtMs >= old.createdAtMs + 45 * 60000);
@@ -1915,8 +1919,7 @@ test('a confirmed request stays queued during lost permission while an actual re
   assert.equal(f.job().ticket, first.ticket);
   assert.equal(refused.content[0].text, `${unavailable}（插件或执行器已禁用）`);
   assert.equal(refused.structuredContent.reason, 'disabled');
-  assert.equal(f.job(denied).phase, 'cancelled');
-  assert.equal(f.job(denied).receiptConfirmedAtMs, undefined);
+  assert.equal(f.job(denied), undefined);
   assert.deepEqual(writes, []);
 
   fs.writeFileSync(f.config, enabled);
@@ -1925,7 +1928,7 @@ test('a confirmed request stays queued during lost permission while an actual re
   h.source.state.runState = idle;
   await until(() => f.job().phase === 'completed');
   assert.equal(f.job().ticket, first.ticket);
-  assert.equal(f.job(denied).phase, 'cancelled');
+  assert.equal(f.job(denied), undefined);
   assert.deepEqual(writes, [{ id: owned, kind: 'compact' }, { id: owned, kind: 'resume' }]);
 });
 
@@ -2723,23 +2726,32 @@ function advanceRuntime(f, { cold = false } = {}) {
   return manifest.env.COMPACT_SWITCH_SIDECAR_REV;
 }
 
-for (const live of [false, true]) {
-  test(`a stale revision reloads and queues with ${live ? 'an older' : 'no'} live executor`, async t => {
-    const f = await fixture(t, { coldMs: 8000 });
+function assertNoAppTicket(f) {
+  assert.equal(f.job(), undefined);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.hostFile)).filter(name => name.startsWith(`${owned}.`)), []);
+}
+
+for (const scenario of ['no executor', 'old digest', 'stale manifest only', 'no replacement']) {
+  test(`real Sidecar reload fences concurrent requests with ${scenario}`, async t => {
+    const f = await fixture(t, { coldMs: scenario === 'no replacement' ? 1800 : 8000, readMs: 40 });
     f.seed(owned);
     const h = await fixtureHost(f);
     h.source.state.runState = running;
-    let oldReads = 0;
-    const oldWorker = live && f.start({
-      getConversation: async () => { oldReads++; return h.source; },
-      sendCompact: assert.fail,
-    });
-    if (live) assert.equal(oldWorker.started, true);
-    const previous = advanceRuntime(f, { cold: live });
+    const old = scenario !== 'no executor' ? await launchFixtureWorker(f) : undefined;
+    let previous;
+    if (scenario === 'old digest' || !old) {
+      previous = advanceRuntime(f, { cold: Boolean(old) });
+    } else {
+      previous = `1.6.1-${'0'.repeat(64)}`;
+      const manifest = read(f.installed.manifestPath);
+      manifest.env.COMPACT_SWITCH_SIDECAR_REV = previous;
+      core.writeJsonAtomically(f.installed.manifestPath, manifest);
+    }
     const access = appCompactAccess(core, f.env, f.installed.targetRoot);
     assert.equal(access.reason, undefined);
     assert.equal(access.staleRevision, true);
     assert.equal(access.installed, `${core.PLUGIN_VERSION}-${appRuntimeDigest(f.installed.targetRoot)}`);
+    if (old) assert.equal(read(f.hostFile).runtimeDigest === access.runtimeDigest, scenario !== 'old digest');
     const pending = f.compact(owned);
     const revision = await until(() => {
       const marker = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
@@ -2747,10 +2759,29 @@ for (const live of [false, true]) {
     });
     assert.match(revision, /^\d+-\d+\.\d+\.\d+-[a-f0-9]{64}-[\da-f-]{36}$/);
     assert.ok(revision.includes(`-${access.installed}-`));
-    assert.equal(f.job().acceptedAtMs, undefined);
-    assert.equal(oldReads, 0);
+    const overlapping = f.compact(owned, {}, f.createRuntime());
+    await sleep(450);
+    assertNoAppTicket(f);
+    assert.deepEqual(h.calls, []);
+    if (old) {
+      assert.equal(old.child.exitCode, null);
+      assert.equal(read(f.hostFile).pid, old.child.pid);
+    }
+    if (scenario === 'no replacement') {
+      const replies = await Promise.all([pending, overlapping]);
+      for (const reply of replies) assert.equal(reply.structuredContent.reason, 'executor_upgrade_pending');
+      assertNoAppTicket(f);
+      assert.deepEqual(h.calls, []);
+      assert.equal(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revision);
+      return;
+    }
     const { child } = await launchFixtureWorker(f);
-    assert.equal((await pending).structuredContent.appStatus, 'queued');
+    const replies = await Promise.all([pending, overlapping]);
+    for (const reply of replies) {
+      assert.equal(reply.structuredContent.appStatus, 'queued');
+      assert.equal(reply._meta['compact-switch/card-result'].ticket, f.job().ticket);
+    }
+    if (old) assert.equal(old.child.exitCode, null);
     const host = read(f.hostFile);
     assert.equal(host.pluginVersion, core.PLUGIN_VERSION);
     assert.equal(host.runtimeDigest, access.runtimeDigest);
@@ -2758,12 +2789,12 @@ for (const live of [false, true]) {
     assert.equal(f.job().acceptedInstanceId, host.instanceId);
     assert.ok(f.job().receiptConfirmedAtMs);
     assert.equal(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revision);
-    assert.equal(oldReads, 0);
+    assert.equal(fs.readdirSync(path.dirname(f.hostFile)).filter(name => name.startsWith(`${owned}.`)).length, 2);
   });
 }
 
 for (const mismatch of ['version', 'digest', 'absent']) {
-  test(`a reload timeout cancels the unaccepted ticket when the executor mismatch is ${mismatch}`, async t => {
+  test(`a reload timeout leaves no ticket when the executor mismatch is ${mismatch}`, async t => {
     const f = await fixture(t, { coldMs: 350 });
     f.seed(owned);
     let oldReads = 0;
@@ -2789,27 +2820,13 @@ for (const mismatch of ['version', 'digest', 'absent']) {
     const reasonText = core.appCompactReasonText(reasonCode, true);
     const call = { ...request(owned), method: 'tools/call' };
     const compact = () => f.runtime.handleToolCall('compact_switch_compact', { keep }, call, ui);
-    const pending = compact();
-    if (mismatch === 'version') {
-      // A receipt recorded by the older instance must still fail the MCP handshake check.
-      const { ticket, createdAtMs } = f.job();
-      const key = { conversationId: owned, ticket, env: f.env, owner: oldWorker.owner };
-      assert.equal(core.claimAppCompactJob(key).status, 'ok');
-      assert.equal(core.updateAppCompactJob({ ...key, update: () => ({
-        acceptedAtMs: createdAtMs, acceptedInstanceId: oldWorker.owner.instanceId,
-      }) }).status, 'ok');
-    }
-    const reply = await pending;
+    const reply = await compact();
     assert.deepEqual(reply, { content: [{ type: 'text', text: `${unavailable}（${reasonText}）` }],
       _meta: { 'compact-switch/card-result': { cardAction: 'app_auto_compact', appStatus: 'unavailable', reasonCode, reasonText } } });
     const revived = read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV;
     assert.notEqual(revived, previous);
     assert.notEqual(revived, before);
-    assert.equal(f.job().phase, 'cancelled');
-    assert.equal(f.job().reason, reasonCode);
-    assert.equal(f.job().acceptedInstanceId, mismatch === 'version' ? oldWorker.owner.instanceId : undefined);
-    assert.equal(f.job().receiptConfirmedAtMs, undefined);
-    assert.equal(f.job().workStartedAtMs, undefined);
+    assertNoAppTicket(f);
     assert.equal(oldReads, 0);
     assert.deepEqual(await compact(), reply);
     assert.equal(read(f.installed.manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, revived);

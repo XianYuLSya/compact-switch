@@ -106,6 +106,76 @@ test('runtime-only install leaves missing and foreign Antigravity registrations 
   assert.equal(appCompactAccess(core, { HOME: homeDir, USERPROFILE: homeDir }, targetRoot).reason, 'installation_unverified');
 });
 
+for (const edit of ['display name', 'command casing', 'plugin metadata']) {
+  test(`runtime-only install detects a concurrent edit to the registration ${edit}`,
+    { skip: edit === 'command casing' && process.platform !== 'win32' }, t => {
+      const { homeDir } = fixture(t);
+      const { targetRoot, registrationRoot, manifestPath } = installAntigravityAppPlugin({ homeDir });
+      const pluginPath = path.join(registrationRoot, 'plugin.json');
+      const runtimeFile = path.join(targetRoot, 'src', 'mcp-runtime.mjs');
+      fs.appendFileSync(runtimeFile, '\n// Previous deployed bytes\n');
+      const oldRuntime = fs.readFileSync(runtimeFile);
+      const original = readJson(manifestPath);
+      original.env.COMPACT_SWITCH_SIDECAR_REV = `${core.PLUGIN_VERSION}-${runtimeDigest(targetRoot)}`;
+      fs.writeFileSync(manifestPath, JSON.stringify(original));
+      const plugin = readJson(pluginPath);
+      if (edit !== 'plugin metadata') plugin.version = '1.6.0';
+      fs.writeFileSync(pluginPath, JSON.stringify(plugin));
+      const editedFile = edit === 'plugin metadata' ? pluginPath : manifestPath;
+      const untouchedFile = editedFile === pluginPath ? manifestPath : pluginPath;
+      const untouched = fs.readFileSync(untouchedFile);
+      const reader = fs.readFileSync;
+      let edited;
+      const hook = t.mock.method(fs, 'readFileSync', function (file, ...args) {
+        const before = reader.call(fs, file, ...args);
+        if (file === editedFile && !edited) {
+          const data = JSON.parse(before);
+          if (edit === 'display name') data.display_name = 'Local display name';
+          if (edit === 'plugin metadata') data.description = 'Local plugin description';
+          if (edit === 'command casing') {
+            data.command = data.command.replace(/^[a-z]/i, letter =>
+              letter === letter.toUpperCase() ? letter.toLowerCase() : letter.toUpperCase());
+          }
+          edited = data;
+          core.writeJsonAtomically(file, data);
+        }
+        return before;
+      });
+      assert.throws(() => installCompactSwitchRuntime({ homeDir }), error =>
+        error.message === `Install target changed: ${editedFile}` && error.recovery?.ok === true);
+      hook.mock.restore();
+      assert.deepEqual(readJson(editedFile), edited);
+      assert.deepEqual(fs.readFileSync(untouchedFile), untouched);
+      assert.deepEqual(fs.readFileSync(runtimeFile), oldRuntime);
+      if (edit === 'command casing') {
+        const { command } = readJson(manifestPath);
+        assert.notEqual(command, original.command);
+        assert.equal(fs.realpathSync(command).toLowerCase(), fs.realpathSync(original.command).toLowerCase());
+        assert.equal(installCompactSwitchRuntime({ homeDir }).changed, true);
+        assert.equal(readJson(manifestPath).command, command);
+        assert.equal(readJson(manifestPath).env.COMPACT_SWITCH_SIDECAR_REV, `${core.PLUGIN_VERSION}-${runtimeDigest(SOURCE)}`);
+      }
+    });
+}
+
+test('an owned registration can retain an older major version with the current manifest structure', t => {
+  const { homeDir } = fixture(t);
+  const { targetRoot, registrationRoot, manifestPath } = installAntigravityAppPlugin({ homeDir });
+  const env = { HOME: homeDir, USERPROFILE: homeDir };
+  const pluginPath = path.join(registrationRoot, 'plugin.json');
+  const plugin = readJson(pluginPath);
+  const manifest = readJson(manifestPath);
+  fs.writeFileSync(pluginPath, JSON.stringify({ ...plugin, version: '0.9.0' }));
+  manifest.env.COMPACT_SWITCH_SIDECAR_REV = `0.9.0-${'0'.repeat(64)}`;
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const access = appCompactAccess(core, env, targetRoot);
+  assert.equal(access.reason, undefined);
+  assert.equal(access.staleRevision, true);
+  assert.equal(access.installed, `${core.PLUGIN_VERSION}-${runtimeDigest(targetRoot)}`);
+  fs.writeFileSync(pluginPath, JSON.stringify({ ...plugin, version: 'invalid' }));
+  assert.equal(appCompactAccess(core, env, targetRoot).reason, 'installation_unverified');
+});
+
 test('creates a missing config and is idempotent', t => {
   const { homeDir, file } = fixture(t);
   assert.equal(enableAppCompactSidecar({ homeDir }).changed, true);

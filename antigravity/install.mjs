@@ -388,7 +388,7 @@ class InstallPlan {
   add(file, after, options = {}) {
     file = path.resolve(file);
     checkPhysical(this.home, file, options.hardlink);
-    const before = readOptional(file);
+    const before = Object.hasOwn(options, 'before') ? options.before : readOptional(file);
     const edit = typeof after === 'function' ? after : undefined;
     if (edit) after = edit(before);
     if (sameBytes(before, after)) return false;
@@ -685,12 +685,16 @@ function listTree(root) {
   return { files, dirs };
 }
 
-function readJsonFile(file) {
+function parseJsonBytes(bytes) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
+    return JSON.parse(bytes?.toString('utf8').replace(/^\uFEFF/, ''));
   } catch {
     return undefined;
   }
+}
+
+function readJsonFile(file) {
+  try { return parseJsonBytes(fs.readFileSync(file)); } catch { return undefined; }
 }
 
 function isNewerVersion(candidate, baseline) {
@@ -1340,22 +1344,30 @@ function planAntigravityRuntimeRevision(plan, runtime) {
     checkPhysical(plan.home, pluginPath);
     checkPhysical(plan.home, manifestPath);
   } catch (error) {
-    if (error.code === 'ELINK') return [];
+    if (error.code === 'ELINK') return;
     throw error;
   }
-  const plugin = readJsonFile(pluginPath);
-  const manifest = readJsonFile(manifestPath);
+  const pluginBefore = readOptional(pluginPath);
+  const manifestBefore = readOptional(manifestPath);
+  const plugin = parseJsonBytes(pluginBefore);
+  const manifest = parseJsonBytes(manifestBefore);
   const registration = inspectAppCompactRegistration({ manifest, plugin, runtimeRoot: runtime.root });
-  if (!registration) return [];
+  if (!registration) return;
   const versionChanged = plugin.version !== runtime.version;
-  if (versionChanged) plan.add(pluginPath, jsonBytes({ ...plugin, version: runtime.version }));
+  if (versionChanged) plan.add(pluginPath, jsonBytes({ ...plugin, version: runtime.version }), { before: pluginBefore });
   const installed = `${runtime.version}-${runtime.digest}`;
   const runtimeChanged = DIGEST_FILES.some(rel => plan.entries.has(fromRel(runtime.root, rel)));
   if (registration.revision !== installed && (registration.deployment !== installed || versionChanged || runtimeChanged)) {
     manifest.env.COMPACT_SWITCH_SIDECAR_REV = installed;
-    plan.add(manifestPath, jsonBytes(manifest));
+    plan.add(manifestPath, jsonBytes(manifest), { before: manifestBefore });
   }
-  return [pluginPath, manifestPath];
+  if (!plan.entries.has(pluginPath) && !plan.entries.has(manifestPath)) return;
+  return () => {
+    plan.check({ file: pluginPath, before: pluginBefore });
+    plan.check({ file: manifestPath, before: manifestBefore });
+    plan.publish(pluginPath);
+    plan.publish(manifestPath);
+  };
 }
 
 /** Publish the host-neutral runtime and refresh its existing Antigravity registration. */
@@ -1364,10 +1376,10 @@ export function installCompactSwitchRuntime({
 } = {}) {
   const plan = new InstallPlan(path.resolve(homeDir));
   const runtime = planRuntime(plan);
-  const registration = planAntigravityRuntimeRevision(plan, runtime);
+  const publishRegistration = planAntigravityRuntimeRevision(plan, runtime);
   return executePlan(plan, () => {
     publishRuntime(plan, runtime);
-    for (const file of registration) plan.publish(file);
+    publishRegistration?.();
     return { targetRoot: runtime.root, changed: plan.applied.size > 0 };
   });
 }

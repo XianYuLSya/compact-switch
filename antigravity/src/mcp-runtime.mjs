@@ -11,6 +11,8 @@ export const COMPACT_CARD_RESULT_META = 'compact-switch/card-result';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
 const APP_REVIVE_INTERVAL_MS = 8000;
+const appRevivalDue = (access, now) => access.staleRevision || !Number.isFinite(access.revivedAtMs) ||
+  now - access.revivedAtMs >= APP_REVIVE_INTERVAL_MS;
 const queued = '停止后自动压缩续跑';
 const unavailable = '暂不可用，继续工作稍后再试';
 const saved = '已保存';
@@ -94,7 +96,7 @@ export function appCompactAccess(core, env, pluginRoot, nodeExec = process.execP
   const registration = readAppCompactJson(pluginPath);
   const verified = inspectAppCompactRegistration({ manifest, plugin: registration, runtimeRoot, nodeExec });
   const version = core.PLUGIN_VERSION;
-  if (!verified || registration.version.split('.')[0] !== version.split('.')[0]) return { reason: 'installation_unverified' };
+  if (!verified) return { reason: 'installation_unverified' };
   try {
     const bound = samePath(fs.realpathSync(pluginRoot), fs.realpathSync(runtimeRoot));
     const ownFile = (root, file) => samePath(fs.realpathSync(file),
@@ -281,7 +283,7 @@ const APP_TICKET_TOOL = {
 
 export function createMcpRuntime(core, {
   argv = process.argv.slice(2), env = process.env, cwd = process.cwd(),
-  appTiming = { warmMs: 500, coldMs: APP_REVIVE_INTERVAL_MS, readMs: 40 },
+  appTiming = { coldMs: APP_REVIVE_INTERVAL_MS, readMs: 40 },
 } = {}) {
   const {
     PLUGIN_VERSION,
@@ -347,12 +349,66 @@ export function createMcpRuntime(core, {
       host.runtimeDigest === access.runtimeDigest;
   }
 
-  function settleReceipt(key, reason, { acceptUntilMs, reloadingInstanceId } = {}) {
+  function appAdmission(directory, access) {
+    const host = readAppCompactHost(directory);
+    const reloadPath = path.join(directory, '.coordination', 'manifest-reload.json');
+    const reload = readAppCompactJson(reloadPath);
+    const previousHost = reload?.deployment === access.installed ? reload?.host : undefined;
+    const ready = !access.staleRevision && hostMatches(host, access) && appCompactPidIsAlive(host.pid) &&
+      previousHost?.instanceId !== host.instanceId;
+    return { host, ready, reloadPath, previousHost };
+  }
+
+  function unavailableAppHost(host, previousHost) {
+    return [host, previousHost].some(candidate => appCompactPidIsAlive(candidate?.pid) &&
+      core.appCompactOwnerIsCurrent(candidate, Date.parse(candidate.observedAt)) !== false)
+      ? 'executor_upgrade_pending' : 'executor_not_ready';
+  }
+
+  function withAppIssueHost(directory, deadline, automatic, issue) {
+    const sampled = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
+    const verified = sampled.ready && appNow() < deadline &&
+      core.appCompactOwnerIsCurrent(sampled.host, Date.parse(sampled.host.observedAt)) === true;
+    const result = withAppCompactLock(directory, 'manifest', () => withAppCompactLock(directory, 'host', () => {
+      const access = appCompactAccess(core, env, pluginRoot);
+      if (access.reason) return { refusal: access.reason };
+      const { host, ready, reloadPath, previousHost } = appAdmission(directory, access);
+      const now = appNow();
+      if (now >= deadline) return { unavailable: { host, ready, previousHost } };
+      if (ready) {
+        const sameHost = host.instanceId === sampled.host?.instanceId && host.pid === sampled.host.pid &&
+          host.generation === sampled.host.generation;
+        if (sameHost && verified) return issue(host);
+        if (!sameHost) return automatic ? {} : { waitForHost: true };
+      }
+      if (automatic) return {};
+      if (appRevivalDue(access, now)) {
+        const revision = `${Math.trunc(now)}-${access.installed}-${randomUUID()}`;
+        // Exclude the pre-reload instance across callers and revisions of the same deployment.
+        writeJsonAtomically(reloadPath, { deployment: access.installed, host: host?.instanceId ? host : previousHost });
+        access.manifest.env[APP_REVISION] = revision;
+        writeJsonAtomically(access.manifestPath, access.manifest);
+      }
+      return { waitForHost: true };
+    }));
+    if (!result.unavailable) return result;
+    const { host, ready, previousHost } = result.unavailable;
+    return { refusal: ready ? 'executor_not_ready' : unavailableAppHost(host, previousHost) };
+  }
+
+  async function waitForAppHost(directory, deadline) {
+    while (appNow() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, deadline - appNow())));
+      const access = appCompactAccess(core, env, pluginRoot);
+      if (access.reason || appRevivalDue(access, appNow()) || appAdmission(directory, access).ready) return;
+    }
+  }
+
+  function settleReceipt(key, reason, acceptUntilMs) {
     const access = appCompactAccess(core, env, pluginRoot);
-    const host = readAppCompactHost(core.appCompactDirectory(env));
-    const verified = hostMatches(host, access) && host.instanceId !== reloadingInstanceId;
+    const { host, ready } = appAdmission(core.appCompactDirectory(env), access);
     const result = core.settleAppCompactReceipt({ ...key, reason, now: appNow, verifyOwner: true,
-      ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !verified, acceptUntilMs });
+      ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !ready, acceptUntilMs });
     const { status, job } = result;
     if ((status === 'ok' && job.receiptConfirmedAtMs != null) ||
         (status === 'finished' && job.phase === 'completed') ||
@@ -362,55 +418,21 @@ export function createMcpRuntime(core, {
     return { reason: job.finishedAtMs !== undefined ? job.reason || job.phase : reason || 'executor_not_ready' };
   }
 
-  async function awaitAppReceipt(key, access) {
+  async function awaitAppReceipt(key, deadline) {
     const directory = core.appCompactDirectory(env);
-    const start = appNow();
-    const deadline = start + appTiming.coldMs;
-    const host = readAppCompactHost(directory);
-    const warm = !access.staleRevision && hostMatches(host, access) && appCompactPidIsAlive(host.pid);
-    const warmUntil = Math.min(deadline, start + (warm ? appTiming.warmMs : 0));
-    let consideredDeployment;
-    let reloadingInstanceId;
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
-      const currentAccess = appCompactAccess(core, env, pluginRoot);
-      if (currentAccess.reason) return settleReceipt(key, currentAccess.reason);
+      const access = appCompactAccess(core, env, pluginRoot);
+      if (access.reason) return settleReceipt(key, access.reason, deadline);
       const now = appNow();
-      const activeHost = readAppCompactHost(directory);
-      const matched = hostMatches(activeHost, currentAccess);
       if (now >= deadline) {
-        const olderLive = !matched && appCompactPidIsAlive(activeHost?.pid) &&
-          core.appCompactOwnerIsCurrent(activeHost, Date.parse(activeHost.observedAt)) !== false;
-        const reason = job.reason === 'permission_denied' ? job.reason : olderLive ? 'executor_upgrade_pending' : 'executor_not_ready';
-        return settleReceipt(key, reason, { acceptUntilMs: deadline, reloadingInstanceId });
-      }
-      if (consideredDeployment !== currentAccess.installed && (currentAccess.staleRevision || now >= warmUntil) &&
-          job.reason !== 'permission_denied' && job.finishedAtMs === undefined && job.receiptConfirmedAtMs == null) {
-        consideredDeployment = currentAccess.installed;
-        withAppCompactLock(directory, 'manifest', () => {
-          const latest = core.readAppCompactJob(key);
-          if (!latest || latest.reason === 'permission_denied' || latest.finishedAtMs !== undefined ||
-              latest.receiptConfirmedAtMs != null) return;
-          const current = appCompactAccess(core, env, pluginRoot);
-          if (current.reason || current.installed !== consideredDeployment || current.revision !== currentAccess.revision) return;
-          // A cold marker from another deployment does not throttle the new deployment's first reload.
-          const last = current.revivedAtMs;
-          if (!current.staleRevision && Number.isFinite(last) && now - last < APP_REVIVE_INTERVAL_MS) return;
-          const advertised = readAppCompactHost(directory);
-          const currentHost = hostMatches(advertised, current);
-          if (!current.staleRevision && currentHost && latest.acceptedInstanceId === advertised.instanceId) return;
-          current.manifest.env[APP_REVISION] = `${Math.trunc(now)}-${current.installed}-${randomUUID()}`;
-          writeJsonAtomically(current.manifestPath, current.manifest);
-          if (current.staleRevision && currentHost) reloadingInstanceId = advertised.instanceId;
-        });
+        const { host, ready, previousHost } = appAdmission(directory, access);
+        const reason = job.reason === 'permission_denied' ? job.reason : ready ? 'executor_not_ready' : unavailableAppHost(host, previousHost);
+        return settleReceipt(key, reason, deadline);
       }
       if (job.acceptedAtMs !== undefined || job.receiptConfirmedAtMs != null || job.finishedAtMs !== undefined) {
-        const differentInstance = job.acceptedAtMs != null && (!matched ||
-          job.owner?.pid !== activeHost.pid || job.owner?.generation !== activeHost.generation ||
-          job.acceptedInstanceId !== activeHost.instanceId);
-        const receipt = differentInstance && job.finishedAtMs == null ? undefined :
-          settleReceipt(key, undefined, { acceptUntilMs: deadline, reloadingInstanceId });
+        const receipt = settleReceipt(key, undefined, deadline);
         if (receipt) return receipt;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, deadline - now)));
@@ -444,8 +466,10 @@ export function createMcpRuntime(core, {
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = requestedContinue;
     const directory = core.appCompactDirectory(env);
+    let deadline = appNow() + appTiming.coldMs;
     const automaticTurnKey = automatic && `${automatic.endpoint}:${automatic.turn}`;
     let autoHost;
+    let replacedForRequest = false;
     const issue = () => core.withSessionRoute(conversationId, env, 'antigravity', () => {
       const state = loadSessionState(conversationId, env, 'antigravity');
       if (automatic && (state.paused || state.lastAutomaticCompactTurn === automaticTurnKey)) return;
@@ -457,10 +481,9 @@ export function createMcpRuntime(core, {
         if (address) {
           try { core.parseLoopbackLsAddress(address); } catch { return {}; }
         }
-        const autoAccess = appCompactAccess(core, env, pluginRoot);
-        if (autoAccess.reason) return {};
-        autoHost = readAppCompactHost(directory);
-        if (!hostMatches(autoHost, autoAccess) || core.appCompactOwnerIsCurrent(autoHost, Date.parse(autoHost.observedAt)) !== true) return {};
+        const { host, ready } = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
+        if (!ready || core.appCompactOwnerIsCurrent(host, Date.parse(host.observedAt)) !== true) return {};
+        autoHost = host;
       }
       const changed = applyUpdates(state, args);
       const keep = typeof args.keep === 'string' ? args.keep : state.keep;
@@ -476,7 +499,10 @@ export function createMcpRuntime(core, {
         active = core.retireAdvancedAppSource({ conversationId, ticket: active.ticket, transcript, env, nowMs: appNow() });
       }
       const replaced = active && core.cancelUnsentAppCompact({ conversationId, ticket: active.ticket, transcript, env, nowMs: appNow() });
-      if (replaced) active = core.readAppCompactJob({ conversationId, env });
+      if (replaced) {
+        replacedForRequest = true;
+        active = core.readAppCompactJob({ conversationId, env });
+      }
       if ((!active || active.finishedAtMs !== undefined) &&
           (core.reusableCompactTicket(state, transcript, env) || core.hasDispatchedCompact(state, transcript, env))) return {};
       const checkedAtMs = appNow();
@@ -493,51 +519,73 @@ export function createMcpRuntime(core, {
         const job = core.readAppCompactJob({ conversationId, env });
         return { job, keepChars: [...(job.state.keep ?? '')].length };
       }
-      if ((existingOnly && !replaced) || !hasPayload) return {};
-      state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
-      const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
-      const nowMs = Math.max(appNow(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
-      state.keep = typeof keep === 'string' ? keep : '';
-      state.keepUpdatedAt = new Date(nowMs).toISOString();
-      state.initPrompted = true;
-      state.pendingContinuePrompt = requestedContinue;
-      state.lastRecoveryModelStepIndex = null;
-      state.pendingCompact = {
-        host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
-        armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
+      if ((existingOnly && !replacedForRequest) || !hasPayload) return {};
+      const remember = () => {
+        state.peakContextTokens = Math.max(state.peakContextTokens || 0, transcript.latestContextTokens);
+        const nowMs = Math.max(appNow(), (state.pendingCompact?.createdAtMs ?? -1) + 1);
+        state.keep = typeof keep === 'string' ? keep : '';
+        state.keepUpdatedAt = new Date(nowMs).toISOString();
+        state.initPrompted = true;
+        state.pendingContinuePrompt = requestedContinue;
+        state.lastRecoveryModelStepIndex = null;
+        return nowMs;
       };
-      let saved = false;
-      const job = core.issueAppCompactJob({
-        conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
-        workspaceRoot: automatic ? automatic.workspaceRoot : transcript.cwd || cwd,
-        allowEmptyKeep: Boolean(automatic), automaticTurn: automatic?.turn,
-        beforeIssue: () => {
-          saveSessionState(conversationId, state, env, 'antigravity', nowMs);
-          saved = true;
-        },
+      const issued = withAppIssueHost(directory, deadline, automatic, host => {
+        if (automatic) autoHost = host;
+        const nowMs = remember();
+        const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
+        state.pendingCompact = {
+          host: 'antigravity', cardAction: 'app_auto_compact', createdAtMs: nowMs, appInputStepIndex,
+          armedAtStepIndex: transcript.lastStepIndex, armedAtCompactStepIndex: transcript.lastCompactStepIndex,
+        };
+        let saved = false;
+        const job = core.issueAppCompactJob({
+          conversationId, state, transcript, continuePrompt, env, nowMs, receiptRequired: true,
+          workspaceRoot: automatic ? automatic.workspaceRoot : transcript.cwd || cwd,
+          allowEmptyKeep: Boolean(automatic), automaticTurn: automatic?.turn,
+          beforeIssue: () => {
+            saveSessionState(conversationId, state, env, 'antigravity', nowMs);
+            saved = true;
+          },
+        });
+        if (automatic && saved) {
+          // Record the turn after publishing the ticket, before releasing the route lock.
+          core.updateSessionTransaction(conversationId, env, 'antigravity', latest => {
+            latest.lastAutomaticCompactTurn = automaticTurnKey;
+            return true;
+          }, nowMs);
+        }
+        if (!saved && changed && args.goal === '') {
+          const latest = loadSessionState(conversationId, env, 'antigravity');
+          if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
+        }
+        return { job, keepChars: [...(job.state.keep ?? '')].length };
       });
-      if (automatic && saved) {
-        // Record the turn after publishing the ticket, before releasing the route lock.
-        core.updateSessionTransaction(conversationId, env, 'antigravity', latest => {
-          latest.lastAutomaticCompactTurn = automaticTurnKey;
-          return true;
-        }, nowMs);
-      }
-      if (!saved && changed && args.goal === '') {
-        const latest = loadSessionState(conversationId, env, 'antigravity');
-        if (applyUpdates(latest, { goal: '' })) saveSessionState(conversationId, latest, env, 'antigravity', nowMs);
-      }
-      return { job, keepChars: [...(job.state.keep ?? '')].length };
+      // Recovery notes remain available even when the executor cannot accept a ticket.
+      if (!automatic && issued.refusal) saveSessionState(conversationId, state, env, 'antigravity', remember());
+      return issued;
     });
+    const issueWhenReady = async () => {
+      let issued = issue();
+      while (issued?.waitForHost) {
+        await waitForAppHost(directory, deadline);
+        issued = issue();
+      }
+      return issued;
+    };
     let job;
     let keepChars;
     try {
-      const issued = issue();
+      let issued = await issueWhenReady();
       if (!issued) return;
+      if (issued.refusal) return automatic ? false : appReply(false, { conversationId, reason: issued.refusal });
       ({ job, keepChars } = issued);
       if (!automatic && job?.issueBlockedReason === 'prior_target_unresolved' &&
           await askHostToCheckPriorTarget(job, appCompactAccess(core, env, pluginRoot))) {
-        ({ job, keepChars } = issue());
+        deadline = appNow() + appTiming.coldMs;
+        issued = await issueWhenReady();
+        if (issued?.refusal) return appReply(false, { conversationId, reason: issued.refusal });
+        ({ job, keepChars } = issued ?? {});
       }
     } catch (err) {
       if (automatic) return false;
@@ -545,14 +593,12 @@ export function createMcpRuntime(core, {
       return appReply(false, { conversationId, reason: 'request_not_saved' });
     }
     if (automatic) {
-      if (!job || job.issueBlockedReason) return false;
+      if (!job || !autoHost || job.issueBlockedReason) return false;
       const key = { conversationId, ticket: job.ticket, env };
       const deadline = Date.now() + 1500;
       for (;;) {
-        const host = readAppCompactHost(directory);
-        const dead = !hostMatches(host, appCompactAccess(core, env, pluginRoot)) || host.instanceId !== autoHost.instanceId || host.pid !== autoHost.pid ||
-          host.generation !== autoHost.generation ||
-          !appCompactPidIsAlive(autoHost.pid);
+        const { host, ready } = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
+        const dead = !ready || host.instanceId !== autoHost.instanceId || host.pid !== autoHost.pid || host.generation !== autoHost.generation;
         const stopped = dead || Date.now() >= deadline;
         const current = core.readAppCompactJob(key);
         if (!current) return false;
@@ -580,12 +626,11 @@ export function createMcpRuntime(core, {
     }
     const key = { conversationId, ticket: job.ticket, env };
     try {
-      const access = appCompactAccess(core, env, pluginRoot);
-      const { reason } = access.reason ? settleReceipt(key, access.reason) : await awaitAppReceipt(key, access);
+      const { reason } = await awaitAppReceipt(key, deadline);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     } catch {
       // The ticket lock decides whether the worker accepted this request before a refusal.
-      const { reason } = settleReceipt(key, 'executor_not_ready');
+      const { reason } = settleReceipt(key, 'executor_not_ready', deadline);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     }
   }
