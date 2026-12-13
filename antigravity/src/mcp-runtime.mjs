@@ -11,6 +11,7 @@ export const COMPACT_CARD_RESULT_META = 'compact-switch/card-result';
 
 const APP_REVISION = 'COMPACT_SWITCH_SIDECAR_REV';
 const APP_REVIVE_INTERVAL_MS = 8000;
+const APP_OWNER_CHECK_MS = 2000;
 const appRevivalDue = (access, now) => access.staleRevision || !Number.isFinite(access.revivedAtMs) ||
   now - access.revivedAtMs >= APP_REVIVE_INTERVAL_MS;
 const queued = '停止后自动压缩续跑';
@@ -168,6 +169,27 @@ export function readAppCompactHost(directory) {
   return host?.version === 1 && host.support === 'observed' && host.basis === 'host_handshake' &&
     Number.isFinite(Date.parse(host.observedAt)) && (liveShape || (host.pid == null && host.instanceId == null))
     ? host : undefined;
+}
+
+function sameAppInstance(left, right) {
+  return left && right && left.instanceId === right.instanceId && left.pid === right.pid && left.generation === right.generation;
+}
+
+function appOwnerVerifier(core) {
+  const checks = new Map();
+  return host => {
+    if (!appCompactPidIsAlive(host?.pid)) {
+      if (host?.pid) checks.delete(host.pid);
+      return false;
+    }
+    const cached = checks.get(host.pid);
+    if (host.generation && cached?.generation === host.generation && performance.now() - cached.checkedAt < APP_OWNER_CHECK_MS) {
+      return cached.current;
+    }
+    const current = core.appCompactOwnerIsCurrent(host, Date.parse(host.observedAt));
+    if (host.generation) checks.set(host.pid, { generation: host.generation, current, checkedAt: performance.now() });
+    return current;
+  };
 }
 
 export function appCompactStateMatches(state, job) {
@@ -359,29 +381,26 @@ export function createMcpRuntime(core, {
     return { host, ready, reloadPath, previousHost };
   }
 
-  function unavailableAppHost(host, previousHost) {
-    return [host, previousHost].some(candidate => appCompactPidIsAlive(candidate?.pid) &&
-      core.appCompactOwnerIsCurrent(candidate, Date.parse(candidate.observedAt)) !== false)
+  function unavailableAppHost(host, previousHost, ownerIsCurrent) {
+    return [host, previousHost].some(candidate => ownerIsCurrent(candidate) !== false)
       ? 'executor_upgrade_pending' : 'executor_not_ready';
   }
 
-  function withAppIssueHost(directory, deadline, automatic, issue) {
+  function withAppIssueHost(directory, { deadline, automatic, waitedForHost, ownerIsCurrent }, issue) {
     const sampled = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
-    const verified = sampled.ready && appNow() < deadline &&
-      core.appCompactOwnerIsCurrent(sampled.host, Date.parse(sampled.host.observedAt)) === true;
+    const verified = sampled.ready && appNow() < deadline && ownerIsCurrent(sampled.host) === true;
     const result = withAppCompactLock(directory, 'manifest', () => withAppCompactLock(directory, 'host', () => {
       const access = appCompactAccess(core, env, pluginRoot);
       if (access.reason) return { refusal: access.reason };
       const { host, ready, reloadPath, previousHost } = appAdmission(directory, access);
       const now = appNow();
+      const sameHost = ready && sameAppInstance(host, sampled.host) && host.pluginVersion === sampled.host.pluginVersion &&
+        host.runtimeDigest === sampled.host.runtimeDigest;
+      // An already available executor has its full receipt window after the identity check.
+      if (sameHost && verified && (!waitedForHost || now < deadline)) return issue(host);
       if (now >= deadline) return { unavailable: { host, ready, previousHost } };
-      if (ready) {
-        const sameHost = host.instanceId === sampled.host?.instanceId && host.pid === sampled.host.pid &&
-          host.generation === sampled.host.generation;
-        if (sameHost && verified) return issue(host);
-        if (!sameHost) return automatic ? {} : { waitForHost: true };
-      }
       if (automatic) return {};
+      if (ready && !sameHost) return { waitForHost: true };
       if (appRevivalDue(access, now)) {
         const revision = `${Math.trunc(now)}-${access.installed}-${randomUUID()}`;
         // Exclude the pre-reload instance across callers and revisions of the same deployment.
@@ -393,7 +412,7 @@ export function createMcpRuntime(core, {
     }));
     if (!result.unavailable) return result;
     const { host, ready, previousHost } = result.unavailable;
-    return { refusal: ready ? 'executor_not_ready' : unavailableAppHost(host, previousHost) };
+    return { refusal: ready ? 'executor_not_ready' : unavailableAppHost(host, previousHost, ownerIsCurrent) };
   }
 
   async function waitForAppHost(directory, deadline) {
@@ -404,11 +423,24 @@ export function createMcpRuntime(core, {
     }
   }
 
-  function settleReceipt(key, reason, acceptUntilMs) {
-    const access = appCompactAccess(core, env, pluginRoot);
-    const { host, ready } = appAdmission(core.appCompactDirectory(env), access);
-    const result = core.settleAppCompactReceipt({ ...key, reason, now: appNow, verifyOwner: true,
-      ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !ready, acceptUntilMs });
+  function settleAdmittedReceipt(key, { reason, acceptUntilMs, requiredHost, deny = false, now = appNow }, ownerIsCurrent) {
+    return core.withSessionRoute(key.conversationId, env, 'antigravity', () => {
+      const admission = () => appAdmission(core.appCompactDirectory(env), appCompactAccess(core, env, pluginRoot));
+      const { host, ready } = admission();
+      const job = core.readAppCompactJob(key);
+      const needsProof = job?.receiptRequired && job.receiptConfirmedAtMs == null && job.finishedAtMs == null &&
+        job.acceptedAtMs <= acceptUntilMs && job.acceptedInstanceId === host?.instanceId && sameAppInstance(host, job.owner);
+      const verified = !deny && ready && needsProof && (!requiredHost || sameAppInstance(host, requiredHost)) &&
+        ownerIsCurrent(host) === true;
+      const latest = verified && admission();
+      // The journal must match the exact verified instance as well as the current handshake.
+      return core.settleAppCompactReceipt({ ...key, reason, now, acceptUntilMs,
+        ownerInstanceId: host?.instanceId, expectedOwner: host, deny: !latest?.ready || !sameAppInstance(host, latest.host) });
+    });
+  }
+
+  function settleReceipt(key, reason, acceptUntilMs, ownerIsCurrent) {
+    const result = settleAdmittedReceipt(key, { reason, acceptUntilMs }, ownerIsCurrent);
     const { status, job } = result;
     if ((status === 'ok' && job.receiptConfirmedAtMs != null) ||
         (status === 'finished' && job.phase === 'completed') ||
@@ -418,21 +450,22 @@ export function createMcpRuntime(core, {
     return { reason: job.finishedAtMs !== undefined ? job.reason || job.phase : reason || 'executor_not_ready' };
   }
 
-  async function awaitAppReceipt(key, deadline) {
+  async function awaitAppReceipt(key, deadline, ownerIsCurrent) {
     const directory = core.appCompactDirectory(env);
     for (;;) {
       const job = core.readAppCompactJob(key);
       if (!job) return { reason: 'superseded' };
       const access = appCompactAccess(core, env, pluginRoot);
-      if (access.reason) return settleReceipt(key, access.reason, deadline);
+      if (access.reason) return settleReceipt(key, access.reason, deadline, ownerIsCurrent);
       const now = appNow();
       if (now >= deadline) {
         const { host, ready, previousHost } = appAdmission(directory, access);
-        const reason = job.reason === 'permission_denied' ? job.reason : ready ? 'executor_not_ready' : unavailableAppHost(host, previousHost);
-        return settleReceipt(key, reason, deadline);
+        const reason = job.reason === 'permission_denied' ? job.reason : ready ? 'executor_not_ready' :
+          unavailableAppHost(host, previousHost, ownerIsCurrent);
+        return settleReceipt(key, reason, deadline, ownerIsCurrent);
       }
       if (job.acceptedAtMs !== undefined || job.receiptConfirmedAtMs != null || job.finishedAtMs !== undefined) {
-        const receipt = settleReceipt(key, undefined, deadline);
+        const receipt = settleReceipt(key, undefined, deadline, ownerIsCurrent);
         if (receipt) return receipt;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(appTiming.readMs, deadline - now)));
@@ -466,7 +499,9 @@ export function createMcpRuntime(core, {
     const requestedContinue = typeof args.continuePrompt === 'string' && args.continuePrompt.trim() ? args.continuePrompt : undefined;
     const continuePrompt = requestedContinue;
     const directory = core.appCompactDirectory(env);
+    const ownerIsCurrent = appOwnerVerifier(core);
     let deadline = appNow() + appTiming.coldMs;
+    let waitedForHost = false;
     const automaticTurnKey = automatic && `${automatic.endpoint}:${automatic.turn}`;
     let autoHost;
     let replacedForRequest = false;
@@ -482,7 +517,7 @@ export function createMcpRuntime(core, {
           try { core.parseLoopbackLsAddress(address); } catch { return {}; }
         }
         const { host, ready } = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
-        if (!ready || core.appCompactOwnerIsCurrent(host, Date.parse(host.observedAt)) !== true) return {};
+        if (!ready) return {};
         autoHost = host;
       }
       const changed = applyUpdates(state, args);
@@ -530,8 +565,9 @@ export function createMcpRuntime(core, {
         state.lastRecoveryModelStepIndex = null;
         return nowMs;
       };
-      const issued = withAppIssueHost(directory, deadline, automatic, host => {
+      const issued = withAppIssueHost(directory, { deadline, automatic, waitedForHost, ownerIsCurrent }, host => {
         if (automatic) autoHost = host;
+        if (!waitedForHost) deadline = appNow() + appTiming.coldMs;
         const nowMs = remember();
         const appInputStepIndex = transcript.lastExplicitInput?.stepIndex ?? -1;
         state.pendingCompact = {
@@ -568,6 +604,7 @@ export function createMcpRuntime(core, {
     const issueWhenReady = async () => {
       let issued = issue();
       while (issued?.waitForHost) {
+        waitedForHost = true;
         await waitForAppHost(directory, deadline);
         issued = issue();
       }
@@ -598,15 +635,16 @@ export function createMcpRuntime(core, {
       const deadline = Date.now() + 1500;
       for (;;) {
         const { host, ready } = appAdmission(directory, appCompactAccess(core, env, pluginRoot));
-        const dead = !ready || host.instanceId !== autoHost.instanceId || host.pid !== autoHost.pid || host.generation !== autoHost.generation;
+        const dead = !ready || !sameAppInstance(host, autoHost);
         const stopped = dead || Date.now() >= deadline;
         const current = core.readAppCompactJob(key);
         if (!current) return false;
         if (stopped || current.acceptedAtMs !== undefined || current.receiptConfirmedAtMs !== undefined ||
             current.finishedAtMs !== undefined) {
-          const receipt = core.settleAppCompactReceipt({ ...key, verifyOwner: true, deny: dead,
-            acceptUntilMs: deadline, ownerInstanceId: autoHost.instanceId, expectedOwner: autoHost,
-            reason: stopped ? 'executor_not_ready' : undefined });
+          const receipt = settleAdmittedReceipt(key, {
+            acceptUntilMs: deadline, requiredHost: autoHost, deny: dead, now: Date.now,
+            reason: stopped ? 'executor_not_ready' : undefined,
+          }, ownerIsCurrent);
           if (dead) return false;
           if ((receipt.status === 'ok' || (receipt.status === 'finished' && receipt.job.phase === 'completed')) &&
               receipt.job.receiptConfirmedAtMs !== undefined && receipt.job.acceptedAtMs <= deadline &&
@@ -626,11 +664,11 @@ export function createMcpRuntime(core, {
     }
     const key = { conversationId, ticket: job.ticket, env };
     try {
-      const { reason } = await awaitAppReceipt(key, deadline);
+      const { reason } = await awaitAppReceipt(key, deadline, ownerIsCurrent);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     } catch {
       // The ticket lock decides whether the worker accepted this request before a refusal.
-      const { reason } = settleReceipt(key, 'executor_not_ready', deadline);
+      const { reason } = settleReceipt(key, 'executor_not_ready', deadline, ownerIsCurrent);
       return appReply(!reason, { ...detail, ...(reason ? { reason } : {}) }, { conversationId, ticket: job.ticket });
     }
   }

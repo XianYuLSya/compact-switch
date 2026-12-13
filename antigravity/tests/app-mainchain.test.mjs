@@ -52,7 +52,7 @@ async function fixture(t, appTiming = {}) {
   const load = rel => import(pathToFileURL(path.join(installed.targetRoot, rel)).href);
   const { createMcpRuntime } = await load('src/mcp-runtime.mjs');
   const { startAppAutoCompactWorker } = await load('bin/app-auto-compact.mjs');
-  const createRuntime = () => createMcpRuntime(core, {
+  const createRuntime = (runtimeCore = core) => createMcpRuntime(runtimeCore, {
     env, argv: [], cwd: homeDir, appTiming: { coldMs: 1800, readMs: 8, ...appTiming },
   });
   const runtime = createRuntime();
@@ -1863,6 +1863,27 @@ test('a prior target with ambiguous delivery blocks a new ticket until a passive
   assert.equal(checks, 2);
 });
 
+test('a warm request reuses its process identity check and starts the receipt window after verification', async t => {
+  let clockOffset = 0;
+  let checks = 0;
+  const nowMs = () => Date.now() + clockOffset;
+  const f = await fixture(t, { nowMs, coldMs: 1800 });
+  f.seed(owned);
+  const worker = f.start({
+    timing: { ...timing, nowMs },
+    getConversation: async () => ({ id: owned, state: { runState: running } }),
+  });
+  const runtime = f.createRuntime({ ...core, appCompactOwnerIsCurrent(host, observedAt) {
+    checks++;
+    clockOffset = 2000;
+    return core.appCompactOwnerIsCurrent(host, observedAt);
+  } });
+  assert.equal((await f.compact(owned, {}, runtime)).structuredContent.appStatus, 'queued');
+  assert.equal(checks, 1);
+  assert.equal(f.job().acceptedInstanceId, worker.owner.instanceId);
+  assert.ok(f.job().receiptConfirmedAtMs);
+});
+
 test('an expired confirmed ticket with an exited worker cannot acknowledge a fresh MCP request', async t => {
   let clockOffset = 0;
   const f = await fixture(t, { nowMs: () => Date.now() + clockOffset });
@@ -1938,11 +1959,13 @@ function appHardWaterStep(f, id, turnId) {
 }
 
 function appPreInvocation(f, id, env = f.env) {
+  const hooks = read(path.join(f.installed.registrationRoot, 'hooks.json'));
+  const timeout = hooks['compact-switch-guard'].PreInvocation[0].timeout * 1000;
   return new Promise((resolve, reject) => {
     const isolated = { SystemRoot: process.env.SystemRoot, ...env, CLAUDE_CONFIG_DIR: f.homeDir,
       APPDATA: f.homeDir, LOCALAPPDATA: f.homeDir, TEMP: f.homeDir, TMP: f.homeDir };
     const child = execFile(process.execPath, [path.join(f.installed.targetRoot, 'hooks', 'hook-runner.mjs'),
-      '--event', 'PreInvocation'], { env: isolated, cwd: f.homeDir, timeout: 8000, windowsHide: true },
+      '--event', 'PreInvocation'], { env: isolated, cwd: f.homeDir, timeout, windowsHide: true },
     (error, output) => {
       if (error) return reject(error);
       try { resolve(JSON.parse(output).injectSteps?.[0]?.systemMessage.systemMessage); }
